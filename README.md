@@ -32,6 +32,14 @@ cargo run -- commits . --limit 20
 
 `commits` reads Git history reachable from `HEAD` and emits hashes and subjects in JSON. Credential matches are replaced with `[REDACTED]` before the subject leaves the Git ingestion layer. Use `--limit` to choose how many commits to read.
 
+## Index preview
+
+```sh
+cargo run -- index --dry-run .
+```
+
+The preview runs the repository scan, tokenizes eligible Rust declarations, and counts recent redacted commit subjects. It reports the source decisions, tokenizer digest, and totals for chunks, document tokens, and files with parser errors.
+
 ## Development
 
 Fresh source builds, including CI, require SSH read access to the pinned gemlet repository on `git.fugl.dev`. The CLI contract tests use a synthetic tokenizer fixture and run without a model cache.

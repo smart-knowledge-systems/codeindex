@@ -61,3 +61,46 @@ fn commit_subjects_are_redacted_before_cli_output() {
             .is_some_and(|hash| hash.len() >= 40)
     );
 }
+
+#[test]
+fn dry_run_chunks_only_sources_that_pass_secret_scanning() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    git(root, &["init", "--quiet"]);
+    git(
+        root,
+        &["commit", "--quiet", "--allow-empty", "-m", "prepare index"],
+    );
+    std::fs::write(root.join("safe.rs"), "fn safe() {}\n").unwrap();
+    let sample = format!("gh{}_{}", "p", "a".repeat(36));
+    std::fs::write(
+        root.join("excluded.rs"),
+        format!("fn excluded() {{ let _ = \"{sample}\"; }}\n"),
+    )
+    .unwrap();
+    let tokenizer =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/word-level-tokenizer.json");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_cidx"))
+        .args(["index", "--dry-run", "--tokenizer"])
+        .arg(tokenizer)
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["sources"]["files"][0]["path"], "safe.rs");
+    assert_eq!(report["sources"]["files"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        report["sources"]["skipped"][0]["reason"],
+        "credential_content"
+    );
+    assert_eq!(report["files_with_chunks"], 1);
+    assert_eq!(report["chunks"], 1);
+    assert_eq!(report["document_tokens"], 8);
+    assert_eq!(report["commit_subjects"], 1);
+}

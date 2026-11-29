@@ -1,5 +1,6 @@
 mod chunks;
 mod commits;
+mod index_input;
 mod secrets;
 mod walker;
 
@@ -9,8 +10,8 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
-use gemlet::{FullTokenizer, Input};
+use clap::{Args, Parser, Subcommand};
+use gemlet::FullTokenizer;
 use serde::Serialize;
 
 #[derive(Parser)]
@@ -25,15 +26,18 @@ enum Command {
     /// Split Rust declarations into model-sized document chunks.
     Chunks {
         path: PathBuf,
-        /// Use a standalone EmbeddingGemma 2 tokenizer JSON.
-        #[arg(long, conflicts_with = "model_dir")]
-        tokenizer: Option<PathBuf>,
-        /// Locate the tokenizer in an Ollama store or Hugging Face snapshot.
+        #[command(flatten)]
+        tokenizer: TokenizerOptions,
+    },
+    /// Preview chunks and commit subjects eligible for indexing a Git repository.
+    Index {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Analyze index inputs locally.
         #[arg(long)]
-        model_dir: Option<PathBuf>,
-        /// Token budget per chunk, including the document prompt.
-        #[arg(long, default_value_t = FullTokenizer::MAX_TOKENS as u16, value_parser = clap::value_parser!(u16).range(1..=FullTokenizer::MAX_TOKENS as i64))]
-        max_tokens: u16,
+        dry_run: bool,
+        #[command(flatten)]
+        tokenizer: TokenizerOptions,
     },
     /// Inspect Rust files eligible for repository indexing.
     Scan {
@@ -49,6 +53,28 @@ enum Command {
     },
 }
 
+#[derive(Args)]
+struct TokenizerOptions {
+    /// Use a standalone EmbeddingGemma 2 tokenizer JSON.
+    #[arg(long, conflicts_with = "model_dir")]
+    tokenizer: Option<PathBuf>,
+    /// Locate the tokenizer in an Ollama store or Hugging Face snapshot.
+    #[arg(long)]
+    model_dir: Option<PathBuf>,
+    /// Token budget per chunk, including the document prompt.
+    #[arg(long, default_value_t = FullTokenizer::MAX_TOKENS as u16, value_parser = clap::value_parser!(u16).range(1..=FullTokenizer::MAX_TOKENS as i64))]
+    max_tokens: u16,
+}
+
+impl TokenizerOptions {
+    fn load(&self) -> gemlet::Result<FullTokenizer> {
+        match &self.tokenizer {
+            Some(path) => FullTokenizer::from_file(path),
+            None => FullTokenizer::load(self.model_dir.as_deref()),
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct ChunkOutput<'a> {
     tokenizer_sha256: &'a str,
@@ -58,12 +84,7 @@ struct ChunkOutput<'a> {
 
 fn run() -> Result<(), Box<dyn Error>> {
     match Cli::parse().command {
-        Command::Chunks {
-            path,
-            tokenizer,
-            model_dir,
-            max_tokens,
-        } => {
+        Command::Chunks { path, tokenizer } => {
             if path.extension() != Some(OsStr::new("rs")) {
                 return Err(io::Error::other("chunks requires a .rs source file").into());
             }
@@ -73,21 +94,26 @@ fn run() -> Result<(), Box<dyn Error>> {
                     format!("could not read {}: {err}", path.display()),
                 )
             })?;
-            let tokenizer = match tokenizer {
-                Some(path) => FullTokenizer::from_file(&path)?,
-                None => FullTokenizer::load(model_dir.as_deref())?,
-            };
-            let report = chunks::extract(&source, usize::from(max_tokens), |title, text| {
-                tokenizer.token_count(Input::Document {
-                    text,
-                    title: Some(title),
-                })
-            })?;
+            let max_tokens = usize::from(tokenizer.max_tokens);
+            let tokenizer = tokenizer.load()?;
+            let report = chunks::with_tokenizer(&source, max_tokens, &tokenizer)?;
             let output = ChunkOutput {
                 tokenizer_sha256: tokenizer.fingerprint(),
                 report,
             };
             write_report(&output)
+        }
+        Command::Index {
+            path,
+            dry_run,
+            tokenizer,
+        } => {
+            if !dry_run {
+                return Err(io::Error::other("index currently requires --dry-run").into());
+            }
+            let max_tokens = usize::from(tokenizer.max_tokens);
+            let tokenizer = tokenizer.load()?;
+            write_report(&index_input::preview(&path, &tokenizer, max_tokens)?)
         }
         Command::Commits { path, limit } => write_report(&commits::recent(&path, limit as usize)?),
         Command::Scan { path } => write_report(&walker::scan(&path)?),

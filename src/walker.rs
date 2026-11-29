@@ -121,6 +121,13 @@ fn read_candidate(path: &Path) -> io::Result<Result<String, SkipReason>> {
 }
 
 pub(super) fn scan(root: &Path) -> Result<ScanReport, Box<dyn Error>> {
+    visit(root, |_, _| Ok(()))
+}
+
+pub(super) fn visit(
+    root: &Path,
+    mut accept: impl FnMut(&str, &str) -> Result<(), Box<dyn Error>>,
+) -> Result<ScanReport, Box<dyn Error>> {
     let root = root.canonicalize()?;
     let index_rules = load_ignore(&root, ".indexignore")?;
     let mut defaults = GitignoreBuilder::new(&root);
@@ -174,10 +181,14 @@ pub(super) fn scan(root: &Path) -> Result<ScanReport, Box<dyn Error>> {
             directories.push(Directory::open(&path)?);
         } else if path.extension() == Some(OsStr::new("rs")) {
             match read_candidate(&path)? {
-                Ok(source) => report.files.push(ScannedFile {
-                    path: report_path(relative)?,
-                    bytes: source.len(),
-                }),
+                Ok(source) => {
+                    let path = report_path(relative)?;
+                    accept(&path, &source)?;
+                    report.files.push(ScannedFile {
+                        path,
+                        bytes: source.len(),
+                    });
+                }
                 Err(reason) => report.skipped.push(SkippedFile {
                     path: report_path(relative)?,
                     reason,
