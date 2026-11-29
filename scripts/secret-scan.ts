@@ -62,17 +62,24 @@ export function scanPatchLog(log: string): Finding[] {
   const findings: Finding[] = [];
   let commit = "";
   let file = "";
-  let lineNumber = 0;
+  let lineNumber: number | undefined;
   for (const line of log.split("\n")) {
     if (line.startsWith(COMMIT_SEPARATOR)) {
       commit = line.slice(COMMIT_SEPARATOR.length);
+      file = "";
+      lineNumber = undefined;
+    } else if (line.startsWith("diff --git ")) {
+      file = "";
+      lineNumber = undefined;
+    } else if (line.startsWith("@@ ")) {
+      lineNumber = Number(/\+(\d+)/.exec(line)?.[1] ?? 0);
+    } else if (lineNumber !== undefined) {
+      if (line.startsWith("+") && file !== "") {
+        findings.push(...scanLine(line.slice(1), commit, file, lineNumber));
+      }
+      if (line.startsWith("+") || line.startsWith(" ")) lineNumber++;
     } else if (line.startsWith("+++ ")) {
       file = line === "+++ /dev/null" ? "" : line.replace(/^\+\+\+ b\//, "");
-    } else if (line.startsWith("@@")) {
-      lineNumber = Number(/\+(\d+)/.exec(line)?.[1] ?? 0);
-    } else if (line.startsWith("+") && file !== "") {
-      findings.push(...scanLine(line.slice(1), commit, file, lineNumber));
-      lineNumber++;
     }
   }
   return findings;
@@ -91,11 +98,22 @@ export function scanMessageLog(log: string): Finding[] {
 }
 
 function scanAddedFiles(range: string): Finding[] {
-  const log = git(["log", "--diff-filter=A", "--name-only", "--format=%x00%H", range]);
+  const commits = git(["rev-list", "--parents", range]).trim().split("\n").filter(Boolean);
   const findings: Finding[] = [];
-  for (const record of log.split("\u0000")) {
-    const [commit = "", ...files] = record.split("\n").filter((l) => l !== "");
-    for (const file of files.filter(isCredentialFile)) {
+  for (const record of commits) {
+    const [commit, parent] = record.split(" ");
+    const files = git([
+      "diff-tree",
+      "--root",
+      "--no-commit-id",
+      "--no-renames",
+      "--diff-filter=A",
+      "--name-only",
+      "-r",
+      "-z",
+      ...(parent ? [parent, commit] : [commit]),
+    ]);
+    for (const file of files.split("\u0000").filter(isCredentialFile)) {
       findings.push({ commit, where: file, line: 0, rule: CREDENTIAL_FILE, masked: "" });
     }
   }
@@ -104,14 +122,19 @@ function scanAddedFiles(range: string): Finding[] {
 
 function main(): number {
   const { values } = parseArgs({ options: { base: { type: "string", default: "origin/main" } } });
-  const range = `${values.base}..HEAD`;
+  const base = git(["rev-parse", "--verify", "--end-of-options", `${values.base}^{commit}`]).trim();
+  const range = `${base}..HEAD`;
   const patches = git([
     "log",
     "-p",
-    "--no-merges",
+    "--diff-merges=first-parent",
+    "--no-renames",
+    "--no-textconv",
+    "--text",
     "--no-color",
     "--no-ext-diff",
     "--unified=0",
+    "--inter-hunk-context=0",
     "--format=%x00commit %H",
     range,
   ]);
@@ -124,16 +147,19 @@ function main(): number {
   const commits = git(["rev-list", "--count", range]).trim();
 
   if (findings.length === 0) {
-    console.log(`secrets:scan: ${commits} commit(s) in ${range}, no credentials found`);
+    console.log(`secrets:scan: ${commits} commit(s) in ${values.base}..HEAD, no credentials found`);
     return 0;
   }
   for (const f of findings) {
     const at = f.line > 0 ? `${f.where}:${f.line}` : f.where;
     console.error(`${f.commit.slice(0, 10)} ${at} [${f.rule}] ${f.masked}`);
   }
-  console.error(
-    `secrets:scan: ${findings.length} finding(s). Rotate any real credential; for a false positive, add "allow-secret <rule>" on the same line.`,
-  );
+  console.error(`secrets:scan: ${findings.length} finding(s). Rotate any real credential.`);
+  if (
+    findings.some((finding) => finding.rule !== CREDENTIAL_FILE && finding.rule !== "private-key")
+  ) {
+    console.error('For a line-based false positive, add "allow-secret <rule>" on that line.');
+  }
   return 1;
 }
 

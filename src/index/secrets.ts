@@ -34,7 +34,7 @@ export const FORMAT_RULES: readonly SecretRule[] = [
   },
   {
     id: "github-token",
-    patterns: [/\b(?:ghp|gho|ghu|ghs|ghr)_[0-9a-zA-Z]{36}\b/g, /\bgithub_pat_\w{82}\b/g],
+    patterns: [/\b(?:ghp|gho|ghu|ghs|ghr)_[0-9a-zA-Z]{36,}\b/g, /\bgithub_pat_\w{82,}\b/g],
   },
   { id: "gitlab-pat", patterns: [/(?<![A-Za-z0-9])glpat-[\w-]{20,}/g] },
   {
@@ -44,7 +44,7 @@ export const FORMAT_RULES: readonly SecretRule[] = [
   {
     id: "slack",
     patterns: [
-      /\bxox[baprs]-[0-9]{10,13}-/g,
+      /\bxox[baprs]-[0-9]{10,13}-[A-Za-z0-9-]+/g,
       /hooks\.slack\.com\/(?:services|workflows|triggers)\/[A-Za-z0-9+/]{43,56}/g,
       /\bxapp-\d-[A-Z0-9]+-\d+-[a-z0-9]+/gi,
       /\bxoxe\.xox[bp]-\d-[A-Z0-9]{100,}/gi,
@@ -66,16 +66,17 @@ export const FORMAT_RULES: readonly SecretRule[] = [
   { id: "gcp-api-key", patterns: [/\bAIza[\w-]{35}\b/g] },
   { id: "npm", patterns: [/\bnpm_[a-zA-Z0-9]{36}\b/g] },
   { id: "npm-auth-token", patterns: [/_authToken\s*=\s*["']?[^\s$"'`][^\s"'`]*/g] },
-  { id: "sendgrid", patterns: [/\bSG\.[\w-]{22}\.[\w-]{43}\b/g] },
+  { id: "sendgrid", patterns: [/\bSG\.[\w-]{22}\.[\w-]{43,}\b/g] },
   {
     id: "url-password",
-    patterns: [/\b[a-z][a-z0-9+.-]*:\/\/[^\s:/@"'`]*:([^\s:/@"'`$<*][^\s:/@"'`]*)@[^\s/"'`]+/gi],
+    patterns: [/\b[a-z][a-z0-9+.-]*:\/\/[^\s:/@"'`]*:([^\s/@"'`]+)@[^\s/"'`]+/gi],
     accept: (match) => !PLACEHOLDER_PASSWORD.test(match[1] ?? ""),
   },
 ];
 
 // Documentation spells out the shape of a URL with these in the password slot.
-const PLACEHOLDER_PASSWORD = /^(?:password|passwd|pass|pwd|secret|changeme|example|x+)$/i;
+const PLACEHOLDER_PASSWORD =
+  /^(?:password|passwd|pass|pwd|secret|changeme|example|x+|\$[A-Z_]\w*|\$\{[A-Z_]\w*\}|<[^<>]+>|\*+)$/i;
 
 const MEMBER_EXPRESSION = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$/;
 
@@ -100,11 +101,12 @@ export const KEYWORD_RULES: readonly SecretRule[] = [
   {
     id: "keyword-assignment",
     patterns: [
-      /(?<![\w-])([\w-]*(?:access[_-]?token|api[_-]?key|auth[_-]?token|client[_-]?secret|credential|passw(?:or)?d|secret|token))["']?\s*([:=])\s*(["'`]?)([^\s"'`,;]{8,})/gi,
+      /(?<![\w-])([\w-]*(?:access[_-]?token|api[_-]?key|auth[_-]?token|client[_-]?secret|credential|passw(?:or)?d|secret|token))["']?\s*([:=])\s*(?:(["'`])((?:\\[^\r\n]|(?!\3)[^\\\r\n]){8,})\3|([^\s"'`,;]{8,}))/gi,
     ],
-    accept: ([, key = "", separator, quote, value = ""]) => {
+    accept: ([, key = "", separator, quote, quoted, unquoted]) => {
+      const value = quoted ?? unquoted ?? "";
       if (!looksLikeCredential(value)) return false;
-      if (quote !== "" || !/^[\w$]+$/.test(value)) return true;
+      if (quote || !/^[\w$]+$/.test(value)) return true;
       // A bare identifier is a type annotation or a variable in code, and a
       // value only in an env-style assignment such as `API_TOKEN=<value>`.
       return separator === "=" && /^[A-Z0-9_]+$/.test(key);
@@ -149,14 +151,14 @@ function isMarkedAllowed(text: string, index: number, rule: string): boolean {
   return [...lineAt(text, index).matchAll(marker)].some((m) => m[1] === rule);
 }
 
-function ruleHits(text: string, rules: readonly SecretRule[]): SecretHit[] {
+function ruleHits(text: string, rules: readonly SecretRule[], honorMarkers = true): SecretHit[] {
   const hits: SecretHit[] = [];
   for (const rule of rules) {
     for (const pattern of rule.patterns) {
       for (const match of text.matchAll(pattern)) {
         if (rule.examples?.includes(match[0]) === true) continue;
         if (rule.accept && !rule.accept(match)) continue;
-        if (isMarkedAllowed(text, match.index, rule.id)) continue;
+        if (honorMarkers && isMarkedAllowed(text, match.index, rule.id)) continue;
         hits.push({ rule: rule.id, start: match.index, end: match.index + match[0].length });
       }
     }
@@ -164,23 +166,31 @@ function ruleHits(text: string, rules: readonly SecretRule[]): SecretHit[] {
   return hits;
 }
 
-function entropyHits(text: string): SecretHit[] {
+function entropyHits(text: string, honorMarkers: boolean): SecretHit[] {
   const hits: SecretHit[] = [];
   for (const match of text.matchAll(ENTROPY_CANDIDATE)) {
     const quoted = /^["']/.test(match[0]);
     const value = quoted ? match[0].slice(1, -1) : match[0];
     if (value.length <= 20 || !BASE64_HEX_RE.test(value)) continue;
     if (shannonEntropy(value) <= ENTROPY_THRESHOLD) continue;
-    if (isMarkedAllowed(text, match.index, HIGH_ENTROPY)) continue;
+    if (honorMarkers && isMarkedAllowed(text, match.index, HIGH_ENTROPY)) continue;
     const start = match.index + (quoted ? 1 : 0);
     hits.push({ rule: HIGH_ENTROPY, start, end: start + value.length });
   }
   return hits;
 }
 
+function secretHits(text: string, honorMarkers: boolean): SecretHit[] {
+  return [
+    ...ruleHits(text, FORMAT_RULES, honorMarkers),
+    ...ruleHits(text, KEYWORD_RULES, honorMarkers),
+    ...entropyHits(text, honorMarkers),
+  ];
+}
+
 /** Every credential-shaped span in `text` that no example list or marker exempts. */
 export function findSecrets(text: string): SecretHit[] {
-  return [...ruleHits(text, FORMAT_RULES), ...ruleHits(text, KEYWORD_RULES), ...entropyHits(text)];
+  return secretHits(text, true);
 }
 
 /** Format rules only, for scanning commits where review backs the scanner up. */
@@ -195,9 +205,8 @@ export function scanForSecrets(content: string): SecretScanResult {
 
 export const REDACTED = "[REDACTED]";
 
-/** `text` with every span `findSecrets` reports replaced by `[REDACTED]`. */
 export function redactSecrets(text: string): string {
-  const hits = findSecrets(text).sort((a, b) => a.start - b.start);
+  const hits = secretHits(text, false).sort((a, b) => a.start - b.start);
   let out = "";
   let cursor = 0;
   for (const hit of hits) {

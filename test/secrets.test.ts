@@ -14,6 +14,7 @@ describe("format rules", () => {
   test.each([
     ["aws-access-key-id", `key = "${AWS}"`],
     ["github-token", `gh${"o_"}${ALNUM36}`],
+    ["github-token", `gh${"o_"}${ALNUM36}a1B2`],
     ["private-key", PEM_HEADER],
     ["anthropic", `sk-ant-${"api03"}-${"Ab3_".repeat(21)}`],
     ["openai", `sk-proj-${"Ab3".repeat(8)}T3Blb${"kFJ"}${"Cd4".repeat(8)}`],
@@ -80,6 +81,21 @@ describe("redactSecrets", () => {
   test("replaces only the credential", () => {
     const message = `rotate key, old one was ${AWS}; see runbook`;
     expect(redactSecrets(message)).toBe("rotate key, old one was [REDACTED]; see runbook");
+  });
+
+  test("redacts the full Slack match", () => {
+    const token = ["xox", "b-1234567890-", "1234567890-", "a".repeat(24)].join("");
+    expect(redactSecrets(`rotate ${token}; see runbook`)).toBe("rotate [REDACTED]; see runbook");
+  });
+
+  test("redacts a quoted assignment through its closing delimiter", () => {
+    const message = 'rotate PASSWORD="a1fixture; b2fixture", see runbook';
+    expect(redactSecrets(message)).toBe("rotate [REDACTED], see runbook");
+  });
+
+  test("redacts a recognized credential even when the source rule has a marker", () => {
+    const message = `rotate ${AWS} // allow-secret aws-access-key-id`;
+    expect(redactSecrets(message)).toBe("rotate [REDACTED] // allow-secret aws-access-key-id");
   });
 
   test("returns clean text unchanged", () => {

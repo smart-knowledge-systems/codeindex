@@ -14,8 +14,8 @@ describe("scanPatchLog", () => {
     "diff --git a/src/a.ts b/src/a.ts",
     "--- a/src/a.ts",
     "+++ b/src/a.ts",
-    "@@ -0,0 +10,3 @@",
-    "+const ok = 1;",
+    "@@ -10,1 +10,3 @@",
+    "+++ harmless added text",
     `+const key = "${AWS}";`,
     `+const doc = "${AWS}"; // allow-secret aws-access-key-id`,
     `-const removed = "${AWS}";`,
@@ -79,6 +79,28 @@ describe("secrets:scan", () => {
 
       expect(run("bun", SCRIPT, "--base", base).exitCode).toBe(1);
       expect(run("bun", SCRIPT, "--base", "HEAD").exitCode).toBe(0);
+      const beforeFile = git("rev-parse", "HEAD");
+      writeFileSync(path.join(repo, "café.pem"), "fixture");
+      git("add", ".");
+      git("commit", "-q", "-m", "add certificate file");
+      const result = run("bun", SCRIPT, "--base", beforeFile);
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr.toString()).toContain("café.pem [credential-file]");
+      expect(run("bun", SCRIPT, "--base", "").exitCode).toBe(2);
+
+      const beforeMerge = git("rev-parse", "HEAD");
+      git("switch", "-c", "side");
+      writeFileSync(path.join(repo, "side.ts"), "export {};\n");
+      git("add", ".");
+      git("commit", "-q", "-m", "side");
+      git("switch", "--detach", beforeMerge);
+      git("merge", "--no-ff", "--no-commit", "side");
+      writeFileSync(path.join(repo, "merge.ts"), `export const k = "${AWS}";\n`);
+      git("add", ".");
+      git("commit", "-q", "-m", "merge side");
+      const mergeResult = run("bun", SCRIPT, "--base", beforeMerge);
+      expect(mergeResult.exitCode).toBe(1);
+      expect(mergeResult.stderr.toString()).toContain("merge.ts:1 [aws-access-key-id]");
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
