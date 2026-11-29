@@ -8,6 +8,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use gemlet::{FullTokenizer, Input};
+use serde::Serialize;
 
 #[derive(Parser)]
 #[command(version, about = "Search tooling for codebases")]
@@ -33,6 +34,13 @@ enum Command {
     },
 }
 
+#[derive(Serialize)]
+struct ChunkOutput<'a> {
+    tokenizer_sha256: &'a str,
+    #[serde(flatten)]
+    report: chunks::ChunkReport,
+}
+
 fn run() -> Result<(), Box<dyn Error>> {
     match Cli::parse().command {
         Command::Chunks {
@@ -54,14 +62,18 @@ fn run() -> Result<(), Box<dyn Error>> {
                 Some(path) => FullTokenizer::from_file(&path)?,
                 None => FullTokenizer::load(model_dir.as_deref())?,
             };
-            let report = chunks::extract(&source, usize::from(max_tokens), |name, text| {
+            let report = chunks::extract(&source, usize::from(max_tokens), |title, text| {
                 tokenizer.token_count(Input::Document {
                     text,
-                    title: Some(name),
+                    title: Some(title),
                 })
             })?;
             let mut stdout = io::stdout().lock();
-            serde_json::to_writer_pretty(&mut stdout, &report)?;
+            let output = ChunkOutput {
+                tokenizer_sha256: tokenizer.fingerprint(),
+                report,
+            };
+            serde_json::to_writer_pretty(&mut stdout, &output)?;
             writeln!(stdout)?;
             Ok(())
         }

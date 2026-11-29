@@ -15,6 +15,8 @@ pub(super) struct ChunkReport {
 struct Chunk {
     name: String,
     kind: Kind,
+    document_title: String,
+    declaration_has_syntax_errors: bool,
     declaration_start_byte: usize,
     start_byte: usize,
     end_byte: usize,
@@ -124,12 +126,26 @@ impl<F: Fn(&str, &str) -> gemlet::Result<usize>> Chunker<'_, F> {
         let name = &self.source[name.byte_range()];
         let mut pending = vec![declaration.byte_range()];
         let mut boundaries = None;
+        let mut continuation_title = None;
+        let declaration_has_syntax_errors = declaration.has_error();
         while let Some(range) = pending.pop() {
-            let tokens = (self.count_tokens)(name, &self.source[range.clone()])?;
+            let text = &self.source[range.clone()];
+            let mut title = if range.start == declaration.start_byte() {
+                name
+            } else {
+                continuation_title.as_deref().unwrap_or(name)
+            };
+            let mut tokens = (self.count_tokens)(title, text)?;
+            if tokens > self.max_tokens && title != name && text.chars().nth(1).is_none() {
+                title = name;
+                tokens = (self.count_tokens)(title, text)?;
+            }
             if tokens <= self.max_tokens {
                 self.chunks.push(Chunk {
                     name: name.to_owned(),
                     kind,
+                    document_title: title.to_owned(),
+                    declaration_has_syntax_errors,
                     declaration_start_byte: declaration.start_byte(),
                     start_byte: range.start,
                     end_byte: range.end,
@@ -140,6 +156,9 @@ impl<F: Fn(&str, &str) -> gemlet::Result<usize>> Chunker<'_, F> {
                     tokens,
                 });
                 continue;
+            }
+            if boundaries.is_none() {
+                continuation_title = self.continuation_title(declaration)?;
             }
             let boundaries = boundaries.get_or_insert_with(|| ast_boundaries(declaration));
             let cut = split_point(self.source, &range, boundaries).ok_or_else(|| {
@@ -152,6 +171,23 @@ impl<F: Fn(&str, &str) -> gemlet::Result<usize>> Chunker<'_, F> {
             pending.extend([cut..range.end, range.start..cut]);
         }
         Ok(())
+    }
+
+    fn continuation_title(&self, declaration: Node<'_>) -> gemlet::Result<Option<String>> {
+        let Some(body) = declaration
+            .child_by_field_name("body")
+            .filter(|body| !body.is_missing())
+        else {
+            return Ok(None);
+        };
+        let signature = self.source[declaration.start_byte()..body.start_byte()]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if signature.is_empty() || (self.count_tokens)(&signature, "x")? > self.max_tokens / 2 {
+            return Ok(None);
+        }
+        Ok(Some(signature))
     }
 }
 
@@ -222,6 +258,9 @@ mod tests {
         let report = extract("fn complete() {}\nfn broken(", 2048, count_characters).unwrap();
         assert!(report.has_syntax_errors);
         assert_eq!(report.chunks[0].name, "complete");
+        assert!(!report.chunks[0].declaration_has_syntax_errors);
+        let recovered = extract("fn half() { let x = ;\n}", 2048, count_characters).unwrap();
+        assert!(recovered.chunks[0].declaration_has_syntax_errors);
     }
 
     #[test]
@@ -233,6 +272,7 @@ mod tests {
         assert_eq!(chunks[0].end_byte, source.find("0;").unwrap() + 2);
         assert_eq!(chunks[0].end_line, 2);
         assert_eq!(chunks[1].start_line, 2);
+        assert_eq!(chunks[1].document_title, "fn f()");
     }
 
     #[test]
@@ -245,7 +285,10 @@ mod tests {
             assert_eq!(chunk.declaration_start_byte, 0);
             assert_eq!(chunk.start_byte, next);
             let text = &source[chunk.start_byte..chunk.end_byte];
-            assert_eq!(chunk.tokens, count_characters("f", text).unwrap());
+            assert_eq!(
+                chunk.tokens,
+                count_characters(&chunk.document_title, text).unwrap()
+            );
             assert!(chunk.tokens <= 20);
             next = chunk.end_byte;
         }
