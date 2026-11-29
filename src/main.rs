@@ -1,4 +1,6 @@
 mod chunks;
+mod secrets;
+mod walker;
 
 use std::error::Error;
 use std::ffi::OsStr;
@@ -31,6 +33,11 @@ enum Command {
         /// Token budget per chunk, including the document prompt.
         #[arg(long, default_value_t = FullTokenizer::MAX_TOKENS as u16, value_parser = clap::value_parser!(u16).range(1..=FullTokenizer::MAX_TOKENS as i64))]
         max_tokens: u16,
+    },
+    /// Inspect Rust files eligible for repository indexing.
+    Scan {
+        #[arg(default_value = ".")]
+        path: PathBuf,
     },
 }
 
@@ -68,16 +75,21 @@ fn run() -> Result<(), Box<dyn Error>> {
                     title: Some(title),
                 })
             })?;
-            let mut stdout = io::stdout().lock();
             let output = ChunkOutput {
                 tokenizer_sha256: tokenizer.fingerprint(),
                 report,
             };
-            serde_json::to_writer_pretty(&mut stdout, &output)?;
-            writeln!(stdout)?;
-            Ok(())
+            write_report(&output)
         }
+        Command::Scan { path } => write_report(&walker::scan(&path)?),
     }
+}
+
+fn write_report(report: &impl Serialize) -> Result<(), Box<dyn Error>> {
+    let mut stdout = io::stdout().lock();
+    serde_json::to_writer_pretty(&mut stdout, report)?;
+    writeln!(stdout)?;
+    Ok(())
 }
 
 fn main() -> ExitCode {

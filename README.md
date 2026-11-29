@@ -14,6 +14,16 @@ Byte ranges are zero-based with exclusive ends. Line ranges are one-based and in
 
 Gemlet finds the tokenizer in the local Ollama or Hugging Face model cache. Use `--model-dir <path>` to choose a store or snapshot, or `--tokenizer <path>` to supply only the tokenizer JSON. The command does not load inference weights or require MLX.
 
+## Repository scan
+
+```sh
+cargo run -- scan [DIRECTORY]
+```
+
+`scan` defaults to the current directory. It reports eligible `.rs` files with repository-relative paths and byte counts. It also reports files skipped for credential filenames or contents, binary or invalid UTF-8 data, or sizes above 512 KiB. Credential findings name the matching rules. The scan is local and read-only.
+
+The walker applies soft build and dependency defaults, then `.gitignore` files from the root down, then the root `.indexignore`. Use `.indexignore` negations to override ignore rules and reopen an excluded directory before including files in it. Git metadata, local index databases, sensitive paths, and symlinks are excluded independently of ignore negations. A read or ignore-rule error fails the scan.
+
 ## Development
 
 Fresh source builds, including CI, require SSH read access to the pinned gemlet repository on `git.fugl.dev`. The CLI contract tests use a synthetic tokenizer fixture and run without a model cache.
