@@ -1,4 +1,5 @@
 mod chunks;
+mod commits;
 mod secrets;
 mod walker;
 
@@ -38,6 +39,13 @@ enum Command {
     Scan {
         #[arg(default_value = ".")]
         path: PathBuf,
+    },
+    /// List recent Git commit subjects with detected credentials redacted.
+    Commits {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=1000))]
+        limit: u32,
     },
 }
 
@@ -81,6 +89,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             };
             write_report(&output)
         }
+        Command::Commits { path, limit } => write_report(&commits::recent(&path, limit as usize)?),
         Command::Scan { path } => write_report(&walker::scan(&path)?),
     }
 }

@@ -1,4 +1,4 @@
-use std::{path::Path, sync::LazyLock};
+use std::{ops::Range, path::Path, sync::LazyLock};
 
 use regex::{Regex, RegexSet};
 
@@ -51,6 +51,13 @@ static FORMAT: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new(FORMAT_RULES.iter().map(|&(_, pattern)| pattern))
         .expect("valid credential format patterns")
 });
+static FORMAT_SPANS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    FORMAT_RULES
+        .iter()
+        .map(|&(_, pattern)| regex(pattern))
+        .collect()
+});
+static ENTROPY_CANDIDATE: LazyLock<Regex> = LazyLock::new(|| regex(r"[A-Za-z0-9+/=_-]{21,}"));
 static AWS_ACCESS_KEY: LazyLock<Regex> =
     LazyLock::new(|| regex(r"\b(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16}\b"));
 static URL_PASSWORD: LazyLock<Regex> =
@@ -71,56 +78,80 @@ fn regex(pattern: &str) -> Regex {
     Regex::new(pattern).expect("valid credential pattern")
 }
 
-pub(super) fn rules_in(source: &str) -> Vec<&'static str> {
-    let mut rules: Vec<_> = FORMAT
-        .matches(source)
-        .iter()
-        .map(|index| FORMAT_RULES[index].0)
-        .collect();
-    if AWS_ACCESS_KEY
-        .find_iter(source)
-        .any(|value| value.as_str() != "AKIAIOSFODNN7EXAMPLE")
-    {
-        rules.push("aws-access-key-id");
+fn visit_hits(source: &str, mut emit: impl FnMut(&'static str, Range<usize>)) {
+    for index in FORMAT.matches(source).iter() {
+        for span in FORMAT_SPANS[index].find_iter(source) {
+            emit(FORMAT_RULES[index].0, span.range());
+        }
     }
-    if URL_PASSWORD.captures_iter(source).any(|capture| {
+    for value in AWS_ACCESS_KEY.find_iter(source) {
+        if value.as_str() != "AKIAIOSFODNN7EXAMPLE" {
+            emit("aws-access-key-id", value.range());
+        }
+    }
+    for capture in URL_PASSWORD.captures_iter(source) {
         let value = &capture[1];
-        !REFERENCE.is_match(value) && !URL_EXAMPLE.is_match(value)
-    }) {
-        rules.push("url-password");
+        if !REFERENCE.is_match(value) && !URL_EXAMPLE.is_match(value) {
+            emit("url-password", capture.get_match().range());
+        }
     }
-    if ASSIGNMENT.captures_iter(source).any(|capture| {
-        let Some(prefix) = capture.get(0) else {
-            return false;
-        };
-        assignment_looks_sensitive(&capture[1], &capture[2], &source[prefix.end()..])
-    }) {
-        rules.push("keyword-assignment");
+    for capture in ASSIGNMENT.captures_iter(source) {
+        let start = capture.get_match().end();
+        if let Some(value) = sensitive_assignment(&capture[1], &capture[2], &source[start..]) {
+            emit("keyword-assignment", start + value.start..start + value.end);
+        }
     }
-    if AUTHORIZATION
-        .captures_iter(source)
-        .any(|capture| mixed_characters(&capture[1]))
-    {
-        rules.push("bearer-token");
+    for capture in AUTHORIZATION.captures_iter(source) {
+        let value = capture.get(1).expect("authorization value capture");
+        if mixed_characters(value.as_str()) {
+            emit("bearer-token", value.range());
+        }
     }
-    if source
-        .as_bytes()
-        .split(|&byte| !is_base64(byte))
-        .any(high_entropy)
-    {
-        rules.push("high-entropy");
+    for value in ENTROPY_CANDIDATE.find_iter(source) {
+        if high_entropy(value.as_str().as_bytes()) {
+            emit("high-entropy", value.range());
+        }
     }
+}
+
+pub(super) fn rules_in(source: &str) -> Vec<&'static str> {
+    let mut rules = Vec::new();
+    visit_hits(source, |rule, _| {
+        if !rules.contains(&rule) {
+            rules.push(rule);
+        }
+    });
     rules
 }
 
-fn assignment_looks_sensitive(key: &str, separator: &str, input: &str) -> bool {
+pub(super) fn redact_subject(subject: &str) -> String {
+    let mut spans = Vec::new();
+    visit_hits(subject, |_, range| spans.push(range));
+    spans.sort_unstable_by_key(|range| range.start);
+    let mut spans = spans.into_iter().peekable();
+    let mut redacted = String::with_capacity(subject.len());
+    let mut cursor = 0;
+    while let Some(mut span) = spans.next() {
+        while let Some(overlap) = spans.next_if(|next| next.start <= span.end) {
+            span.end = span.end.max(overlap.end);
+        }
+        redacted.push_str(&subject[cursor..span.start]);
+        redacted.push_str("[REDACTED]");
+        cursor = span.end;
+    }
+    redacted.push_str(&subject[cursor..]);
+    redacted
+}
+
+fn sensitive_assignment(key: &str, separator: &str, input: &str) -> Option<Range<usize>> {
     if let Some(&quote @ (b'"' | b'\'' | b'`')) = input.as_bytes().first() {
         let value = quoted_value(&input[1..], quote);
-        return !REFERENCE.is_match(value)
+        return (!REFERENCE.is_match(value)
             && !member_expression(value)
             && value
                 .split_whitespace()
-                .any(|part| part.len() >= 8 && mixed_characters(part));
+                .any(|part| part.len() >= 8 && mixed_characters(part)))
+        .then_some(1..1 + value.len());
     }
 
     let value = input
@@ -132,17 +163,18 @@ fn assignment_looks_sensitive(key: &str, separator: &str, input: &str) -> bool {
         || value.contains(['$', '<', '>', '{', '}', '(', ')', '[', ']'])
         || member_expression(value)
     {
-        return false;
+        return None;
     }
 
     // Bare identifiers in source are frequently type names or variable references.
-    !value
+    (!value
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'_')
         || (separator == "="
             && key
                 .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'))
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')))
+    .then_some(0..value.len())
 }
 
 fn quoted_value(input: &str, quote: u8) -> &str {
@@ -170,10 +202,6 @@ fn member_expression(value: &str) -> bool {
                 .is_some_and(|byte| byte.is_ascii_alphabetic() || matches!(byte, b'_' | b'$'))
                 && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$'))
         })
-}
-
-fn is_base64(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=' | b'-' | b'_')
 }
 
 fn high_entropy(value: &[u8]) -> bool {
@@ -269,6 +297,17 @@ mod tests {
         ]
         .join("\n");
         assert!(rules_in(&source).is_empty());
+    }
+
+    #[test]
+    fn redacts_overlapping_hits_and_preserves_unicode_and_context() {
+        let value = ["ghp_", "1aB2".repeat(9).as_str()].concat();
+        let subject = format!("café API_TOKEN=\"{value}\"; see runbook");
+        assert_eq!(
+            redact_subject(&subject),
+            "café API_TOKEN=\"[REDACTED]\"; see runbook"
+        );
+        assert_eq!(redact_subject("fix: keep notes"), "fix: keep notes");
     }
 
     #[test]

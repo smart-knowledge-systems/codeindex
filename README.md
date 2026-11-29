@@ -24,6 +24,14 @@ cargo run -- scan [DIRECTORY]
 
 The walker applies soft build and dependency defaults, then `.gitignore` files from the root down, then the root `.indexignore`. Use `.indexignore` negations to override ignore rules and reopen an excluded directory before including files in it. Git metadata, local index databases, sensitive paths, and symlinks are excluded independently of ignore negations. A read or ignore-rule error fails the scan.
 
+## Commit subjects
+
+```sh
+cargo run -- commits . --limit 20
+```
+
+`commits` reads Git history reachable from `HEAD` and emits hashes and subjects in JSON. Credential matches are replaced with `[REDACTED]` before the subject leaves the Git ingestion layer. Use `--limit` to choose how many commits to read.
+
 ## Development
 
 Fresh source builds, including CI, require SSH read access to the pinned gemlet repository on `git.fugl.dev`. The CLI contract tests use a synthetic tokenizer fixture and run without a model cache.
