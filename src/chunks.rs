@@ -180,10 +180,28 @@ impl<F: Fn(&str, &str) -> gemlet::Result<usize>> Chunker<'_, F> {
         else {
             return Ok(None);
         };
-        let signature = self.source[declaration.start_byte()..body.start_byte()]
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let mut comments = Vec::new();
+        let mut pending = vec![declaration];
+        while let Some(node) = pending.pop() {
+            if matches!(node.kind(), "line_comment" | "block_comment") {
+                comments.push(node.byte_range());
+                continue;
+            }
+            pending.extend(
+                node.named_children(&mut node.walk())
+                    .filter(|child| child.start_byte() < body.start_byte()),
+            );
+        }
+
+        comments.sort_unstable_by_key(|range| range.start);
+        let mut parts = Vec::new();
+        let mut start = declaration.start_byte();
+        for comment in comments {
+            parts.extend(self.source[start..comment.start].split_whitespace());
+            start = comment.end;
+        }
+        parts.extend(self.source[start..body.start_byte()].split_whitespace());
+        let signature = parts.join(" ");
         if signature.is_empty() || (self.count_tokens)(&signature, "x")? > self.max_tokens / 2 {
             return Ok(None);
         }
@@ -293,6 +311,35 @@ mod tests {
             next = chunk.end_byte;
         }
         assert_eq!(next, source.len());
+    }
+
+    #[test]
+    fn falls_back_to_the_name_for_a_single_expensive_character() {
+        let source = format!("fn f() {{ let _ = \"{}🌊\"; }}", "a".repeat(40));
+        let report = extract(&source, 20, |title, text| {
+            let ordinary = count_characters(title, text)?;
+            let extra = if title != "f" && text.contains('🌊') {
+                20
+            } else {
+                0
+            };
+            Ok(ordinary + extra)
+        })
+        .unwrap();
+
+        let wave = report
+            .chunks
+            .iter()
+            .find(|chunk| &source[chunk.start_byte..chunk.end_byte] == "🌊")
+            .unwrap();
+        assert_eq!(wave.document_title, "f");
+        assert_eq!(wave.tokens, 2);
+        assert!(
+            report
+                .chunks
+                .iter()
+                .any(|chunk| chunk.document_title == "fn f()")
+        );
     }
 
     #[test]
