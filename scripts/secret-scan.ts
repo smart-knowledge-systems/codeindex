@@ -133,6 +133,8 @@ function main(): number {
     "--text",
     "--no-color",
     "--no-ext-diff",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
     "--unified=0",
     "--inter-hunk-context=0",
     "--format=%x00commit %H",

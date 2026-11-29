@@ -206,7 +206,7 @@ codeindex mcp-config              # Print MCP server config for editors
 9. **Discover** cross-repo relationships from import edges across registered repos
 10. **Record** token usage and estimated costs
 
-Commit subjects are redacted before they are embedded or stored, even when the subject contains an allow marker. Keyword detection uses value heuristics to distinguish likely credentials from code references and placeholders. Passphrases without digits can go undetected. An index that already stored a credential can retain its old subject and vector across incremental updates or reindexing. Rotate any exposed credential and rebuild into a fresh index to replace those records.
+Commit subjects are redacted before they are embedded or stored, even when the subject contains an allow marker. Keyword detection uses value heuristics to distinguish likely credentials from code references and placeholders. Passphrases without digits can go undetected. An index that already stored a credential can retain its old subject and vector across incremental updates or reindexing. Hash-based skips also leave unchanged content unscanned after rule changes. Rotate any exposed credential and rebuild into a fresh index to replace those records.
 
 All writes are wrapped in transactions. Schema migrations run automatically on `init`.
 

@@ -16,6 +16,8 @@ describe("format rules", () => {
     ["github-token", `gh${"o_"}${ALNUM36}`],
     ["github-token", `gh${"o_"}${ALNUM36}a1B2`],
     ["private-key", PEM_HEADER],
+    ["datadog-api-key", `dd_api_key=${HEX.repeat(2)}`],
+    ["gcp-api-key", `AI${"za"}${"a".repeat(34)}-`],
     ["anthropic", `sk-ant-${"api03"}-${"Ab3_".repeat(21)}`],
     ["openai", `sk-proj-${"Ab3".repeat(8)}T3Blb${"kFJ"}${"Cd4".repeat(8)}`],
     ["url-password", `postgresql://admin:${"hunter2x"}@db.internal:5432/app`],
@@ -41,7 +43,7 @@ describe("keyword rules", () => {
     ["keyword-assignment", `PASSWORD=${"Tr0ub4dor"}Xhorse`],
     ["keyword-assignment", `password: "${"Tr0ub4dor"}&3"`],
     ["keyword-assignment", `HEROKU_API_KEY=${HEX.slice(0, 8)}-1a2b-3c4d-5e6f-${HEX.slice(0, 12)}`],
-    ["bearer-token", `curl -H 'Authorization: Bearer ${"a1b2c3d4"}e5f6g7h8'`],
+    ["bearer-token", `curl -H 'Authorization: bearer ${"a1b2c3d4"}e5f6g7h8'`],
   ])("%s: %s", (rule, sample) => {
     expect(rulesFor(sample)).toContain(rule);
   });
@@ -102,6 +104,14 @@ describe("redactSecrets", () => {
   test("redacts a recognized credential even when the source rule has a marker", () => {
     const message = `rotate ${AWS} // allow-secret aws-access-key-id`;
     expect(redactSecrets(message)).toBe("rotate [REDACTED] // allow-secret aws-access-key-id");
+  });
+
+  test("redacts a mixed quoted value containing punctuation", () => {
+    const message = 'rotate PASSWORD="(Sample1)$value", see runbook';
+    expect(redactSecrets(message)).toBe("rotate [REDACTED], see runbook");
+    expect(redactSecrets('reference PASSWORD="${TOKEN_V2}"')).toBe(
+      'reference PASSWORD="${TOKEN_V2}"',
+    );
   });
 
   test("returns clean text unchanged", () => {

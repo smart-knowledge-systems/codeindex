@@ -63,7 +63,13 @@ export const FORMAT_RULES: readonly SecretRule[] = [
   },
   { id: "anthropic", patterns: [/\bsk-ant-(?:api|admin)\d\d-[\w-]{80,}/g] },
   { id: "openai", patterns: [/\bsk-(?:proj-|svcacct-|admin-)?[\w-]{20,}T3BlbkFJ[\w-]{20,}/g] },
-  { id: "gcp-api-key", patterns: [/\bAIza[\w-]{35}\b/g] },
+  { id: "gcp-api-key", patterns: [/\bAIza[\w-]{35}(?![\w-])/g] },
+  {
+    id: "datadog-api-key",
+    patterns: [
+      /(?<![\w-])(?:dd|datadog)[_-]?(?:api)?[_-]?key["']?\s*[:=]\s*["']?[a-f0-9]{32}(?![\w-])/gi,
+    ],
+  },
   { id: "npm", patterns: [/\bnpm_[a-zA-Z0-9]{36}\b/g] },
   { id: "npm-auth-token", patterns: [/_authToken\s*=\s*["']?[^\s$"'`][^\s"'`]*/g] },
   { id: "sendgrid", patterns: [/\bSG\.[\w-]{22}\.[\w-]{43,}\b/g] },
@@ -78,16 +84,17 @@ export const FORMAT_RULES: readonly SecretRule[] = [
 const PLACEHOLDER_PASSWORD =
   /^(?:password|passwd|pass|pwd|secret|changeme|example|x+|\$[A-Z_]\w*|\$\{[A-Z_]\w*\}|<[^<>]+>|\*+)$/i;
 
+const REFERENCE_PLACEHOLDER = /^(?:\$[A-Z_]\w*|\$\{[\w.$]+\}|<[^<>]+>|\{\{[^{}]+\}\})$/i;
 const MEMBER_EXPRESSION = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$/;
 
 // A value worth flagging mixes letters and digits and is not a reference to
 // another value: `password = "correct-horse-battery"` in a fixture, `token =
 // this.token` and `key: ${API_KEY}` are ordinary code.
-function looksLikeCredential(value: string): boolean {
+function looksLikeCredential(value: string, quoted = false): boolean {
   return (
     /[A-Za-z]/.test(value) &&
     /\d/.test(value) &&
-    !/[$<>{}()[\]]/.test(value) &&
+    !(quoted ? REFERENCE_PLACEHOLDER : /[$<>{}()[\]]/).test(value) &&
     !MEMBER_EXPRESSION.test(value)
   );
 }
@@ -105,13 +112,7 @@ export const KEYWORD_RULES: readonly SecretRule[] = [
     ],
     accept: ([, key = "", separator, quote, quoted, unquoted]) => {
       const value = quoted ?? unquoted ?? "";
-      // Preserve detection on the leading fragment while redacting the entire quoted value.
-      if (
-        !looksLikeCredential(value) &&
-        (!quoted || !looksLikeCredential(/^[^\s"'`,;]{8,}/.exec(quoted)?.[0] ?? ""))
-      ) {
-        return false;
-      }
+      if (!looksLikeCredential(value, Boolean(quote))) return false;
       if (quote || !/^[\w$]+$/.test(value)) return true;
       // A bare identifier is a type annotation or a variable in code, and a
       // value only in an env-style assignment such as `API_TOKEN=<value>`.
@@ -120,7 +121,7 @@ export const KEYWORD_RULES: readonly SecretRule[] = [
   },
   {
     id: "bearer-token",
-    patterns: [/\b(?:Bearer|Basic)\s+([A-Za-z0-9._~+/-]{16,}=*)/g],
+    patterns: [/\b(?:Bearer|Basic)\s+([A-Za-z0-9._~+/-]{16,}=*)/gi],
     accept: (match) => looksLikeCredential(match[1] ?? ""),
   },
 ];
