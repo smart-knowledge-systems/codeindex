@@ -34,6 +34,8 @@ describe("format rules", () => {
   test("leaves a connection string without a password alone", () => {
     expect(rulesFor("DATABASE_URL=postgres://localhost/dev")).toEqual([]);
     expect(rulesFor("redis://:${PASSWORD}@cache")).toEqual([]);
+    expect(rulesFor("redis://:${PASSWORD:-x}@cache")).toEqual([]);
+    expect(rulesFor("redis://:{{password}}@cache")).toEqual([]);
     expect(rulesFor("postgresql://user:password@host:5432/db")).toEqual([]);
   });
 });
@@ -54,6 +56,7 @@ describe("keyword rules", () => {
     expect(rulesFor("apiKey: ${API_KEY}")).toEqual([]);
     expect(rulesFor("Authorization: Bearer <your-token-here>")).toEqual([]);
     expect(rulesFor("maxTokens: 4096")).toEqual([]);
+    expect(rulesFor('password: "Password must be 8+ characters"')).toEqual([]);
     expect(rulesFor("readonly secretKey: Uint8Array")).toEqual([]);
     expect(rulesFor("const derive = (rootSecretMaterial: Uint8Array) => {}")).toEqual([]);
     expect(rulesFor("const apiKey = apiKeyV2;")).toEqual([]);
@@ -112,6 +115,12 @@ describe("redactSecrets", () => {
     expect(redactSecrets('reference PASSWORD="${TOKEN_V2}"')).toBe(
       'reference PASSWORD="${TOKEN_V2}"',
     );
+  });
+
+  test("redacts a truncated quoted assignment at the line boundary", () => {
+    const prefix = 'rotate PASSWORD="sample1Example';
+    expect(redactSecrets(prefix)).toBe("rotate [REDACTED]");
+    expect(redactSecrets(prefix + "\\\nnext line")).toBe("rotate [REDACTED]\nnext line");
   });
 
   test("returns clean text unchanged", () => {

@@ -76,15 +76,15 @@ export const FORMAT_RULES: readonly SecretRule[] = [
   {
     id: "url-password",
     patterns: [/\b[a-z][a-z0-9+.-]*:\/\/[^\s:/@"'`]*:([^\s/@"'`]+)@[^\s/"'`]+/gi],
-    accept: (match) => !PLACEHOLDER_PASSWORD.test(match[1] ?? ""),
+    accept: ([, password = ""]) =>
+      !PLACEHOLDER_PASSWORD.test(password) && !REFERENCE_PLACEHOLDER.test(password),
   },
 ];
 
 // Documentation spells out the shape of a URL with these in the password slot.
-const PLACEHOLDER_PASSWORD =
-  /^(?:password|passwd|pass|pwd|secret|changeme|example|x+|\$[A-Z_]\w*|\$\{[A-Z_]\w*\}|<[^<>]+>|\*+)$/i;
-
-const REFERENCE_PLACEHOLDER = /^(?:\$[A-Z_]\w*|\$\{[\w.$]+\}|<[^<>]+>|\{\{[^{}]+\}\})$/i;
+const PLACEHOLDER_PASSWORD = /^(?:password|passwd|pass|pwd|secret|changeme|example|x+|\*+)$/i;
+const REFERENCE_PLACEHOLDER =
+  /^(?:\$[A-Z_]\w*|\$\{[\w.$]+(?::[-+=?][^{}]*)?\}|<[^<>]+>|\{\{[^{}]+\}\})$/i;
 const MEMBER_EXPRESSION = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$/;
 
 // A value worth flagging mixes letters and digits and is not a reference to
@@ -108,12 +108,18 @@ export const KEYWORD_RULES: readonly SecretRule[] = [
   {
     id: "keyword-assignment",
     patterns: [
-      /(?<![\w-])([\w-]*(?:access[_-]?token|api[_-]?key|auth[_-]?token|client[_-]?secret|credential|passw(?:or)?d|secret|token))["']?\s*([:=])\s*(?:(["'`])((?:\\[^\r\n]|(?!\3)[^\\\r\n]){8,})\3|([^\s"'`,;]{8,}))/gi,
+      /(?<![\w-])([\w-]*(?:access[_-]?token|api[_-]?key|auth[_-]?token|client[_-]?secret|credential|passw(?:or)?d|secret|token))["']?\s*([:=])\s*(?:(["'`])((?:\\(?:[^\r\n]|(?=\r?\n|$))|(?!\3)[^\\\r\n]){8,})(?:\3|(?=\r?\n|$))|([^\s"'`,;]{8,}))/gi,
     ],
     accept: ([, key = "", separator, quote, quoted, unquoted]) => {
       const value = quoted ?? unquoted ?? "";
-      if (!looksLikeCredential(value, Boolean(quote))) return false;
-      if (quote || !/^[\w$]+$/.test(value)) return true;
+      if (quote) {
+        return (
+          looksLikeCredential(value, true) &&
+          value.split(/\s+/).some((part) => part.length >= 8 && looksLikeCredential(part, true))
+        );
+      }
+      if (!looksLikeCredential(value)) return false;
+      if (!/^[\w$]+$/.test(value)) return true;
       // A bare identifier is a type annotation or a variable in code, and a
       // value only in an env-style assignment such as `API_TOKEN=<value>`.
       return separator === "=" && /^[A-Z0-9_]+$/.test(key);
@@ -213,6 +219,7 @@ export function scanForSecrets(content: string): SecretScanResult {
 export const REDACTED = "[REDACTED]";
 
 export function redactSecrets(text: string): string {
+  // A source exemption must not suppress redaction before embedding.
   const hits = secretHits(text, false).sort((a, b) => a.start - b.start);
   let out = "";
   let cursor = 0;
