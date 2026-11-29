@@ -93,6 +93,12 @@ describe("redactSecrets", () => {
     expect(redactSecrets(message)).toBe("rotate [REDACTED], see runbook");
   });
 
+  test("redacts a quoted assignment when its leading fragment matches the keyword heuristic", () => {
+    const message = 'rotate PASSWORD="a1fixture; (fixture)", see runbook';
+    expect(rulesFor(message)).toContain("keyword-assignment");
+    expect(redactSecrets(message)).toBe("rotate [REDACTED], see runbook");
+  });
+
   test("redacts a recognized credential even when the source rule has a marker", () => {
     const message = `rotate ${AWS} // allow-secret aws-access-key-id`;
     expect(redactSecrets(message)).toBe("rotate [REDACTED] // allow-secret aws-access-key-id");

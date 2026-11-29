@@ -81,11 +81,17 @@ describe("secrets:scan", () => {
       expect(run("bun", SCRIPT, "--base", "HEAD").exitCode).toBe(0);
       const beforeFile = git("rev-parse", "HEAD");
       writeFileSync(path.join(repo, "café.pem"), "fixture");
+      const controlPath = ".env.fixture\npart\tname";
+      writeFileSync(path.join(repo, controlPath), "fixture");
       git("add", ".");
       git("commit", "-q", "-m", "add certificate file");
       const result = run("bun", SCRIPT, "--base", beforeFile);
       expect(result.exitCode).toBe(1);
       expect(result.stderr.toString()).toContain("café.pem [credential-file]");
+      expect(result.stderr.toString()).toContain(
+        ".env.fixture\\u{a}part\\u{9}name [credential-file]",
+      );
+      expect(result.stderr.toString()).not.toContain(controlPath);
       expect(run("bun", SCRIPT, "--base", "").exitCode).toBe(2);
 
       const beforeMerge = git("rev-parse", "HEAD");

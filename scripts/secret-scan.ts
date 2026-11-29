@@ -30,7 +30,7 @@ function mask(secret: string): string {
 
 export function isCredentialFile(file: string): boolean {
   const name = path.posix.basename(file);
-  if (/^\.env(?:\..*)?$/.test(name)) return name !== ".env.example";
+  if (name === ".env" || name.startsWith(".env.")) return name !== ".env.example";
   return (
     /\.(?:pem|key|p12|pfx|jks|keystore)$/i.test(name) ||
     /^id_(?:rsa|dsa|ecdsa|ed25519)(?:_sk)?$/.test(name)
@@ -151,7 +151,11 @@ function main(): number {
     return 0;
   }
   for (const f of findings) {
-    const at = f.line > 0 ? `${f.where}:${f.line}` : f.where;
+    const where = f.where.replace(
+      /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu,
+      (character) => `\\u{${Number(character.codePointAt(0)).toString(16)}}`,
+    );
+    const at = f.line > 0 ? `${where}:${f.line}` : where;
     console.error(`${f.commit.slice(0, 10)} ${at} [${f.rule}] ${f.masked}`);
   }
   console.error(`secrets:scan: ${findings.length} finding(s). Rotate any real credential.`);

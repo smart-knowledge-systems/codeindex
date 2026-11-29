@@ -105,7 +105,13 @@ export const KEYWORD_RULES: readonly SecretRule[] = [
     ],
     accept: ([, key = "", separator, quote, quoted, unquoted]) => {
       const value = quoted ?? unquoted ?? "";
-      if (!looksLikeCredential(value)) return false;
+      // Preserve detection on the leading fragment while redacting the entire quoted value.
+      if (
+        !looksLikeCredential(value) &&
+        (!quoted || !looksLikeCredential(/^[^\s"'`,;]{8,}/.exec(quoted)?.[0] ?? ""))
+      ) {
+        return false;
+      }
       if (quote || !/^[\w$]+$/.test(value)) return true;
       // A bare identifier is a type annotation or a variable in code, and a
       // value only in an env-style assignment such as `API_TOKEN=<value>`.
