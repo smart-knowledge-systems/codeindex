@@ -1,15 +1,27 @@
 # cidx
 
-Rust rewrite of codeindex, a semantic search engine for codebases. The first command reports the declaration spans that will feed the index. See [SPEC.md](SPEC.md) for the retrieval and storage design.
+Rust rewrite of codeindex, a semantic search engine for codebases. The first command splits Rust declarations into model-sized chunks for indexing. See [SPEC.md](SPEC.md) for the retrieval and storage design.
 
 ```sh
 cargo run -- chunks src/main.rs
 ```
 
-`chunks` accepts one UTF-8 Rust source file and prints JSON. It reports named functions, including methods and trait signatures, and named structs, enums, traits, unions and type aliases. Byte ranges are zero-based with exclusive ends. Line ranges are one-based and inclusive. A trait range and its methods can overlap. `has_syntax_errors` identifies partial results from parser recovery.
+`chunks` accepts one UTF-8 Rust source file and prints JSON. Gemlet measures each window with the EmbeddingGemma 2 document prompt. The default limit is 2048 tokens, including the prompt and special tokens. Use `--max-tokens` to set a smaller budget. Chunking prefers AST boundaries and can split an oversized leaf at UTF-8 boundaries. It reports named functions, methods, trait signatures, structs, enums, traits, unions, and type aliases.
+
+The first window uses the declaration name as `document_title`. Continuation windows use the declaration signature when the budget leaves enough room for it, and fall back to the name when needed. Each window reports its exact `tokens` count. The report's `tokenizer_sha256` identifies the exact tokenizer JSON, including when Gemlet discovers it from a local model cache.
+
+Byte ranges are zero-based with exclusive ends. Line ranges are one-based and inclusive. `declaration_start_byte` groups windows from the same declaration. Nested declaration windows can overlap. The report's `has_syntax_errors` and each window's `declaration_has_syntax_errors` identify parser recovery. A budget too small for a source character and its document prompt fails the command.
+
+Gemlet finds the tokenizer in the local Ollama or Hugging Face model cache. Use `--model-dir <path>` to choose a store or snapshot, or `--tokenizer <path>` to supply only the tokenizer JSON. The command does not load inference weights or require MLX.
+
+## Development
+
+Fresh source builds, including CI, require SSH read access to the pinned gemlet repository on `git.fugl.dev`. The CLI contract tests use a synthetic tokenizer fixture and run without a model cache.
 
 ```sh
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
+cargo fmt --all --check
+cargo lint
+cargo test --workspace --locked
 ```
+
+`cargo lint` runs Clippy on all workspace targets with the lockfile enforced and warnings denied. Rustfmt uses the 2024 style edition.
