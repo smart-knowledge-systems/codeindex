@@ -1,2 +1,5 @@
 [alias]
 lint = "clippy --workspace --all-targets --locked -- -D warnings"
+
+[net]
+git-fetch-with-cli = true

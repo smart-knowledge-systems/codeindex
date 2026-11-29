@@ -4,7 +4,7 @@ cidx helps people and agents find where to look in a codebase. It ranks source, 
 
 ## Indexing
 
-Use native Tree-sitter grammars. Extract named function and type declarations with repository-relative paths, UTF-8 byte ranges, and line numbers. Keep scope and symbol information for keyword queries and resolving graph edges. Start with Rust, then add grammars and fixtures per language. The initial command accepts one explicit file and emits declaration spans. Repository indexing applies Git and cidx ignore rules and scans for secrets before persisting or sending source.
+Use native Tree-sitter grammars. Extract named function and type declarations with repository-relative paths, UTF-8 byte ranges, and line numbers. Keep scope and symbol information for keyword queries and resolving graph edges. Start with Rust, then add grammars and fixtures per language. The `chunks` command emits token-bounded windows for one explicit Rust file. It shares the full-model document tokenizer with gemlet inference. Repository indexing applies Git and cidx ignore rules and scans for secrets before persisting or sending source.
 
 Split long declarations at AST boundaries such as statements, match arms, and field groups. Retain enough enclosing context for each chunk to make sense independently. Use the configured document tokenizer, including its prompt and special tokens, to measure each input. If a single AST leaf exceeds the limit, split at valid UTF-8 boundaries and measure again. Keep each chunk linked to its enclosing symbol and source span for citations and aggregation.
 
