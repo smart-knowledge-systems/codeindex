@@ -196,15 +196,17 @@ codeindex mcp-config              # Print MCP server config for editors
 ### Indexing pipeline
 
 1. **Walk** the repo, respecting `.gitignore` and `.indexignore`
-2. **Scan** file content for secrets — skip files with potential API keys, tokens, or private keys
+2. **Scan** file content for secrets — skip files with potential API keys, tokens, or private keys. A false positive on one line is exempted with `allow-secret <rule>` on that line, using the rule id the skip message names; a private key cannot be exempted
 3. **Format** each file in-memory (auto-detected formatter) and SHA-256 hash — skip if unchanged. A formatter from the repo (`.codeindex.json` or auto-detected) runs only after you trust it with `codeindex config --formatter "<cmd>"`; one set in `~/.config/codeindex/config.json` always runs
 4. **Extract** an AST skeleton via tree-sitter for supported languages, or first N lines for non-code files
 5. **Extract imports** from tree-sitter skeletons into the `file_imports` table for dependency graph queries
 6. **Embed** skeletons using the configured embedding provider (batched)
-7. **Embed** recent commit messages and link to files with recency ranks
+7. **Embed** recent commit messages, with any credential in them replaced by `[REDACTED]`, and link to files with recency ranks
 8. **Summarize** directories bottom-up (cached by content hash — ~90% cost reduction on incremental reindex)
 9. **Discover** cross-repo relationships from import edges across registered repos
 10. **Record** token usage and estimated costs
+
+Commit subjects are redacted before they are embedded or stored, even when the subject contains an allow marker. Keyword detection uses value heuristics to distinguish likely credentials from code references and placeholders. Passphrases without digits can go undetected. An index that already stored a credential can retain its old subject and vector across incremental updates or reindexing. Hash-based skips also leave unchanged content unscanned after rule changes. Rotate any exposed credential and rebuild into a fresh index to replace those records.
 
 All writes are wrapped in transactions. Schema migrations run automatically on `init`.
 
@@ -278,6 +280,7 @@ bun run check            # format check + lint + typecheck
 bun run format           # oxfmt write
 bun run lint:fix         # oxlint (type-aware) with auto-fix
 bun test                 # Run tests
+bun run secrets:scan     # Check commits since origin/main for credentials
 ```
 
 ## Roadmap
