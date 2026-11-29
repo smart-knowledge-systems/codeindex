@@ -1,0 +1,33 @@
+# Rust cidx design
+
+cidx helps people and agents find where to look in a codebase. It ranks source, directories and commit history, and supports directory intent and drift. The CLI and MCP share the same search and graph operations so callers get the same rankings, limits and error behavior. cidx uses the graph for local navigation and ranking. Gortex remains a separate tool for deeper impact analysis and cross-repo contracts.
+
+## Indexing
+
+Use native Tree-sitter grammars. Extract named function and type declarations with repository-relative paths, UTF-8 byte ranges, and line numbers. Keep scope and symbol information for keyword queries and resolving graph edges. Start with Rust, then add grammars and fixtures per language. The initial command accepts one explicit file and emits declaration spans. Repository indexing applies Git and cidx ignore rules and scans for secrets before persisting or sending source.
+
+Split long declarations at AST boundaries such as statements, match arms, and field groups. Retain enough enclosing context for each chunk to make sense independently. Use the configured document tokenizer, including its prompt and special tokens, to measure each input. If a single AST leaf exceeds the limit, split at valid UTF-8 boundaries and measure again. Keep each chunk linked to its enclosing symbol and source span for citations and aggregation.
+
+Incremental updates replace a changed file's chunks and edges together and remove them for deleted or newly excluded files. A successful traversal records coverage for the revision and rules it used. Status and health checks use that record to report missing files and incomplete runs. Directory summaries and commit history remain separate retrieval signals linked to indexed files.
+
+## Retrieval
+
+Retrieve semantic and BM25 candidates at chunk level and fuse their rankings. Raise BM25 weight continuously with identifier density so a mixed query can use both channels. Use a small explicit equivalence table for natural-language expansion. Keep original terms and preserve a separate route for exact symbol matches.
+
+Fold chunks into symbols, symbols into files, and files into directories. Use the strongest child as the initial aggregation rule so large symbols and files gain no advantage from extra chunks. Apply bounded summary and commit signals, and use the strongest chunk's source span as the first citation. Evaluate provenance-weighted HITS on import and call edges as an additional signal. Limit the influence of hubs so ubiquitous utility code cannot overwhelm query relevance. Expose ranking components for debugging and ablation.
+
+Provide callers, dependents and depth-limited impact through both CLI and MCP. Track how each edge was resolved so callers can distinguish structural matches from name-only candidates. Enforce a response budget after ranking and report whether results or snippets were truncated.
+
+## Embeddings and storage
+
+Extract a gemlet library before integrating model inference into cidx. Keep query and document embedding modes explicit across the provider interface. Begin with the full EmbeddingGemma 2 model. Evaluate QQI for query-only and full-index configurations on code before selecting either as a default. Index metadata records the model, backend, weight fingerprint and dimensions. A different query model or backend can share an index only through an explicit pairing validated on code queries.
+
+Distribute weights with a versioned manifest at `cdn.fugl.dev/models/<name>/<version>/manifest.json`. Verify file sizes and SHA-256 digests before activating a cached model. Resolve redistribution terms, MLX runtime distribution and the Linux provider before shipping model integration. The Rust binary and the model cache have independent release lifecycles.
+
+Use SQLite with bundled SQLite and statically linked sqlite-vec for local indexes, and PostgreSQL with pgvector for shared indexes. Storage changes come with paired migrations and backend checks. Keep the initial Rust index format separate from existing cidx indexes until a compatibility decision is made.
+
+## Verification and rollout
+
+Repair file-level eval labels against the corresponding source revision. Run both tools on the same repositories and score deduplicated ranked paths with recall at k and MRR. Record hit at k separately, along with warm and cold latency. Report identifier and natural-language queries separately and ablate the adaptive keyword weight, graph signal and vocabulary expansion. Use gemlet for the rematch to keep indexing independent of paid embedding APIs.
+
+Once local retrieval and MCP are usable, define a versioned upload contract for cidx-cloud with shared fixtures for source hashes, chunk spans and edges. The cloud embed runner uses the same validated model space as the local client. Decide where query embeddings run before replacing the cloud's forked client implementation.
