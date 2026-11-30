@@ -3,7 +3,7 @@ use std::{fs, path::Path, process::Command};
 use serde_json::{Value, json};
 
 #[test]
-fn offline_scores_rankings_and_reports_partial_coverage() {
+fn offline_scores_rankings_and_fails_incomplete_coverage_unless_allowed() {
     let scratch = tempfile::tempdir().unwrap();
     let dataset = scratch.path().join("dataset.json");
     let results = scratch.path().join("results.json");
@@ -26,7 +26,7 @@ fn offline_scores_rankings_and_reports_partial_coverage() {
             {"id": "natural", "ranked_paths": ["a.rs"], "latency_ms": 20}
         ]
     });
-    let score = || {
+    let score = |run: &Value, extra: &[&str]| {
         fs::write(&results, run.to_string()).unwrap();
         Command::new(env!("CARGO_BIN_EXE_cidx"))
             .args(["eval", "--dataset"])
@@ -34,15 +34,20 @@ fn offline_scores_rankings_and_reports_partial_coverage() {
             .arg("--results")
             .arg(&results)
             .args(["--k", "1,2"])
+            .args(extra)
             .output()
             .unwrap()
     };
-    let output = score();
+    let strict = score(&run, &[]);
+    assert!(!strict.status.success());
+    assert!(String::from_utf8_lossy(&strict.stderr).contains("--allow-partial"));
+    let output = score(&run, &["--allow-partial"]);
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert_eq!(output.stdout, strict.stdout);
     assert!(String::from_utf8_lossy(&output.stderr).contains("PARTIAL INDEX"));
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["overall"]["coverage"]["status"], "partial");
@@ -56,15 +61,16 @@ fn offline_scores_rankings_and_reports_partial_coverage() {
     assert_eq!(report["ident"]["latency"]["cold_ms"], 80.0);
     assert_eq!(report["nl"]["latency"]["warm_p95_ms"], 20.0);
 
+    run.as_object_mut().unwrap().remove("indexed_files");
+    let unknown = score(&run, &[]);
+    assert!(!unknown.status.success());
+    let report: Value = serde_json::from_slice(&unknown.stdout).unwrap();
+    assert_eq!(report["overall"]["coverage"]["status"], "unknown");
+    run["indexed_files"] = json!(["a.rs", "b.rs", "missing.rs", "other.rs"]);
+    assert!(score(&run, &[]).status.success());
+
     run["queries"].as_array_mut().unwrap().pop();
-    fs::write(&results, run.to_string()).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_cidx"))
-        .args(["eval", "--dataset"])
-        .arg(&dataset)
-        .arg("--results")
-        .arg(&results)
-        .output()
-        .unwrap();
+    let output = score(&run, &[]);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("missing result"));
 }

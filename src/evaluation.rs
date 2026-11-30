@@ -34,6 +34,9 @@ pub(crate) struct EvalArgs {
     /// Locate the matching model in an Ollama store or Hugging Face snapshot.
     #[arg(long)]
     model_dir: Option<PathBuf>,
+    /// Exit successfully even when coverage is partial or unknown.
+    #[arg(long)]
+    allow_partial: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -427,6 +430,7 @@ pub(crate) fn run(args: EvalArgs) -> Result<(), Box<dyn Error>> {
     let dataset: Dataset = read_json(&args.dataset)?;
     dataset.validate()?;
     let k: BTreeSet<_> = args.k.iter().copied().collect();
+    let allow_partial = args.allow_partial;
     let (run, observed_revision): (Run, _) = match args.results.clone() {
         Some(path) => (read_json(&path)?, None),
         None => {
@@ -459,13 +463,22 @@ pub(crate) fn run(args: EvalArgs) -> Result<(), Box<dyn Error>> {
         }
         Coverage::Complete { .. } => {}
     }
+    let complete = matches!(overall.coverage, Coverage::Complete { .. });
     crate::write_report(&Report {
         corpus: &dataset.corpus,
         checkout_revision: observed_revision,
         overall,
         nl: metrics(&pairs, indexed, &k, Some(Kind::Nl)),
         ident: metrics(&pairs, indexed, &k, Some(Kind::Ident)),
-    })
+    })?;
+    if complete || allow_partial {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "scores cover an incomplete index; pass --allow-partial to accept them",
+        )
+        .into())
+    }
 }
 
 #[cfg(test)]

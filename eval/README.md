@@ -21,7 +21,7 @@ The queries come from the TypeScript eval sets `eval/dataset.json` and `eval/cro
 - `hit` at each k: the share of queries with any labeled file in the top k.
 - `recall` at each k: the mean share of each query's labeled files found in the top k.
 - `mrr_at_10`: the mean reciprocal rank of the first labeled file, counting zero beyond rank 10.
-- `coverage`: whether every labeled file is in the index. A `partial` status lists the missing files and the command prints `PARTIAL INDEX` to stderr. An `unknown` status means the results carried no file inventory. Treat scores from either as incomplete.
+- `coverage`: whether every labeled file is in the index. A `partial` status lists the missing files and the command prints `PARTIAL INDEX` to stderr. An `unknown` status means the results carried no file inventory. Either status still prints the report but makes the command exit non-zero unless `--allow-partial` is passed. Treat scores from either as incomplete.
 - `latency`: `cold_ms` is the first query, `warm_median_ms` and `warm_p95_ms` cover the rest. The p95 uses the nearest rank. In live mode the cold time includes resolving the index and loading the model.
 
 `--k` takes comma-separated cutoffs and defaults to `1,5,10`. Live search returns at most 50 files, so live cutoffs must be 50 or less.
@@ -52,7 +52,7 @@ Live mode accepts `--postgres` and `--model-dir` like `search`, and ranks files 
 
 Live mode refuses to run unless the checkout containing `--path` is at the dataset revision. The dataset may give that revision as a full commit ID or a prefix that is unique in the checkout. The report records the checkout's full commit as `checkout_revision`, which is null when scoring a results file. The check reads the commit only, so index from a clean checkout.
 
-The corpus is TypeScript, JavaScript and Markdown. A build that indexes only Rust sources covers none of the labeled files and reports a partial index.
+The corpus is TypeScript, JavaScript and Markdown. A build that indexes only Rust sources covers none of the labeled files, reports a partial index, and needs `--allow-partial` to exit successfully.
 
 ## Score another tool
 

@@ -82,7 +82,7 @@ cargo run --locked --features mlx -- eval --dataset eval/codeindex-0732641.json 
 cargo run --locked -- eval --dataset eval/codeindex-0732641.json --results ranked.json
 ```
 
-`eval` scores deduplicated ranked file paths against a labeled dataset and prints hit and recall at each `--k` cutoff, MRR at 10, index coverage of the labeled files, and cold and warm latency as JSON, overall and per query kind. Live mode searches through the same operation as `search`. `--results` scores ranked paths that any tool wrote. See [eval/README.md](eval/README.md) for the dataset, the results format, and the benchmark procedure.
+`eval` scores deduplicated ranked file paths against a labeled dataset and prints hit and recall at each `--k` cutoff, MRR at 10, index coverage of the labeled files, and cold and warm latency as JSON, overall and per query kind. Live mode searches through the same operation as `search`. `--results` scores ranked paths that any tool wrote. Partial or unknown coverage exits non-zero after the report unless `--allow-partial` is passed. See [eval/README.md](eval/README.md) for the dataset, the results format, and the benchmark procedure.
 
 ## Development
 
