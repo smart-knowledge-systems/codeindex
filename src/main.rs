@@ -145,6 +145,9 @@ enum Command {
     Repo {
         #[command(subcommand)]
         command: RepoCommand,
+        /// Select the directory that holds the default SQLite index.
+        #[arg(long, global = true)]
+        path: Option<PathBuf>,
         #[arg(long, global = true, conflicts_with = "postgres")]
         db: Option<PathBuf>,
         #[arg(long, global = true)]
@@ -292,6 +295,9 @@ enum Command {
         format: XrefFormat,
         #[arg(long, default_value_t = graph::query::DEFAULT_LIMIT)]
         limit: usize,
+        /// Select the directory that holds the default SQLite index.
+        #[arg(long)]
+        path: Option<PathBuf>,
         #[command(flatten)]
         store: StoreArgs,
     },
@@ -299,6 +305,9 @@ enum Command {
     CrossRepo {
         #[arg(long, default_value_t = graph::query::DEFAULT_LIMIT)]
         limit: usize,
+        /// Select the directory that holds the default SQLite index.
+        #[arg(long)]
+        path: Option<PathBuf>,
         #[command(flatten)]
         store: StoreArgs,
     },
@@ -528,6 +537,7 @@ enum ModelCommand {
 #[derive(Subcommand)]
 enum RepoCommand {
     Add {
+        #[arg(id = "root")]
         path: PathBuf,
         #[arg(long)]
         name: Option<String>,
@@ -563,16 +573,30 @@ impl StoreArgs {
 }
 
 fn with_store<T>(
+    path: Option<&Path>,
     db: Option<&Path>,
     postgres: bool,
     run: impl FnOnce(storage::Target<'_>) -> Result<T, Box<dyn Error>>,
 ) -> Result<T, Box<dyn Error>> {
     if postgres {
         run(storage::Target::Postgres(&location::database_url()?))
+    } else if let Some(db) = db {
+        run(storage::Target::Sqlite(db))
     } else {
-        run(storage::Target::Sqlite(db.unwrap_or_else(|| {
-            Path::new(location::DEFAULT_SQLITE_NAME)
-        })))
+        let selected = walker::ScanRoot::open(path.unwrap_or_else(|| Path::new(".")))?;
+        let top = hooks::worktree_top(&selected).map_err(|error| {
+            io::Error::other(format!(
+                "{error}. Pass --db or --postgres outside a Git repository"
+            ))
+        })?;
+        let directory = if path.is_some() {
+            selected.path()
+        } else {
+            &top
+        };
+        run(storage::Target::Sqlite(
+            &directory.join(location::DEFAULT_SQLITE_NAME),
+        ))
     }
 }
 
@@ -586,7 +610,7 @@ fn repository_path(
     if db.is_none() && !postgres {
         return Err(io::Error::other("--repo requires --db or --postgres").into());
     }
-    with_store(db, postgres, |target| {
+    with_store(None, db, postgres, |target| {
         Ok(storage::registry::named(target, name)?
             .repository
             .root
@@ -928,9 +952,12 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         Command::Repo {
             command,
+            path,
             db,
             postgres,
-        } => with_store(db.as_deref(), postgres, |target| run_repo(target, command)),
+        } => with_store(path.as_deref(), db.as_deref(), postgres, |target| {
+            run_repo(target, command)
+        }),
         Command::Check {
             path,
             store,
@@ -1086,20 +1113,27 @@ fn run() -> Result<(), Box<dyn Error>> {
             symbol,
             format,
             limit,
+            path,
             store,
-        } => with_store(store.db.as_deref(), store.postgres, |target| {
-            write_text(&cross_repo::xref(
-                target,
-                &symbol,
-                limit,
-                matches!(format, XrefFormat::Json),
-            )?)
-        }),
-        Command::CrossRepo { limit, store } => {
-            with_store(store.db.as_deref(), store.postgres, |target| {
-                write_report(&cross_repo::report(target, limit)?)
-            })
-        }
+        } => with_store(
+            path.as_deref(),
+            store.db.as_deref(),
+            store.postgres,
+            |target| {
+                write_text(&cross_repo::xref(
+                    target,
+                    &symbol,
+                    limit,
+                    matches!(format, XrefFormat::Json),
+                )?)
+            },
+        ),
+        Command::CrossRepo { limit, path, store } => with_store(
+            path.as_deref(),
+            store.db.as_deref(),
+            store.postgres,
+            |target| write_report(&cross_repo::report(target, limit)?),
+        ),
         Command::Graph {
             format,
             limit,

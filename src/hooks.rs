@@ -70,9 +70,13 @@ pub(crate) fn hooks_path_override(root: &ScanRoot) -> Result<Option<String>, Box
     }
 }
 
+pub(crate) fn worktree_top(root: &ScanRoot) -> Result<PathBuf, Box<dyn Error>> {
+    Ok(rev_parse_path(root, &["--show-toplevel"])?.canonicalize()?)
+}
+
 /// The indexed directory relative to the worktree's top level, empty for the top level itself.
 pub(crate) fn worktree_subdirectory(root: &ScanRoot) -> Result<String, Box<dyn Error>> {
-    let top = rev_parse_path(root, &["--show-toplevel"])?.canonicalize()?;
+    let top = worktree_top(root)?;
     let relative = root.path().strip_prefix(&top).map_err(|_| {
         io::Error::other("the directory is not inside the Git worktree it belongs to")
     })?;

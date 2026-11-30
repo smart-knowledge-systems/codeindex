@@ -706,3 +706,50 @@ mod mcp {
         reader.join().unwrap();
     }
 }
+
+#[test]
+fn repository_reports_find_the_worktree_index_and_require_it_to_exist() {
+    let (scratch, root) = repository(&[("src/app.ts", "export function run() {}")]);
+    let outside = scratch.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let db = root.join(".cidx-rust.db");
+    let nested = root.join("src");
+    let reports: [&[&str]; 3] = [
+        &["repo", "list"],
+        &["xref", "run", "--format", "json"],
+        &["cross-repo"],
+    ];
+    let run = |dir: &Path, args: &[&str], extra: &[&str]| {
+        command(env!("CARGO_BIN_EXE_cidx"))
+            .current_dir(dir)
+            .args(args)
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    for args in reports {
+        let missing = run(&nested, args, &[]);
+        let stderr = String::from_utf8_lossy(&missing.stderr);
+        assert!(
+            !missing.status.success() && stderr.contains("no cidx index at"),
+            "{stderr}"
+        );
+        assert!(stderr.contains(db.to_str().unwrap()), "{stderr}");
+        let no_repository = run(&outside, args, &[]);
+        let stderr = String::from_utf8_lossy(&no_repository.stderr);
+        assert!(
+            !no_repository.status.success() && stderr.contains("Pass --db or --postgres"),
+            "{stderr}"
+        );
+    }
+    assert!(!db.exists());
+    assert!(!nested.join(".cidx-rust.db").exists());
+    assert!(!outside.join(".cidx-rust.db").exists());
+
+    json(&cidx(&["init", "--db", db.to_str().unwrap()]));
+    for args in reports {
+        json(&run(&nested, args, &[]));
+        json(&run(&outside, args, &["--path", root.to_str().unwrap()]));
+        json(&run(&outside, args, &["--db", db.to_str().unwrap()]));
+    }
+}

@@ -59,10 +59,9 @@ impl SearchRoot {
         location: &crate::location::Location,
         scope: &Scope,
     ) -> Result<Vec<Self>, Box<dyn std::error::Error>> {
-        let registry = crate::storage::registry::repositories(location.target())?;
         let project = &location.key;
         if *scope == Scope::Project {
-            let name = registry
+            let name = crate::storage::registry::project_repositories(location.target())?
                 .iter()
                 .find(|entry| entry.repository.root == *project)
                 .map(|entry| entry.repository.name.clone())
@@ -81,6 +80,7 @@ impl SearchRoot {
                 in_project: true,
             }]);
         }
+        let registry = crate::storage::registry::repositories(location.target())?;
         if let Scope::Named(names) = scope {
             for name in names {
                 let entry = registry

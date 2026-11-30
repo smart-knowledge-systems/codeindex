@@ -1,13 +1,13 @@
 use std::{error::Error, io};
 
 use postgres::{GenericClient, IsolationLevel};
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use rusqlite::TransactionBehavior;
 use serde::Serialize;
 
 use super::{
-    POSTGRES_FORMAT_ID, SCHEMA_VERSION, SqliteState, Target, check_sqlite_header, check_version,
-    checkpoint, connect_postgres, migrate_sqlite, open_sqlite, resolve_sqlite_search_path,
-    sqlite_state,
+    POSTGRES_FORMAT_ID, SCHEMA_VERSION, SqliteState, Target, check_version, checkpoint,
+    connect_postgres, migrate_sqlite, open_existing_sqlite, open_sqlite,
+    resolve_sqlite_search_path, sqlite_state,
 };
 
 #[derive(Clone, Debug, Serialize)]
@@ -122,21 +122,34 @@ pub(crate) fn pg_version(client: &mut impl GenericClient) -> Result<Option<i32>,
 }
 
 pub(crate) fn repositories(target: Target<'_>) -> Result<Vec<RepositoryStatus>, Box<dyn Error>> {
+    read_repositories(target, false)
+}
+
+#[cfg(feature = "inference")]
+pub(crate) fn project_repositories(
+    target: Target<'_>,
+) -> Result<Vec<RepositoryStatus>, Box<dyn Error>> {
+    read_repositories(target, true)
+}
+
+fn read_repositories(
+    target: Target<'_>,
+    allow_absent: bool,
+) -> Result<Vec<RepositoryStatus>, Box<dyn Error>> {
     match target {
         Target::Sqlite(path) => {
-            let path = resolve_sqlite_search_path(path)?;
-            if !path.try_exists()? {
+            if allow_absent && !resolve_sqlite_search_path(path)?.try_exists()? {
                 return Ok(Vec::new());
             }
-            check_sqlite_header(&path)?;
-            let mut connection = Connection::open_with_flags(
-                path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-            )?;
-            connection.pragma_update(None, "trusted_schema", false)?;
+            let mut connection = open_existing_sqlite(path)?;
             let tx = connection.transaction()?;
             match sqlite_state(&tx)? {
-                SqliteState::Empty => return Ok(Vec::new()),
+                SqliteState::Empty if allow_absent => return Ok(Vec::new()),
+                SqliteState::Empty => {
+                    return Err(
+                        std::io::Error::other("no cidx index in the SQLite database").into(),
+                    );
+                }
                 SqliteState::Owned(version) if version < SCHEMA_VERSION => return Ok(Vec::new()),
                 SqliteState::Owned(version) => check_version("SQLite", version)?,
             }
@@ -170,8 +183,12 @@ pub(crate) fn repositories(target: Target<'_>) -> Result<Vec<RepositoryStatus>, 
                 .isolation_level(IsolationLevel::RepeatableRead)
                 .start()?;
             tx.batch_execute("SET LOCAL search_path = pg_catalog")?;
-            let Some(version) = pg_version(&mut tx)? else {
-                return Ok(Vec::new());
+            let version = match pg_version(&mut tx)? {
+                Some(version) => version,
+                None if allow_absent => return Ok(Vec::new()),
+                None => {
+                    return Err(io::Error::other("no cidx index in the PostgreSQL database").into());
+                }
             };
             if version < SCHEMA_VERSION {
                 return Ok(Vec::new());

@@ -1,7 +1,6 @@
 use std::error::Error;
 
 use postgres::IsolationLevel;
-use rusqlite::{Connection, OpenFlags};
 
 use crate::{
     cross_repo::{Declaration, Reference},
@@ -9,8 +8,8 @@ use crate::{
 };
 
 use super::{
-    SCHEMA_VERSION, SqliteState, Target, check_sqlite_header, check_version, connect_postgres,
-    registry, resolve_sqlite_search_path, sqlite_state,
+    SCHEMA_VERSION, SqliteState, Target, check_version, connect_postgres, open_existing_sqlite,
+    registry, sqlite_state,
 };
 
 fn declaration_sql(schema: &str, symbol: &str) -> String {
@@ -42,19 +41,14 @@ pub(crate) fn inventory(
 ) -> Result<(Vec<Declaration>, Vec<Reference>), Box<dyn Error>> {
     let (mut declarations, mut references) = match target {
         Target::Sqlite(path) => {
-            let path = resolve_sqlite_search_path(path)?;
-            if !path.try_exists()? {
-                return Ok(Default::default());
-            }
-            check_sqlite_header(&path)?;
-            let mut connection = Connection::open_with_flags(
-                path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-            )?;
-            connection.pragma_update(None, "trusted_schema", false)?;
+            let mut connection = open_existing_sqlite(path)?;
             let tx = connection.transaction()?;
             match sqlite_state(&tx)? {
-                SqliteState::Empty => return Ok(Default::default()),
+                SqliteState::Empty => {
+                    return Err(
+                        std::io::Error::other("no cidx index in the SQLite database").into(),
+                    );
+                }
                 SqliteState::Owned(version) if version < SCHEMA_VERSION => {
                     return Ok(Default::default());
                 }
@@ -96,9 +90,8 @@ pub(crate) fn inventory(
                 .isolation_level(IsolationLevel::RepeatableRead)
                 .start()?;
             tx.batch_execute("SET LOCAL search_path = pg_catalog")?;
-            let Some(version) = registry::pg_version(&mut tx)? else {
-                return Ok(Default::default());
-            };
+            let version = registry::pg_version(&mut tx)?
+                .ok_or_else(|| std::io::Error::other("no cidx index in the PostgreSQL database"))?;
             if version < SCHEMA_VERSION {
                 return Ok(Default::default());
             }

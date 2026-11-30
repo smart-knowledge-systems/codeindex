@@ -450,6 +450,20 @@ pub(crate) fn resolve_sqlite_search_path(path: &Path) -> io::Result<PathBuf> {
     Ok(parent.canonicalize()?.join(name))
 }
 
+fn open_existing_sqlite(path: &Path) -> Result<Connection, Box<dyn Error>> {
+    let path = resolve_sqlite_search_path(path)?;
+    if !path.try_exists()? {
+        return Err(io::Error::other(format!("no cidx index at {}", path.display())).into());
+    }
+    check_sqlite_header(&path)?;
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    connection.pragma_update(None, "trusted_schema", false)?;
+    Ok(connection)
+}
+
 fn open_sqlite(path: &Path) -> Result<Connection, Box<dyn Error>> {
     let path = std::path::absolute(path)?;
     let name = path
