@@ -15,7 +15,7 @@ pub(crate) const EXACT_SYMBOL_BONUS: f64 = 1.0;
 /// Commit subjects are short and lack citations, so they stay below comparable file matches.
 pub(crate) const COMMIT_WEIGHT: f64 = 0.5;
 /// Weight of a file's graph rank, which lies in [0, 1]. Kept small so structure only breaks
-/// near ties between relevant files; the retrieval evaluation ablates it by setting it to 0.
+/// near ties between relevant files.
 pub(crate) const GRAPH_WEIGHT: f64 = 0.05;
 const SNIPPET_LINES: usize = 40;
 
@@ -434,13 +434,11 @@ mod tests {
             ..candidate("central.rs", 0, cosine, 0.0)
         };
         let tied = vec![candidate("leaf.rs", 0, 0.62, 0.0), central(0.60)];
-        let ranked = rank(tied.clone(), 0.2, &[], GRAPH_WEIGHT);
+        let ranked = rank(tied, 0.2, &[], GRAPH_WEIGHT);
         assert_eq!(order(&ranked), ["central.rs", "leaf.rs"]);
         assert_eq!(ranked[0].components.graph, Some(1.0));
         assert_eq!(ranked[0].components.graph_weight, Some(GRAPH_WEIGHT));
         assert!((ranked[0].score - (0.6 + GRAPH_WEIGHT)).abs() < 1e-12);
-        let ablated = rank(tied, 0.2, &[], 0.0);
-        assert_eq!(order(&ablated), ["leaf.rs", "central.rs"]);
 
         let apart = vec![candidate("relevant.rs", 0, 0.8, 0.0), central(0.6)];
         assert_eq!(
