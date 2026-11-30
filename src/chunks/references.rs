@@ -142,6 +142,34 @@ const RECEIVER_FIELDS: &[&str] = &[
     "qualifier",
 ];
 
+/// Callees whose value is computed at the call, such as `f(a)(b)` or `handlers[key](x)`, so no
+/// declaration name identifies the target. The inner call of a curried call is recorded on its
+/// own.
+const COMPUTED_CALLEES: &[&str] = &[
+    "call_expression",
+    "call",
+    "function_call",
+    "invocation_expression",
+    "method_invocation",
+    "function_call_expression",
+    "member_call_expression",
+    "scoped_call_expression",
+    "subscript_expression",
+    "subscript",
+    "index_expression",
+    "element_access_expression",
+    "element_reference",
+    "bracket_index_expression",
+    "indexing_expression",
+    "array_access",
+    "await_expression",
+    "arrow_function",
+    "function_expression",
+    "lambda",
+    "closure_expression",
+    "parenthesized_expression",
+];
+
 /// Splits a callee or type expression into its name and the qualifier before it.
 fn split_name(node: Node<'_>, source: &str) -> Option<(String, Option<String>)> {
     if is_name(node) {
@@ -163,13 +191,29 @@ fn split_name(node: Node<'_>, source: &str) -> Option<(String, Option<String>)> 
         "parenthesized_expression" => return None,
         _ => {}
     }
-    let name = NAME_FIELDS
+    let field_receiver = RECEIVER_FIELDS
+        .iter()
+        .find_map(|field| node.child_by_field_name(field));
+    let name = match NAME_FIELDS
         .iter()
         .find_map(|field| node.child_by_field_name(field))
-        .or_else(|| node.named_child(node.named_child_count().checked_sub(1)?))?;
-    let receiver = RECEIVER_FIELDS
-        .iter()
-        .find_map(|field| node.child_by_field_name(field))
+    {
+        Some(name) => name,
+        None => {
+            let last = node.named_child(node.named_child_count().checked_sub(1)?)?;
+            // A lone receiver, as in Elixir's `fun.(x)`, or trailing arguments name no member.
+            if field_receiver.is_some_and(|receiver| receiver.id() == last.id())
+                || last.kind().contains("argument")
+            {
+                return None;
+            }
+            last
+        }
+    };
+    if COMPUTED_CALLEES.contains(&name.kind()) {
+        return None;
+    }
+    let receiver = field_receiver
         .or_else(|| node.named_child(0))
         .filter(|receiver| receiver.id() != name.id());
     Some((
@@ -249,7 +293,9 @@ fn types_in(node: Node<'_>, source: &str) -> Vec<Found> {
     }
 }
 
-fn binding_of_declarator(node: Node<'_>, source: &str) -> Option<String> {
+/// The local names bound by the declaration around a `require` or `@import`, each name of a
+/// destructuring pattern included.
+fn bindings_of_declarator(node: Node<'_>, source: &str) -> Vec<String> {
     let declarator = std::iter::successors(node.parent(), Node::parent)
         .take(3)
         .find(|parent| {
@@ -257,11 +303,50 @@ fn binding_of_declarator(node: Node<'_>, source: &str) -> Option<String> {
                 parent.kind(),
                 "variable_declarator" | "assignment_statement" | "variable_declaration"
             )
-        })?;
-    let name = declarator
-        .child_by_field_name("name")
-        .or_else(|| child_of_kind(declarator, &["variable_list", "identifier"]))?;
-    last_name(name, source).map(str::to_owned)
+        });
+    declarator
+        .and_then(|declarator| {
+            declarator
+                .child_by_field_name("name")
+                .or_else(|| child_of_kind(declarator, &["variable_list", "identifier"]))
+        })
+        .map(|name| bound_names(name, source))
+        .unwrap_or_default()
+}
+
+fn bound_names(node: Node<'_>, source: &str) -> Vec<String> {
+    match node.kind() {
+        "object_pattern" | "array_pattern" => named_children(node)
+            .into_iter()
+            .flat_map(|part| match part.kind() {
+                "pair_pattern" => part
+                    .child_by_field_name("value")
+                    .map(|value| bound_names(value, source))
+                    .unwrap_or_default(),
+                "object_assignment_pattern" | "assignment_pattern" => part
+                    .child_by_field_name("left")
+                    .map(|left| bound_names(left, source))
+                    .unwrap_or_default(),
+                "comment" => Vec::new(),
+                _ => bound_names(part, source),
+            })
+            .collect(),
+        _ => last_name(node, source)
+            .map(str::to_owned)
+            .into_iter()
+            .collect(),
+    }
+}
+
+/// One import of `target` per name it binds, or one without a binding.
+fn imports_binding(target: String, bindings: Vec<String>) -> Vec<Found> {
+    if bindings.is_empty() {
+        return vec![Found::Import(target, None)];
+    }
+    bindings
+        .into_iter()
+        .map(|binding| Found::Import(target.clone(), Some(binding)))
+        .collect()
 }
 
 fn ecmascript(node: Node<'_>, source: &str) -> Vec<Found> {
@@ -293,13 +378,7 @@ fn ecmascript(node: Node<'_>, source: &str) -> Vec<Found> {
                     }
                 }
             }
-            if bindings.is_empty() {
-                return vec![Found::Import(specifier, None)];
-            }
-            bindings
-                .into_iter()
-                .map(|binding| Found::Import(specifier.clone(), Some(binding)))
-                .collect()
+            imports_binding(specifier, bindings)
         }
         "call_expression" => {
             let function = node.child_by_field_name("function");
@@ -309,9 +388,10 @@ fn ecmascript(node: Node<'_>, source: &str) -> Vec<Found> {
                 return node
                     .child_by_field_name("arguments")
                     .and_then(|arguments| string_content(arguments, source))
-                    .map(|specifier| Found::Import(specifier, binding_of_declarator(node, source)))
-                    .into_iter()
-                    .collect();
+                    .map(|specifier| {
+                        imports_binding(specifier, bindings_of_declarator(node, source))
+                    })
+                    .unwrap_or_default();
             }
             call_at(function, source)
         }
@@ -328,9 +408,18 @@ fn ecmascript(node: Node<'_>, source: &str) -> Vec<Found> {
     }
 }
 
+/// The call of `callee`, unless the callee is computed rather than named.
 fn call_at(callee: Option<Node<'_>>, source: &str) -> Vec<Found> {
-    callee
-        .and_then(|callee| split_name(callee, source))
+    call_named(
+        callee.filter(|callee| !COMPUTED_CALLEES.contains(&callee.kind())),
+        source,
+    )
+}
+
+/// The call that `node` names through its own name and receiver fields, such as a Java
+/// `method_invocation` or a Ruby `call`.
+fn call_named(node: Option<Node<'_>>, source: &str) -> Vec<Found> {
+    node.and_then(|node| split_name(node, source))
         .map(|(name, qualifier)| Found::Call(name, qualifier))
         .into_iter()
         .collect()
@@ -521,7 +610,7 @@ fn java(node: Node<'_>, source: &str) -> Vec<Found> {
             })
             .into_iter()
             .collect(),
-        "method_invocation" => call_at(Some(node), source),
+        "method_invocation" => call_named(Some(node), source),
         "object_creation_expression" => call_at(node.child_by_field_name("type"), source),
         "superclass" | "super_interfaces" | "extends_interfaces" => types_in(node, source),
         _ => Vec::new(),
@@ -688,7 +777,7 @@ fn php(node: Node<'_>, source: &str) -> Vec<Found> {
             .collect(),
         "function_call_expression" => call_at(node.child_by_field_name("function"), source),
         "member_call_expression" | "nullsafe_member_call_expression" | "scoped_call_expression" => {
-            call_at(Some(node), source)
+            call_named(Some(node), source)
         }
         "object_creation_expression" => {
             call_at(child_of_kind(node, &["name", "qualified_name"]), source)
@@ -731,7 +820,7 @@ fn ruby(node: Node<'_>, source: &str) -> Vec<Found> {
                             .collect()
                     })
                     .unwrap_or_default(),
-                _ => call_at(Some(node), source),
+                _ => call_named(Some(node), source),
             }
         }
         "superclass" => named_children(node)
@@ -751,9 +840,8 @@ fn lua(node: Node<'_>, source: &str) -> Vec<Found> {
         return node
             .child_by_field_name("arguments")
             .and_then(|arguments| string_content(arguments, source))
-            .map(|module| Found::Import(module, binding_of_declarator(node, source)))
-            .into_iter()
-            .collect();
+            .map(|module| imports_binding(module, bindings_of_declarator(node, source)))
+            .unwrap_or_default();
     }
     call_at(name, source)
 }
@@ -767,9 +855,8 @@ fn zig(node: Node<'_>, source: &str) -> Vec<Found> {
                 return Vec::new();
             }
             string_content(node, source)
-                .map(|path| Found::Import(path, binding_of_declarator(node, source)))
-                .into_iter()
-                .collect()
+                .map(|path| imports_binding(path, bindings_of_declarator(node, source)))
+                .unwrap_or_default()
         }
         "call_expression" => call_at(node.child_by_field_name("function"), source),
         _ => Vec::new(),
@@ -1034,6 +1121,63 @@ mod tests {
         assert_eq!(
             of_kind(&tsx, Call),
             [("C", "Item", "Widget"), ("C", "f", "")]
+        );
+    }
+
+    #[test]
+    fn names_no_target_for_curried_or_indexed_callees() {
+        let cases = [
+            (
+                SourceKind::Typescript,
+                "function f() { make(a)(b); handlers[key](x); obj.get(c)(d); }\n",
+            ),
+            (
+                SourceKind::Python,
+                "def f():\n    make(a)(b)\n    handlers[key](x)\n    obj.get(c)(d)\n",
+            ),
+            (
+                SourceKind::Rust,
+                "fn f() { make(a)(b); handlers[key](x); obj.get(c)(d); }\n",
+            ),
+            (
+                SourceKind::Go,
+                "package p\nfunc f() { make(a)(b); handlers[key](x); obj.get(c)(d) }\n",
+            ),
+            (
+                SourceKind::C,
+                "void f() { make(a)(b); handlers[key](x); obj.get(c)(d); }\n",
+            ),
+            (
+                SourceKind::Lua,
+                "function f() make(a)(b); handlers[key](x); obj.get(c)(d) end\n",
+            ),
+        ];
+        for (language, source) in cases {
+            let all = references(language, source);
+            let mut names: Vec<&str> = of_kind(&all, Call)
+                .into_iter()
+                .map(|(_, target, _)| target)
+                .collect();
+            names.dedup();
+            assert_eq!(names, ["get", "make"], "{language:?}");
+        }
+    }
+
+    #[test]
+    fn binds_each_name_of_a_destructured_require() {
+        let all = references(
+            SourceKind::Javascript,
+            "const { a, b: c, d = 1, ...rest } = require('./x');\nconst [e] = require('./y');\n",
+        );
+        assert_eq!(
+            of_kind(&all, Import),
+            [
+                ("", "./x", "a"),
+                ("", "./x", "c"),
+                ("", "./x", "d"),
+                ("", "./x", "rest"),
+                ("", "./y", "e"),
+            ]
         );
     }
 
