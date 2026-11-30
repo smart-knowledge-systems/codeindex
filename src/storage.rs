@@ -391,13 +391,29 @@ fn check_version(backend: &str, version: i32) -> io::Result<()> {
     )))
 }
 
-fn require_current_version(backend: &str, version: i32) -> io::Result<()> {
-    if version < SCHEMA_VERSION {
-        return Err(io::Error::other(format!(
-            "the {backend} index uses schema {version} and needs an upgrade to {SCHEMA_VERSION}. Run cidx init"
-        )));
+#[derive(Debug)]
+pub(crate) struct UpgradeRequired {
+    backend: &'static str,
+    version: i32,
+}
+
+impl std::fmt::Display for UpgradeRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the {} index uses schema {} and needs an upgrade to {SCHEMA_VERSION}. Run cidx init",
+            self.backend, self.version
+        )
     }
-    check_version(backend, version)
+}
+
+impl Error for UpgradeRequired {}
+
+fn require_current_version(backend: &'static str, version: i32) -> Result<(), Box<dyn Error>> {
+    if version < SCHEMA_VERSION {
+        return Err(UpgradeRequired { backend, version }.into());
+    }
+    Ok(check_version(backend, version)?)
 }
 
 fn sqlite_state(connection: &Connection) -> Result<SqliteState, Box<dyn Error>> {

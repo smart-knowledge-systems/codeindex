@@ -578,10 +578,11 @@ mod infer {
                     since,
                     limit,
                     options.include_summary,
-                )?;
+                )
+                .map_err(|error| root.context(&options.scope, error))?;
                 if combined.identity.is_some() && report.identity != combined.identity {
                     return Err(crate::retrieval_scope::ScopeError(
-                        "selected repositories use different embedding models".into(),
+                        format!("repository '{}' uses a different embedding model from the other selected repositories", root.name),
                     )
                     .into());
                 }
@@ -759,7 +760,9 @@ mod infer {
             };
             let mut combined: Vec<SearchReport> = Vec::new();
             for root in roots {
-                let reports = scope.read(&root.key, &self.identity, read)?;
+                let reports = scope
+                    .read(&root.key, &self.identity, read)
+                    .map_err(|error| root.context(&options.scope, error))?;
                 for (position, mut report) in reports.into_iter().enumerate() {
                     for hit in &mut report.hits {
                         hit.repo = Some(root.name.clone());

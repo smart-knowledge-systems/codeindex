@@ -346,6 +346,15 @@ fn changed_search_merges_registered_roots_with_a_global_result_limit() {
         [remote],
     )
     .unwrap();
+    conn.execute("UPDATE repositories SET summaries = 1", [])
+        .unwrap();
+    for (root, summary) in [(project, "Project summary."), (remote, "Remote summary.")] {
+        conn.execute(
+            "INSERT INTO directories (root, path, summary) VALUES (?1, '.', ?2)",
+            [root, summary],
+        )
+        .unwrap();
+    }
     let changed = |scope, limit| {
         cidx(&[
             "search-changed",
@@ -359,12 +368,27 @@ fn changed_search_merges_registered_roots_with_a_global_result_limit() {
             "1970-01-01",
             "--limit",
             limit,
+            "--include-summary",
         ])
     };
     let limited = json(&changed("all", "1"));
     assert_eq!(limited["files"][0]["repo"], "second", "{limited}");
     assert_eq!(limited["files"][0]["in_project"], false);
     assert_eq!(limited["truncated"], true);
+    assert_eq!(
+        limited["summaries"],
+        serde_json::json!({"second:.": "Remote summary."})
+    );
+    let all = json(&changed("all", "10"));
+    assert_eq!(all["files"].as_array().unwrap().len(), 2);
+    assert_eq!(all["files"][1]["in_project"], true);
+    assert_eq!(
+        all["summaries"],
+        serde_json::json!({
+            "first:.": "Project summary.",
+            "second:.": "Remote summary."
+        })
+    );
     let named = json(&changed("first", "10"));
     assert_eq!(named["files"][0]["repo"], "first", "{named}");
     assert_eq!(named["files"][0]["in_project"], true);
@@ -375,7 +399,11 @@ fn changed_search_merges_registered_roots_with_a_global_result_limit() {
     .unwrap();
     let refused = changed("first,second", "10");
     assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("different embedding models"));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("repository 'second' uses a different embedding model"),
+        "{stderr}"
+    );
 }
 
 #[test]

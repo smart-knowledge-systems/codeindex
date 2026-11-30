@@ -39,6 +39,27 @@ impl Scope {
 }
 
 #[cfg(feature = "inference")]
+#[derive(Debug)]
+pub(crate) struct RepositorySearchError {
+    pub(crate) name: String,
+    error: Box<dyn std::error::Error>,
+}
+
+#[cfg(feature = "inference")]
+impl fmt::Display for RepositorySearchError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "repository '{}': {}", self.name, self.error)
+    }
+}
+
+#[cfg(feature = "inference")]
+impl std::error::Error for RepositorySearchError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.error.as_ref())
+    }
+}
+
+#[cfg(feature = "inference")]
 pub(crate) struct SearchRoot {
     pub(crate) key: String,
     pub(crate) name: String,
@@ -47,6 +68,22 @@ pub(crate) struct SearchRoot {
 
 #[cfg(feature = "inference")]
 impl SearchRoot {
+    pub(crate) fn context(
+        &self,
+        scope: &Scope,
+        error: Box<dyn std::error::Error>,
+    ) -> Box<dyn std::error::Error> {
+        if *scope == Scope::Project {
+            error
+        } else {
+            RepositorySearchError {
+                name: self.name.clone(),
+                error,
+            }
+            .into()
+        }
+    }
+
     pub(crate) fn summary_key(&self, directory: &str, scope: &Scope) -> String {
         if *scope == Scope::Project {
             directory.to_owned()

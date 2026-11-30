@@ -1579,6 +1579,11 @@ fn write_text(text: &str) -> Result<(), Box<dyn Error>> {
 
 #[cfg(feature = "inference")]
 fn hint(err: &(dyn Error + 'static)) -> &'static str {
+    if let Some(error) = err.downcast_ref::<retrieval_scope::RepositorySearchError>()
+        && let Some(source) = error.source()
+    {
+        return hint(source);
+    }
     match err.downcast_ref() {
         Some(retrieval::SearchFailure::ModelMismatch(_)) => {
             ". Pass --model-dir to choose the model that built the index, or run cidx index --replace-model to rebuild the index with this model"

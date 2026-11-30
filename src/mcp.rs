@@ -603,6 +603,18 @@ fn tool_error(message: impl Into<String>) -> CallToolResult {
 }
 
 fn search_diagnostic(error: &(dyn Error + 'static), fallback: &str) -> String {
+    if let Some(failure) = error.downcast_ref::<crate::retrieval_scope::RepositorySearchError>()
+        && let Some(source) = failure.source()
+    {
+        return format!(
+            "repository '{}': {}",
+            failure.name,
+            search_diagnostic(source, fallback)
+        );
+    }
+    if let Some(failure) = error.downcast_ref::<storage::UpgradeRequired>() {
+        return failure.to_string();
+    }
     if let Some(failure) = error.downcast_ref::<crate::retrieval_scope::ScopeError>() {
         return failure.to_string();
     }
