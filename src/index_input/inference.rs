@@ -263,6 +263,22 @@ pub(crate) fn check_update(
     Ok(())
 }
 
+/// Holds an exclusive lock on the worktree's `cidx-update.lock` until dropped, so updates of one
+/// checkout, such as background hook runs after quick commits, run one at a time. Outside a Git
+/// repository there is nothing to lock and updates rely on the write's generation check alone.
+fn lock_updates(location: &Location) -> Result<Option<std::fs::File>, Box<dyn Error>> {
+    let Ok(path) = crate::hooks::git_path(&location.root, "cidx-update.lock") else {
+        return Ok(None);
+    };
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)?;
+    file.lock()?;
+    Ok(Some(file))
+}
+
 /// Replaces the chunks of changed candidate files, removes those no longer eligible, and
 /// refreshes the recent commit subjects, all in one transaction.
 pub(crate) fn update(
@@ -273,6 +289,7 @@ pub(crate) fn update(
     request: &UpdateRequest,
     written_at: i64,
 ) -> Result<UpdateReport, Box<dyn Error>> {
+    let _lock = lock_updates(location)?;
     let state = storage::read_state(location.target(), &location.key)?
         .and_then(|state| state.snapshot)
         .ok_or(SearchFailure::MissingSnapshot)?;

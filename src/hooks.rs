@@ -20,7 +20,7 @@ pub(crate) struct HookPaths {
     log: PathBuf,
 }
 
-fn git_path(root: &ScanRoot, path: &str) -> Result<PathBuf, Box<dyn Error>> {
+pub(crate) fn git_path(root: &ScanRoot, path: &str) -> Result<PathBuf, Box<dyn Error>> {
     rev_parse_path(root, &["--git-path", path])
 }
 
