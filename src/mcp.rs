@@ -16,12 +16,15 @@ use rmcp::{
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    freshness, health, index_input,
+    freshness,
+    graph::query::{self, Direction, KindFilter, QueryError},
+    health, index_input,
     models::CacheFailure,
     retrieval::{
         DEFAULT_LIMIT, DEFAULT_MIN_SCORE, ResolvedScope, SearchFailure, SearchOptions, SearchScope,
         SearchSession, reject_option, validate_queries, validate_query,
     },
+    storage::{self, GraphFailure, StoredGraph},
     timestamp,
 };
 
@@ -150,6 +153,75 @@ struct CheckParameters {
 #[serde(deny_unknown_fields)]
 struct NoParameters {}
 
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct FileEdgeParameters {
+    /// Repository-relative path of an indexed file.
+    #[serde(alias = "filePath")]
+    file_path: String,
+    /// Edge kinds to include: import, call, inherits. Defaults to all.
+    kind: Option<ListParameter>,
+    /// Most edges to return, from 1 to 500. Defaults to 50.
+    limit: Option<usize>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TraceParameters {
+    /// Repository-relative path of the indexed file to start from.
+    #[serde(alias = "filePath")]
+    file_path: String,
+    /// "dependencies" (default) follows the file's imports, "importers" the files importing it.
+    direction: Option<String>,
+    /// Import levels to follow, from 1 to 10. Defaults to 10.
+    #[serde(alias = "maxDepth", alias = "depth")]
+    max_depth: Option<usize>,
+    /// Most files to return, from 1 to 500. Defaults to 50.
+    limit: Option<usize>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SymbolParameters {
+    /// A name such as save, or a qualified name such as Store::save or store.save.
+    symbol: String,
+    /// Keep only references resolved to this repository-relative file.
+    #[serde(alias = "filePath")]
+    file_path: Option<String>,
+    /// Most edges to return, from 1 to 500. Defaults to 50.
+    limit: Option<usize>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ImpactParameters {
+    /// A repository-relative indexed file, or a symbol name.
+    subject: String,
+    /// Edges to follow, from 1 to 10. Defaults to 3.
+    #[serde(alias = "maxDepth")]
+    depth: Option<usize>,
+    /// Most entries to return, from 1 to 500. Defaults to 50.
+    limit: Option<usize>,
+}
+
+/// A graph question, answered from the stored snapshot without the model.
+enum GraphWork {
+    Importers(String, KindFilter, usize),
+    Dependencies(String, KindFilter, usize),
+    Trace(String, Direction, usize, usize),
+    Callers(String, Option<String>, usize),
+    Implementors(String, Option<String>, usize),
+    Impact(String, usize, usize),
+}
+
+fn list_limit(limit: Option<usize>) -> Result<usize, QueryError> {
+    query::limit(limit.unwrap_or(query::DEFAULT_LIMIT))
+}
+
+fn kinds(kind: Option<ListParameter>) -> Result<KindFilter, QueryError> {
+    KindFilter::parse(&kind.map(Vec::from).unwrap_or_default())
+}
+
 enum Work {
     Search(String, SearchOptions),
     Batch(Vec<String>, SearchOptions),
@@ -159,6 +231,7 @@ enum Work {
     Status,
     Check(health::CheckOptions),
     Health,
+    Graph(GraphWork),
 }
 
 struct Job {
@@ -303,9 +376,124 @@ impl Server {
     async fn health(&self, Parameters(_): Parameters<NoParameters>) -> CallToolResult {
         self.submit(Work::Health).await
     }
+
+    #[tool(
+        name = "getImporters",
+        description = "List the edges from other files into an indexed file: imports, calls and inheritance, each with how it was resolved (path, module, imported or name-only). Same operation as cidx dependents.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn get_importers(
+        &self,
+        Parameters(args): Parameters<FileEdgeParameters>,
+    ) -> CallToolResult {
+        match (kinds(args.kind), list_limit(args.limit)) {
+            (Ok(kinds), Ok(limit)) => {
+                self.graph(GraphWork::Importers(args.file_path, kinds, limit))
+                    .await
+            }
+            (Err(error), _) | (_, Err(error)) => tool_error(error.to_string()),
+        }
+    }
+
+    #[tool(
+        name = "getDependencies",
+        description = "List an indexed file's edges to other files and the references that reached none, such as third-party imports. Same operation as cidx dependencies.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn get_dependencies(
+        &self,
+        Parameters(args): Parameters<FileEdgeParameters>,
+    ) -> CallToolResult {
+        match (kinds(args.kind), list_limit(args.limit)) {
+            (Ok(kinds), Ok(limit)) => {
+                self.graph(GraphWork::Dependencies(args.file_path, kinds, limit))
+                    .await
+            }
+            (Err(error), _) | (_, Err(error)) => tool_error(error.to_string()),
+        }
+    }
+
+    #[tool(
+        name = "traceImportChain",
+        description = "Follow an indexed file's resolved imports, or its importers, breadth first up to max_depth levels. Same operation as cidx trace.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn trace_import_chain(
+        &self,
+        Parameters(args): Parameters<TraceParameters>,
+    ) -> CallToolResult {
+        let request = Direction::parse(args.direction.as_deref().unwrap_or("dependencies"))
+            .and_then(|direction| {
+                Ok((
+                    direction,
+                    query::depth(args.max_depth.unwrap_or(query::MAX_DEPTH))?,
+                    list_limit(args.limit)?,
+                ))
+            });
+        match request {
+            Ok((direction, depth, limit)) => {
+                self.graph(GraphWork::Trace(args.file_path, direction, depth, limit))
+                    .await
+            }
+            Err(error) => tool_error(error.to_string()),
+        }
+    }
+
+    #[tool(
+        name = "findCallers",
+        description = "List the call sites of a symbol with the calling file, declaration and line. Each edge says whether it was resolved structurally or matched by name only. Same operation as cidx callers.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn find_callers(&self, Parameters(args): Parameters<SymbolParameters>) -> CallToolResult {
+        match list_limit(args.limit) {
+            Ok(limit) => {
+                self.graph(GraphWork::Callers(args.symbol, args.file_path, limit))
+                    .await
+            }
+            Err(error) => tool_error(error.to_string()),
+        }
+    }
+
+    #[tool(
+        name = "findImplementors",
+        description = "List types that extend, implement, conform to or mix in a name, with how each reference was resolved. Same operation as cidx implementors.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn find_implementors(
+        &self,
+        Parameters(args): Parameters<SymbolParameters>,
+    ) -> CallToolResult {
+        match list_limit(args.limit) {
+            Ok(limit) => {
+                self.graph(GraphWork::Implementors(args.symbol, args.file_path, limit))
+                    .await
+            }
+            Err(error) => tool_error(error.to_string()),
+        }
+    }
+
+    #[tool(
+        description = "List the files and declarations that reach an indexed file or a symbol through at most depth edges, nearest first, marking paths that depend on a name-only match. Same operation as cidx impact.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn impact(&self, Parameters(args): Parameters<ImpactParameters>) -> CallToolResult {
+        let request = query::depth(args.depth.unwrap_or(query::DEFAULT_DEPTH))
+            .and_then(|depth| Ok((depth, list_limit(args.limit)?)));
+        match request {
+            Ok((depth, limit)) => {
+                self.graph(GraphWork::Impact(args.subject, depth, limit))
+                    .await
+            }
+            Err(error) => tool_error(error.to_string()),
+        }
+    }
 }
 
 impl Server {
+    async fn graph(&self, work: GraphWork) -> CallToolResult {
+        self.submit(Work::Graph(work)).await
+    }
+
     async fn submit(&self, work: Work) -> CallToolResult {
         let (reply, result) = oneshot::channel();
         match self.worker.try_send(Job { work, reply }) {
@@ -330,6 +518,12 @@ fn tool_error(message: impl Into<String>) -> CallToolResult {
 }
 
 fn search_diagnostic(error: &(dyn Error + 'static), fallback: &str) -> String {
+    if let Some(failure) = error.downcast_ref::<GraphFailure>() {
+        return failure.to_string();
+    }
+    if let Some(failure) = error.downcast_ref::<QueryError>() {
+        return failure.to_string();
+    }
     match error.downcast_ref::<SearchFailure>() {
         Some(SearchFailure::ModelMismatch(_)) => {
             return format!(
@@ -433,8 +627,36 @@ fn run(
             ))
         }),
         Work::Health => json(health::health(location)),
+        Work::Graph(work) => scope
+            .ensure_current()
+            .map_err(Into::into)
+            .and_then(|()| storage::read_graph(location.target(), &location.key))
+            .and_then(|graph| answer(&graph, work)),
     };
     encoded.map_err(|error| search_diagnostic(error.as_ref(), fallback))
+}
+
+fn answer(graph: &StoredGraph, work: GraphWork) -> Result<serde_json::Value, Box<dyn Error>> {
+    match work {
+        GraphWork::Importers(file, kinds, limit) => {
+            json(query::dependents(graph, &file, &kinds, limit)?)
+        }
+        GraphWork::Dependencies(file, kinds, limit) => {
+            json(query::dependencies(graph, &file, &kinds, limit)?)
+        }
+        GraphWork::Trace(file, direction, depth, limit) => {
+            json(query::trace(graph, &file, direction, depth, limit)?)
+        }
+        GraphWork::Callers(symbol, file, limit) => {
+            json(query::callers(graph, &symbol, file.as_deref(), limit)?)
+        }
+        GraphWork::Implementors(symbol, file, limit) => {
+            json(query::implementors(graph, &symbol, file.as_deref(), limit)?)
+        }
+        GraphWork::Impact(subject, depth, limit) => {
+            json(query::impact(graph, &subject, depth, limit)?)
+        }
+    }
 }
 
 pub(crate) fn serve(scope: SearchScope) -> Result<(), Box<dyn Error>> {
