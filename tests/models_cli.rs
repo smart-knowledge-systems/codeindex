@@ -1,0 +1,439 @@
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    thread::{self, JoinHandle},
+    time::{Duration, UNIX_EPOCH},
+};
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+
+const VERSION: &str = "embeddinggemma-2/1";
+const TOKENIZER: &[u8] = include_bytes!("fixtures/word-level-tokenizer.json");
+const WEIGHTS: &[u8] = b"synthetic weights";
+
+struct Server {
+    addr: SocketAddr,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Server {
+    fn start(manifest: Value, files: &[(&str, &[u8], usize)]) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let manifest = serde_json::to_vec(&manifest).unwrap();
+        let length = manifest.len();
+        let routes: Vec<_> = [("manifest.json".to_owned(), manifest, length)]
+            .into_iter()
+            .chain(
+                files
+                    .iter()
+                    .map(|(path, bytes, length)| ((*path).to_owned(), bytes.to_vec(), *length)),
+            )
+            .collect();
+        let worker = thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = BufReader::new(&mut stream);
+                let mut line = String::new();
+                if request.read_line(&mut line).unwrap() == 0 {
+                    return;
+                }
+                let target = line.split_whitespace().nth(1).unwrap().to_owned();
+                loop {
+                    line.clear();
+                    if request.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                if let Some((_, body, length)) = routes
+                    .iter()
+                    .find(|(path, _, _)| target == format!("/models/{VERSION}/{path}"))
+                {
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                    stream.write_all(body).unwrap();
+                } else {
+                    stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .unwrap();
+                }
+            }
+        });
+        Self {
+            addr,
+            worker: Some(worker),
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}/models", self.addr)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = TcpStream::connect(self.addr);
+        self.worker.take().unwrap().join().unwrap();
+    }
+}
+
+fn descriptor(path: &str, bytes: &[u8]) -> Value {
+    json!({
+        "path": path,
+        "size": bytes.len(),
+        "sha256": format!("{:x}", Sha256::digest(bytes))
+    })
+}
+
+fn cidx(data: &TempDir) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cidx"));
+    command
+        .env("CIDX_DATA_DIR", data.path())
+        .env_remove("CIDX_MODEL_BASE_URL");
+    command
+}
+
+fn model(data: &TempDir, subcommand: &str) -> Output {
+    cidx(data).args(["model", subcommand]).output().unwrap()
+}
+
+fn version_path(data: &TempDir) -> PathBuf {
+    data.path().join("models").join(VERSION)
+}
+
+fn report(output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|err| panic!("{err}: {}", String::from_utf8_lossy(&output.stderr)))
+}
+
+#[test]
+fn fetch_verify_and_use_the_default_model_cache() {
+    let data = tempfile::tempdir().unwrap();
+    let mut remote_weights = descriptor("nested/weights", WEIGHTS);
+    remote_weights["modified_ns"] = json!(1);
+    let server = Server::start(
+        json!({"files": [descriptor("tokenizer.json", TOKENIZER), remote_weights]}),
+        &[
+            ("tokenizer.json", TOKENIZER, TOKENIZER.len()),
+            ("nested/weights", WEIGHTS, WEIGHTS.len()),
+        ],
+    );
+    let output = cidx(&data)
+        .env("CIDX_MODEL_BASE_URL", server.base_url())
+        .args(["model", "fetch"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    let fetched = report(&output);
+    assert_eq!(fetched["name"], "embeddinggemma-2");
+    assert_eq!(fetched["version"], "1");
+    assert_eq!(fetched["verified"], true);
+    assert_eq!(
+        Path::new(fetched["path"].as_str().unwrap()),
+        version_path(&data)
+    );
+    assert_eq!(
+        fs::read(version_path(&data).join("nested/weights")).unwrap(),
+        WEIGHTS
+    );
+    let marker: Value =
+        serde_json::from_slice(&fs::read(version_path(&data).join(".verified")).unwrap()).unwrap();
+    let modified = fs::metadata(version_path(&data).join("nested/weights"))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(UNIX_EPOCH)
+        .unwrap();
+    assert_eq!(
+        marker["files"][1]["modified_ns"].as_u64().map(u128::from),
+        Some(modified.as_nanos()),
+        "fetch records the local time instead of the manifest's"
+    );
+
+    drop(server);
+    assert_eq!(report(&model(&data, "fetch")), fetched);
+    for operation in ["status", "verify"] {
+        let output = model(&data, operation);
+        assert!(output.status.success(), "{:?}", output);
+        assert_eq!(report(&output), json!([fetched]));
+    }
+
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/chunks.rs");
+    let chunks = || cidx(&data).arg("chunks").arg(&source).output().unwrap();
+    assert_eq!(
+        report(&chunks())["tokenizer_sha256"],
+        format!("{:x}", Sha256::digest(TOKENIZER))
+    );
+
+    fs::write(
+        version_path(&data).join("nested/weights"),
+        b"changed weights!!",
+    )
+    .unwrap();
+    let status = model(&data, "status");
+    assert!(status.status.success());
+    assert_eq!(report(&status)[0]["verified"], false);
+    let verify = model(&data, "verify");
+    assert!(!verify.status.success());
+    assert_eq!(report(&verify)[0]["verified"], false);
+    assert!(
+        chunks().status.success(),
+        "chunking reads only the tokenizer"
+    );
+
+    fs::write(
+        version_path(&data).join("tokenizer.json"),
+        [TOKENIZER, b"\n"].concat(),
+    )
+    .unwrap();
+    let chunks_output = chunks();
+    assert!(!chunks_output.status.success());
+    let stderr = String::from_utf8_lossy(&chunks_output.stderr);
+    assert!(stderr.contains("run cidx model fetch"), "{stderr}");
+
+    let explicit = data.path().join("explicit");
+    fs::create_dir(&explicit).unwrap();
+    fs::write(explicit.join("tokenizer.json"), TOKENIZER).unwrap();
+    let bypass = cidx(&data)
+        .arg("chunks")
+        .arg(&source)
+        .arg("--model-dir")
+        .arg(&explicit)
+        .output()
+        .unwrap();
+    assert!(bypass.status.success(), "{bypass:?}");
+}
+
+#[test]
+fn refuses_bad_or_interrupted_downloads() {
+    let full = descriptor("nested/weights", WEIGHTS);
+    let mut wrong_digest = full.clone();
+    wrong_digest["sha256"] = json!("0".repeat(64));
+    let mut wrong_size = full.clone();
+    wrong_size["size"] = json!(WEIGHTS.len() - 1);
+    let mut small_body = full.clone();
+    small_body["size"] = json!(WEIGHTS.len() + 1);
+    let mut escape = full.clone();
+    escape["path"] = json!("../escape");
+    let mut absolute = full.clone();
+    absolute["path"] = json!("/escape");
+
+    for (file, content, advertised_size, diagnostic) in [
+        (wrong_digest, WEIGHTS, WEIGHTS.len(), "SHA-256 mismatch"),
+        (wrong_size, WEIGHTS, WEIGHTS.len(), "size mismatch"),
+        (small_body, WEIGHTS, WEIGHTS.len(), "size mismatch"),
+        (escape, WEIGHTS, WEIGHTS.len(), "invalid manifest path"),
+        (absolute, WEIGHTS, WEIGHTS.len(), "invalid manifest path"),
+        (full, &WEIGHTS[..2], WEIGHTS.len(), "could not read"),
+    ] {
+        let data = tempfile::tempdir().unwrap();
+        let server = Server::start(
+            json!({"files": [descriptor("tokenizer.json", TOKENIZER), file]}),
+            &[
+                ("tokenizer.json", TOKENIZER, TOKENIZER.len()),
+                ("nested/weights", content, advertised_size),
+            ],
+        );
+        let output = cidx(&data)
+            .env("CIDX_MODEL_BASE_URL", "invalid")
+            .args(["model", "fetch", "--base-url", &server.base_url()])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(diagnostic),
+            "{:?}",
+            output
+        );
+        assert_eq!(report(&model(&data, "status")), json!([]));
+        assert!(!version_path(&data).exists());
+        assert_eq!(
+            fs::read_dir(version_path(&data).parent().unwrap())
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn verification_rejects_symlinks_to_matching_model_bytes() {
+    let data = tempfile::tempdir().unwrap();
+    let version = version_path(&data);
+    fs::create_dir_all(&version).unwrap();
+    let outside = data.path().join("outside");
+    fs::write(&outside, WEIGHTS).unwrap();
+    std::os::unix::fs::symlink(&outside, version.join("weights")).unwrap();
+    fs::write(
+        version.join(".verified"),
+        json!({"files": [descriptor("weights", WEIGHTS)]}).to_string(),
+    )
+    .unwrap();
+
+    let output = model(&data, "verify");
+    assert!(!output.status.success());
+    assert_eq!(report(&output)[0]["verified"], false);
+}
+
+#[test]
+fn unusable_data_directory_falls_back_to_discovery() {
+    let scratch = tempfile::tempdir().unwrap();
+    let not_a_directory = scratch.path().join("data");
+    fs::write(&not_a_directory, []).unwrap();
+    let snapshot = scratch
+        .path()
+        .join("hub/models--google--embeddinggemma-2/snapshots/fixture");
+    fs::create_dir_all(&snapshot).unwrap();
+    fs::write(snapshot.join("tokenizer.json"), TOKENIZER).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_cidx"))
+        .env("CIDX_DATA_DIR", &not_a_directory)
+        .env("HOME", scratch.path())
+        .env("OLLAMA_MODELS", scratch.path().join("ollama"))
+        .env("HF_HUB_CACHE", scratch.path().join("hub"))
+        .env_remove("HUGGINGFACE_HUB_CACHE")
+        .env_remove("HF_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .arg("chunks")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/chunks.rs"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        report(&output)["tokenizer_sha256"],
+        format!("{:x}", Sha256::digest(TOKENIZER))
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("skipping the cidx model cache"));
+}
+
+#[test]
+fn status_reports_a_stray_model_entry_and_continues() {
+    let data = tempfile::tempdir().unwrap();
+    let version = version_path(&data);
+    fs::create_dir_all(&version).unwrap();
+    fs::write(version.join("weights"), WEIGHTS).unwrap();
+    fs::write(
+        version.join(".verified"),
+        json!({"files": [descriptor("weights", WEIGHTS)]}).to_string(),
+    )
+    .unwrap();
+    fs::write(data.path().join("models/stray"), []).unwrap();
+
+    let status = model(&data, "status");
+    assert!(status.status.success(), "{status:?}");
+    let reports = report(&status);
+    assert_eq!(reports[0]["name"], "embeddinggemma-2");
+    assert_eq!(reports[0]["verified"], true);
+    assert_eq!(reports[1]["name"], "stray");
+    assert_eq!(reports[1]["verified"], false);
+    assert!(reports[1]["error"].is_string());
+    let verify = model(&data, "verify");
+    assert!(!verify.status.success());
+    assert_eq!(report(&verify), reports);
+}
+
+#[test]
+fn status_lists_leftover_staging_and_verify_needs_a_cached_version() {
+    let data = tempfile::tempdir().unwrap();
+    let empty = model(&data, "verify");
+    assert!(!empty.status.success());
+    assert!(String::from_utf8_lossy(&empty.stderr).contains("no cached model versions"));
+
+    let stage = version_path(&data).with_file_name(".fetch-left");
+    fs::create_dir_all(&stage).unwrap();
+    let status = model(&data, "status");
+    assert!(status.status.success(), "{status:?}");
+    let reports = report(&status);
+    assert_eq!(reports.as_array().unwrap().len(), 1);
+    assert_eq!(reports[0]["staging"], true);
+    assert_eq!(Path::new(reports[0]["path"].as_str().unwrap()), stage);
+    let verify = model(&data, "verify");
+    assert!(!verify.status.success());
+    assert!(String::from_utf8_lossy(&verify.stderr).contains("no cached model versions"));
+}
+
+#[test]
+fn fetch_refuses_a_manifest_above_the_total_size_cap() {
+    let files: &[(&str, &[u8], usize)] = &[("first", b"123", 3), ("second", b"456", 3)];
+    let manifest = json!({"files": [descriptor("first", b"123"), descriptor("second", b"456")]});
+    let data = tempfile::tempdir().unwrap();
+    let server = Server::start(manifest.clone(), files);
+    let capped = cidx(&data)
+        .env("CIDX_MODEL_MAX_BYTES", "5")
+        .args(["model", "fetch", "--base-url", &server.base_url()])
+        .output()
+        .unwrap();
+    assert!(!capped.status.success());
+    assert!(
+        String::from_utf8_lossy(&capped.stderr).contains("exceeds 5 bytes in total"),
+        "{capped:?}"
+    );
+    assert!(!version_path(&data).exists());
+    drop(server);
+
+    let server = Server::start(manifest, files);
+    let raised = cidx(&data)
+        .env("CIDX_MODEL_MAX_BYTES", "5")
+        .args([
+            "model",
+            "fetch",
+            "--max-bytes",
+            "6",
+            "--base-url",
+            &server.base_url(),
+        ])
+        .output()
+        .unwrap();
+    assert!(raised.status.success(), "{raised:?}");
+}
+
+#[test]
+fn fetch_refuses_redirects() {
+    let target = TcpListener::bind("127.0.0.1:0").unwrap();
+    target.set_nonblocking(true).unwrap();
+    let redirect = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/models", redirect.local_addr().unwrap());
+    let location = format!(
+        "http://{}/models/{VERSION}/manifest.json",
+        target.local_addr().unwrap()
+    );
+    let worker = thread::spawn(move || {
+        let (mut stream, _) = redirect.accept().unwrap();
+        let mut request = BufReader::new(&mut stream);
+        let mut line = String::new();
+        while request.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+            line.clear();
+        }
+        write!(
+            stream,
+            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+    });
+
+    let data = tempfile::tempdir().unwrap();
+    let output = cidx(&data)
+        .args(["model", "fetch", "--base-url", &base_url])
+        .output()
+        .unwrap();
+    worker.join().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(
+        target.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "fetch followed the redirect"
+    );
+    assert!(!version_path(&data).exists());
+}

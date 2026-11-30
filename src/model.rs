@@ -2,7 +2,7 @@ use std::{error::Error, io, path::Path};
 
 use gemlet::{BatchOptions, FullBackend, FullEmbedder, FullOptions, Input};
 
-use crate::storage::IndexIdentity;
+use crate::{models::CachedModel, storage::IndexIdentity};
 
 pub(crate) const BATCH_SIZE: usize = 4;
 const DIMENSIONS: usize = 768;
@@ -10,8 +10,15 @@ const DIMENSIONS: usize = 768;
 pub(crate) fn load(
     model_dir: Option<&Path>,
 ) -> Result<(FullEmbedder, IndexIdentity), Box<dyn Error>> {
+    let cached = match model_dir {
+        Some(_) => None,
+        None => CachedModel::find(),
+    };
+    if let Some(cached) = &cached {
+        cached.verify_files()?;
+    }
     let options = FullOptions {
-        model_dir,
+        model_dir: model_dir.or(cached.as_ref().map(CachedModel::path)),
         ..FullOptions::default()
     };
     let device = device_identity(options.backend)?;
@@ -19,10 +26,16 @@ pub(crate) fn load(
     let metadata = model
         .identity()
         .ok_or_else(|| io::Error::other("gemlet model identity is missing"))?;
+    let origin = match (model_dir, &cached) {
+        (Some(_), _) => "the explicit model directory",
+        (None, Some(_)) => "the default cidx model cache",
+        (None, None) => "Ollama or Hugging Face discovery",
+    };
     let identity = IndexIdentity {
         backend: format!("{}/{device}", metadata.backend),
         fingerprint: metadata.fingerprint.clone(),
         dimensions: DIMENSIONS,
+        source: format!("{} from {origin}", model.source_label()),
     };
     Ok((model, identity))
 }
