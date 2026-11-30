@@ -91,9 +91,9 @@ enum Command {
         /// Choose a model directory instead of discovering one.
         #[arg(long)]
         model_dir: Option<PathBuf>,
-        /// Token budget per chunk, including the document prompt. Use the value the index used.
-        #[arg(long, default_value_t = FullTokenizer::MAX_TOKENS as u16, value_parser = clap::value_parser!(u16).range(1..=FullTokenizer::MAX_TOKENS as i64))]
-        max_tokens: u16,
+        /// Token budget per chunk. Defaults to, and must equal, the value the index recorded.
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=FullTokenizer::MAX_TOKENS as i64))]
+        max_tokens: Option<u16>,
     },
     /// Report the snapshot's coverage, model and staleness against the working tree.
     Status {
@@ -144,12 +144,16 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Remove snapshots of directories that no longer exist and rows no snapshot explains.
+    /// Remove this directory's rows that no snapshot explains, or its snapshot once it is gone.
     Prune {
+        /// The indexed directory, which may no longer exist.
         #[arg(default_value = ".")]
         path: PathBuf,
         #[command(flatten)]
         store: StoreArgs,
+        /// Prune every root in the index, removing those whose directory is gone.
+        #[arg(long)]
+        all_roots: bool,
         /// Report what would be removed without removing it.
         #[arg(long)]
         dry_run: bool,
@@ -574,8 +578,12 @@ fn run() -> Result<(), Box<dyn Error>> {
             max_tokens,
         } => {
             let location = store.locate(&path)?;
-            let request = index_input::UpdateRequest { files, commit };
-            run_update(&location, model_dir.as_deref(), max_tokens, &request)
+            let request = index_input::UpdateRequest {
+                files,
+                commit,
+                max_tokens: max_tokens.map(usize::from),
+            };
+            run_update(&location, model_dir.as_deref(), &request)
         }
         #[cfg(not(feature = "inference"))]
         Command::Update { .. } => Err(embedding_unavailable()),
@@ -638,14 +646,15 @@ fn run() -> Result<(), Box<dyn Error>> {
         Command::Prune {
             path,
             store,
+            all_roots,
             dry_run,
             json,
         } => {
-            let target_root = path.canonicalize()?;
+            let key = prune_key(&path)?;
             let db = store
                 .db
                 .clone()
-                .unwrap_or_else(|| target_root.join(location::DEFAULT_SQLITE_NAME));
+                .unwrap_or_else(|| Path::new(&key).join(location::DEFAULT_SQLITE_NAME));
             let connection;
             let target = if store.postgres {
                 connection = location::database_url()?;
@@ -653,13 +662,16 @@ fn run() -> Result<(), Box<dyn Error>> {
             } else {
                 storage::Target::Sqlite(&db)
             };
-            let report = storage::prune(target, dry_run, |root| {
-                matches!(Path::new(root).try_exists(), Ok(false))
-            })?;
+            let scope = if all_roots {
+                storage::PruneScope::AllRoots
+            } else {
+                storage::PruneScope::Root(&key)
+            };
+            let report = storage::prune(target, scope, dry_run, root_presence)?;
             if json {
                 write_report(&report)
             } else {
-                write_text(&prune_text(&report))
+                write_text(&(prune_text(&report) + &unreachable_text(&report)))
             }
         }
         Command::InstallHook {
@@ -669,13 +681,14 @@ fn run() -> Result<(), Box<dyn Error>> {
             force,
         } => {
             let location = store.locate(&path)?;
-            let command = hook_command(&location, model_dir.as_deref())?;
-            let paths = hooks::locate(&location.root, &command)?;
-            write_report(&hooks::install(&paths, &command, force)?)
+            let spec = hook_spec(&location, &store, model_dir.as_deref())?;
+            hooks::require_default_hooks(&location.root, &spec)?;
+            let paths = hooks::locate(&location.root)?;
+            write_report(&hooks::install(&paths, &spec, force)?)
         }
         Command::UninstallHook { path } => {
             let root = walker::ScanRoot::open(&path)?;
-            write_report(&hooks::uninstall(&hooks::locate(&root, "")?)?)
+            write_report(&hooks::uninstall(&hooks::locate(&root)?)?)
         }
         Command::Commits { path, limit } => write_report(&commits::recent(&path, limit as usize)?),
         Command::Scan { path } => write_report(&walker::scan(&path)?),
@@ -859,7 +872,6 @@ fn write_index(
 fn run_update(
     location: &location::Location,
     model_dir: Option<&Path>,
-    max_tokens: u16,
     request: &index_input::UpdateRequest,
 ) -> Result<(), Box<dyn Error>> {
     index_input::check_update(location, request)?;
@@ -868,7 +880,6 @@ fn run_update(
         location,
         &model,
         &identity,
-        usize::from(max_tokens),
         request,
         timestamp::now_ms(),
     )?)
@@ -916,26 +927,63 @@ fn describe_model(model_dir: Option<PathBuf>) -> Result<String, String> {
         .map_err(|error| format!("{error}. Run cidx model fetch or pass --model-dir"))
 }
 
-/// The update command a post-commit hook runs for this location.
-fn hook_command(
+/// What a post-commit hook runs for this location. A default SQLite index stays unnamed so each
+/// worktree that commits updates the index under its own directory.
+fn hook_spec(
     location: &location::Location,
+    store: &StoreArgs,
     model_dir: Option<&Path>,
-) -> Result<String, Box<dyn Error>> {
+) -> Result<hooks::HookSpec, Box<dyn Error>> {
     let utf8 = |path: &Path| {
         path.to_str()
             .map(str::to_owned)
             .ok_or_else(|| io::Error::other("hook paths must be valid UTF-8"))
     };
-    let cidx = std::env::current_exe()?.canonicalize()?;
-    let mut arguments = vec![location.key.clone()];
-    match location.sqlite_path() {
-        Some(db) => arguments.extend(["--db".to_owned(), utf8(db)?]),
-        None => arguments.push("--postgres".to_owned()),
+    let mut options = Vec::new();
+    match (location.sqlite_path(), &store.db) {
+        (Some(db), Some(_)) => options.extend(["--db".to_owned(), utf8(db)?]),
+        (Some(_), None) => {}
+        (None, _) => options.push("--postgres".to_owned()),
     }
     if let Some(model_dir) = model_dir {
-        arguments.extend(["--model-dir".to_owned(), utf8(&model_dir.canonicalize()?)?]);
+        options.extend(["--model-dir".to_owned(), utf8(&model_dir.canonicalize()?)?]);
     }
-    Ok(hooks::update_command(&utf8(&cidx)?, &arguments))
+    Ok(hooks::HookSpec {
+        cidx: utf8(&std::env::current_exe()?.canonicalize()?)?,
+        subdirectory: hooks::worktree_subdirectory(&location.root)?,
+        options,
+    })
+}
+
+/// The snapshot key of `path`: its canonical path, or for a directory that is gone, its
+/// canonical parent joined with its name.
+fn prune_key(path: &Path) -> Result<String, Box<dyn Error>> {
+    let path = std::path::absolute(path)?;
+    let resolved = match path.canonicalize() {
+        Ok(resolved) => resolved,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match (path.parent().map(Path::canonicalize), path.file_name()) {
+                (Some(Ok(parent)), Some(name)) => parent.join(name),
+                _ => path,
+            }
+        }
+        Err(error) => return Err(error.into()),
+    };
+    Ok(resolved
+        .into_os_string()
+        .into_string()
+        .map_err(|_| io::Error::other("the repository root must be valid UTF-8"))?)
+}
+
+/// A root is missing only while its parent directory exists, so an unmounted volume or a
+/// removed ancestor does not cost the snapshot.
+fn root_presence(root: &str) -> storage::RootPresence {
+    let path = Path::new(root);
+    match path.try_exists() {
+        Ok(true) => storage::RootPresence::Present,
+        Ok(false) if path.parent().is_some_and(Path::is_dir) => storage::RootPresence::Missing,
+        Ok(false) | Err(_) => storage::RootPresence::Unreachable,
+    }
 }
 
 fn prune_text(report: &storage::PruneReport) -> String {
@@ -957,6 +1005,16 @@ fn prune_text(report: &storage::PruneReport) -> String {
         ));
     }
     output
+}
+
+fn unreachable_text(report: &storage::PruneReport) -> String {
+    report
+        .unreachable
+        .iter()
+        .map(|root| {
+            format!("Kept the snapshot of {root}: its parent directory is missing too, as on an unmounted volume\n")
+        })
+        .collect()
 }
 
 #[cfg(not(feature = "inference"))]

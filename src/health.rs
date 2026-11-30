@@ -43,6 +43,8 @@ pub(crate) struct CoverageView {
     pub(crate) indexed_files: u64,
     pub(crate) indexed_at: Option<String>,
     pub(crate) updated_at: Option<String>,
+    pub(crate) max_tokens: Option<u64>,
+    pub(crate) chunker_version: Option<i64>,
 }
 
 impl CoverageView {
@@ -54,6 +56,8 @@ impl CoverageView {
             indexed_files: coverage.indexed_files,
             indexed_at: coverage.indexed_at.map(timestamp::format_iso),
             updated_at: coverage.updated_at.map(timestamp::format_iso),
+            max_tokens: coverage.max_tokens,
+            chunker_version: coverage.chunker_version,
         }
     }
 }
@@ -166,9 +170,26 @@ pub(crate) fn assess(
             Condition::ReindexRequired,
             "the snapshot predates file tracking. Run cidx index".to_owned(),
         ),
+        (Some(_), Some(coverage), _)
+            if coverage.max_tokens.is_none()
+                || coverage.chunker_version != Some(crate::chunks::CHUNKER_VERSION) =>
+        {
+            (
+                Condition::ReindexRequired,
+                "the snapshot was chunked by a different cidx version. Run cidx index".to_owned(),
+            )
+        }
         (Some(snapshot), Some(coverage), Some(tree)) => {
             let stored = snapshot.files.len() as u64;
-            if stored != coverage.indexed_files
+            if snapshot.chunks != snapshot.file_chunks {
+                (
+                    Condition::Partial,
+                    format!(
+                        "the index holds {} chunk rows but its file state records {}. Run cidx index",
+                        snapshot.chunks, snapshot.file_chunks
+                    ),
+                )
+            } else if stored != coverage.indexed_files
                 || stored != coverage.eligible_files
                 || snapshot.chunk_files > stored
             {
@@ -718,14 +739,7 @@ pub(crate) fn doctor(location: &Location, model: Result<String, String>) -> Doct
         },
         _ => Err("not checked without a readable index".to_owned()),
     };
-    let hook = match crate::hooks::installed(&location.root) {
-        Ok(true) => Ok("the post-commit hook runs cidx update".to_owned()),
-        Ok(false) => Err(
-            "no cidx post-commit hook. Run cidx install-hook to update after each commit"
-                .to_owned(),
-        ),
-        Err(error) => Err(error.to_string()),
-    };
+    let hook = crate::hooks::diagnose(&location.root);
     let checks = vec![
         check("git", true, git),
         check("embedding", true, embedding),
@@ -818,9 +832,13 @@ mod tests {
                     indexed_files: files.len() as u64,
                     indexed_at: Some(0),
                     updated_at: Some(0),
+                    max_tokens: Some(2048),
+                    chunker_version: Some(crate::chunks::CHUNKER_VERSION),
                 }),
                 chunks: files.len() as u64,
                 chunk_files: files.len() as u64,
+                file_chunks: files.len() as u64,
+                generation: 1,
                 commits: Vec::new(),
                 files,
             }),
@@ -868,6 +886,21 @@ mod tests {
 
         let rules_changed = snapshot(&[("a.rs", "fn a() {}"), ("b.rs", "fn b() {}")], "old", 2);
         assert_eq!(state(&rules_changed), Condition::Stale);
+
+        let mut unexplained = snapshot(&[("a.rs", "fn a() {}"), ("b.rs", "fn b() {}")], &rules, 2);
+        unexplained.snapshot.as_mut().unwrap().chunks = 3;
+        let report = assess("/r", "sqlite", Some(&unexplained), head(), &tree);
+        assert_eq!(report.state, Condition::Partial);
+        assert!(report.reason.contains("3 chunk rows"), "{}", report.reason);
+
+        let mut rechunked = snapshot(&[("a.rs", "fn a() {}"), ("b.rs", "fn b() {}")], &rules, 2);
+        rechunked
+            .snapshot
+            .as_mut()
+            .and_then(|snapshot| snapshot.coverage.as_mut())
+            .unwrap()
+            .chunker_version = Some(crate::chunks::CHUNKER_VERSION - 1);
+        assert_eq!(state(&rechunked), Condition::ReindexRequired);
 
         let mut uncovered = snapshot(&[], &rules, 0);
         uncovered.snapshot.as_mut().unwrap().coverage = None;

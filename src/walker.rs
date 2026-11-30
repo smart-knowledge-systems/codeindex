@@ -25,8 +25,9 @@ const DEFAULT_IGNORES: &[&str] = &[
     "__pycache__/",
 ];
 
-/// Raise when walker eligibility changes in a way the ignore files do not show, such as new
-/// extensions or hard exclusions, so stored coverage reports the rules as changed.
+/// Raise when walker eligibility changes in a way the ignore files and the credential pattern
+/// digest do not show, such as new extensions, hard exclusions or detection logic, so stored
+/// coverage reports the rules as changed.
 const RULES_VERSION: u32 = 1;
 
 #[derive(Serialize)]
@@ -53,6 +54,8 @@ pub(super) struct Rules {
     version: u32,
     max_file_bytes: u64,
     defaults: &'static [&'static str],
+    /// Digest of the credential patterns that make a file ineligible.
+    secret_rules: String,
     ignore_files: Vec<RuleFile>,
 }
 
@@ -417,6 +420,7 @@ fn visit(
         version: RULES_VERSION,
         max_file_bytes: MAX_FILE_BYTES,
         defaults: DEFAULT_IGNORES,
+        secret_rules: crate::secrets::rules_sha256(),
         ignore_files: rule_files,
     };
     Ok(report)

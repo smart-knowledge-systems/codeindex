@@ -587,6 +587,7 @@ fn run(
             let request = index_input::UpdateRequest {
                 files,
                 commit: None,
+                max_tokens: None,
             };
             index_input::check_update(location, &request)
                 .map_err(|error| search_diagnostic(error.as_ref(), fallback))?;
@@ -599,7 +600,6 @@ fn run(
                         location,
                         active.model(),
                         active.identity(),
-                        gemlet::FullEmbedder::MAX_TOKENS,
                         &request,
                         timestamp::now_ms(),
                     )

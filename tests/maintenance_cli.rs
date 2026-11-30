@@ -17,12 +17,19 @@ const GIT_LOCATION_VARIABLES: &[&str] = &[
     "GIT_CONFIG_PARAMETERS",
 ];
 
-fn git(repository: &Path, args: &[&str]) -> String {
-    let mut command = Command::new("git");
+/// Keeps the developer's global and system Git configuration, such as hooks, templates or
+/// `core.hooksPath`, out of the scratch repositories.
+fn isolate(command: &mut Command) -> &mut Command {
     for name in GIT_LOCATION_VARIABLES {
         command.env_remove(name);
     }
-    let output = command
+    command
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+}
+
+fn git(repository: &Path, args: &[&str]) -> String {
+    let output = isolate(&mut Command::new("git"))
         .arg("-C")
         .arg(repository)
         .args([
@@ -43,12 +50,11 @@ fn git(repository: &Path, args: &[&str]) -> String {
 }
 
 fn cidx(args: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_cidx"));
-    for name in GIT_LOCATION_VARIABLES {
-        command.env_remove(name);
-    }
-    command.env("CIDX_DATA_DIR", "/nonexistent/cidx-test-data");
-    command.args(args).output().unwrap()
+    isolate(&mut Command::new(env!("CARGO_BIN_EXE_cidx")))
+        .env("CIDX_DATA_DIR", "/nonexistent/cidx-test-data")
+        .args(args)
+        .output()
+        .unwrap()
 }
 
 fn json(output: &Output) -> Value {
@@ -115,8 +121,8 @@ impl Fixture {
             .execute(
                 "INSERT INTO repositories (root, backend, fingerprint, dimensions, lexical,
                      revision, rules, rules_sha256, eligible_files, indexed_files, indexed_at,
-                     updated_at)
-                 VALUES (?1, 'fixture', 'one', 2, 1, ?2, '{}', ?3, ?4, ?4, 1000, 1000)",
+                     updated_at, max_tokens, chunker_version)
+                 VALUES (?1, 'fixture', 'one', 2, 1, ?2, '{}', ?3, ?4, ?4, 1000, 1000, 2048, 1)",
                 rusqlite::params![root, head, rules_sha256, files.len() as i64],
             )
             .unwrap();
@@ -224,37 +230,58 @@ fn reports_status_and_fails_checks_until_the_index_is_current() {
 }
 
 #[test]
-fn prunes_snapshots_of_missing_directories() {
+fn prunes_only_the_selected_root_unless_all_roots_are_named() {
     let fixture = Fixture::new();
     fixture.store(&[("a.rs", "fn a() {}\n")], "rules");
+    let gone = fixture.repository.with_file_name("gone");
+    let gone = gone.to_str().unwrap();
+    let unmounted = "/nonexistent/cidx-volume/repo";
     let connection = rusqlite::Connection::open(&fixture.db).unwrap();
-    connection
-        .execute(
-            "INSERT INTO repositories (root, backend, fingerprint, dimensions)
-             VALUES ('/nonexistent/cidx-pruned-root', 'fixture', 'one', 2)",
-            [],
-        )
-        .unwrap();
-    let planned = json(&fixture.run("prune", &["--dry-run", "--json"]));
+    for root in [gone, unmounted] {
+        connection
+            .execute(
+                "INSERT INTO repositories (root, backend, fingerprint, dimensions)
+                 VALUES (?1, 'fixture', 'one', 2)",
+                [root],
+            )
+            .unwrap();
+    }
+    let own = json(&fixture.run("prune", &["--dry-run", "--json"]));
+    assert_eq!(own["roots"], serde_json::json!([]), "{own}");
+
+    let planned = json(&fixture.run("prune", &["--all-roots", "--dry-run", "--json"]));
     assert_eq!(planned["dry_run"], true);
-    assert_eq!(planned["roots"][0], "/nonexistent/cidx-pruned-root");
-    let pruned = json(&fixture.run("prune", &["--json"]));
-    assert_eq!(pruned["roots"], planned["roots"]);
-    let clean = fixture.run("prune", &[]);
-    assert_eq!(
-        String::from_utf8_lossy(&clean.stdout),
-        "Nothing to prune.\n"
-    );
+    assert_eq!(planned["roots"], serde_json::json!([gone]));
+    assert_eq!(planned["unreachable"], serde_json::json!([unmounted]));
+
+    let db = fixture.db.to_str().unwrap();
+    let named = json(&cidx(&["prune", gone, "--db", db, "--json"]));
+    assert_eq!(named["roots"], serde_json::json!([gone]), "{named}");
+    let clean = fixture.run("prune", &["--all-roots"]);
+    let text = String::from_utf8_lossy(&clean.stdout);
+    assert!(text.starts_with("Nothing to prune.\n"), "{text}");
+    assert!(text.contains(unmounted), "{text}");
     let remaining: i64 = connection
         .query_row("SELECT count(*) FROM repositories", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(remaining, 1);
+    assert_eq!(remaining, 2);
 
     let empty = tempfile::tempdir().unwrap();
     let missing_index = empty.path().join("absent.db");
     let refused = cidx(&["prune", ".", "--db", missing_index.to_str().unwrap()]);
     assert!(!refused.status.success());
     assert!(!missing_index.exists());
+}
+
+fn hook_check(fixture: &Fixture) -> Value {
+    let doctor = json(&fixture.run("doctor", &["--json"]));
+    doctor["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["check"] == "hook")
+        .unwrap()
+        .clone()
 }
 
 #[test]
@@ -264,18 +291,28 @@ fn installs_and_removes_a_post_commit_hook() {
     let installed = json(&fixture.run("install-hook", &[]));
     assert_eq!(installed["action"], "created");
     let script = std::fs::read_to_string(&hook).unwrap();
-    assert!(script.contains("update"), "{script}");
-    assert!(script.contains("'--db'"), "{script}");
+    assert!(script.contains("update \"$top\" '--db'"), "{script}");
     assert!(script.contains("--commit \"$commit\""), "{script}");
     assert!(script.trim_end().ends_with('&'), "{script}");
-    let doctor = json(&fixture.run("doctor", &["--json"]));
-    let hook_check = doctor["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|check| check["check"] == "hook")
-        .unwrap();
-    assert_eq!(hook_check["passed"], true, "{doctor}");
+    assert_eq!(hook_check(&fixture)["passed"], true);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = || std::fs::metadata(&hook).unwrap().permissions().mode() & 0o777;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let check = hook_check(&fixture);
+        assert_eq!(check["passed"], false);
+        assert!(
+            check["message"]
+                .as_str()
+                .unwrap()
+                .contains("not executable")
+        );
+        let repaired = json(&fixture.run("install-hook", &[]));
+        assert_eq!(repaired["action"], "updated");
+        assert_eq!(mode(), 0o755);
+    }
 
     let removed = cidx(&["uninstall-hook", fixture.repository.to_str().unwrap()]);
     assert_eq!(json(&removed)["action"], "removed");
@@ -296,6 +333,25 @@ fn installs_and_removes_a_post_commit_hook() {
         "#!/bin/sh\necho mine\n"
     );
 
+    // A cidx hook with lines a user appended is theirs now.
+    std::fs::remove_file(&hook).unwrap();
+    fixture.run("install-hook", &[]);
+    let edited = std::fs::read_to_string(&hook).unwrap() + "echo mine\n";
+    std::fs::write(&hook, &edited).unwrap();
+    assert!(!fixture.run("install-hook", &[]).status.success());
+    assert!(
+        !cidx(&["uninstall-hook", fixture.repository.to_str().unwrap()])
+            .status
+            .success()
+    );
+    assert_eq!(std::fs::read_to_string(&hook).unwrap(), edited);
+}
+
+#[test]
+fn leaves_hooks_routed_through_core_hooks_path_to_their_owner() {
+    let fixture = Fixture::new();
+    let hook = fixture.repository.join(".git/hooks/post-commit");
+    assert_eq!(json(&fixture.run("install-hook", &[]))["action"], "created");
     git(
         &fixture.repository,
         &["config", "core.hooksPath", "managed-hooks"],
@@ -304,7 +360,71 @@ fn installs_and_removes_a_post_commit_hook() {
     assert!(!managed.status.success());
     let message = String::from_utf8_lossy(&managed.stderr);
     assert!(message.contains("core.hooksPath"), "{message}");
-    assert!(message.contains("update"), "{message}");
+    assert!(message.contains("update \"$top\""), "{message}");
+
+    let check = hook_check(&fixture);
+    assert_eq!(check["passed"], false);
+    assert!(
+        check["message"]
+            .as_str()
+            .unwrap()
+            .contains("Git does not run the cidx hook"),
+        "{check}"
+    );
+    let removed = cidx(&["uninstall-hook", fixture.repository.to_str().unwrap()]);
+    assert_eq!(json(&removed)["action"], "removed");
+    assert!(!hook.exists());
+}
+
+/// Commits in `worktree` and returns what the hook's background update wrote to the log. The
+/// log is a FIFO, so reading it to the end waits for the update to exit.
+#[cfg(unix)]
+fn commit_and_read_hook_log(worktree: &Path, name: &str) -> String {
+    let log = git(
+        worktree,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "cidx-post-commit.log",
+        ],
+    );
+    let status = Command::new("mkfifo").arg(&log).status().unwrap();
+    assert!(status.success());
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let _ = sender.send(std::fs::read_to_string(&log).unwrap());
+    });
+    std::fs::write(worktree.join(name), "fn changed() {}\n").unwrap();
+    git(worktree, &["add", name]);
+    git(worktree, &["commit", "-qm", name]);
+    let output = receiver
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the hook's update should exit");
+    reader.join().unwrap();
+    output
+}
+
+#[cfg(unix)]
+#[test]
+fn runs_the_installed_hook_for_the_worktree_that_commits() {
+    let fixture = Fixture::new();
+    assert_eq!(json(&fixture.run("install-hook", &[]))["action"], "created");
+    let output = commit_and_read_hook_log(&fixture.repository, "a.rs");
+    assert!(output.starts_with("cidx: "), "{output}");
+
+    let linked = fixture.repository.with_file_name("linked");
+    git(
+        &fixture.repository,
+        &["worktree", "add", "-q", linked.to_str().unwrap()],
+    );
+    let output = commit_and_read_hook_log(&linked, "b.rs");
+    assert!(output.starts_with("cidx: "), "{output}");
+    let main_log = fixture.repository.join(".git/cidx-post-commit.log");
+    let linked_log = fixture
+        .repository
+        .join(".git/worktrees/linked/cidx-post-commit.log");
+    assert!(main_log.exists() && linked_log.exists());
 }
 
 #[test]

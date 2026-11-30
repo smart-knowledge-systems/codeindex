@@ -10,6 +10,8 @@ pub(crate) struct UpdateRequest {
     pub(crate) files: Vec<String>,
     /// A revision whose changed files, against its first parent, join `files`.
     pub(crate) commit: Option<String>,
+    /// The chunk token budget, which must equal the one the snapshot recorded. `None` uses it.
+    pub(crate) max_tokens: Option<usize>,
 }
 
 use std::{error::Error, io, path::Path};

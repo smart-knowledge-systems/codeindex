@@ -116,12 +116,37 @@ fn embed_commits(
     Ok((rows, retrieved - subjects.len()))
 }
 
-fn coverage(revision: Option<String>, sources: &walker::ScanReport) -> Coverage {
+fn coverage(revision: Option<String>, sources: &walker::ScanReport, max_tokens: usize) -> Coverage {
     Coverage {
         revision,
         rules: sources.rules().to_json(),
         rules_sha256: sources.rules().sha256(),
         eligible_files: sources.eligible_files(),
+        max_tokens,
+    }
+}
+
+/// The token budget an update chunks with: the snapshot's, which a request may only repeat. A
+/// snapshot from another chunker version needs a full index, since its chunks would not match.
+fn update_budget(
+    coverage: &storage::StoredCoverage,
+    requested: Option<usize>,
+) -> Result<usize, Box<dyn Error>> {
+    let stored = coverage
+        .max_tokens
+        .filter(|_| coverage.chunker_version == Some(chunks::CHUNKER_VERSION))
+        .ok_or_else(|| {
+            io::Error::other(
+                "the index was chunked by a different cidx version. Run cidx index to rebuild it",
+            )
+        })?;
+    let stored = usize::try_from(stored)?;
+    match requested {
+        Some(requested) if requested != stored => Err(io::Error::other(format!(
+            "--max-tokens {requested} differs from the {stored} the index was built with. Omit it, or run cidx index --max-tokens {requested} to rebuild"
+        ))
+        .into()),
+        _ => Ok(stored),
     }
 }
 
@@ -165,6 +190,9 @@ pub(crate) fn persist(
             storage::check_postgres_model(connection, key, &identity, policy)?
         }
     }
+    let base_generation = storage::read_state(location.target(), key)?
+        .and_then(|state| state.snapshot)
+        .map_or(0, |snapshot| snapshot.generation);
     let root = &location.root;
     let revision = commits::head_pinned(root)?;
     let mut rows = Vec::new();
@@ -194,8 +222,9 @@ pub(crate) fn persist(
         rows,
         references,
         references_complete: true,
-        coverage: coverage(revision.clone(), &sources),
+        coverage: coverage(revision.clone(), &sources, max_tokens),
         written_at,
+        base_generation: Some(base_generation),
     };
     write(location, &identity, policy, &write_set)?;
     Ok(IndexReport {
@@ -221,6 +250,10 @@ pub(crate) struct UpdateReport {
     ignored: Vec<String>,
     /// The walker rules differ from the snapshot's, so the update considered every file.
     rules_changed: bool,
+    /// The `--commit` diff exceeded the Git output limit, so the update considered every file.
+    commit_too_large: bool,
+    /// Paths the commit changed that are not valid UTF-8, shown lossily. The update skipped them.
+    non_utf8_paths: Vec<String>,
     chunks_embedded: usize,
     commit_subjects_embedded: usize,
     commit_subjects_removed: usize,
@@ -229,9 +262,21 @@ pub(crate) struct UpdateReport {
     revision: Option<String>,
 }
 
-fn candidates(location: &Location, request: &UpdateRequest) -> Result<Candidates, Box<dyn Error>> {
+/// The files a request names, and what the commit diff could not name.
+struct Requested {
+    candidates: Candidates,
+    commit_too_large: bool,
+    non_utf8_paths: Vec<String>,
+}
+
+fn candidates(location: &Location, request: &UpdateRequest) -> Result<Requested, Box<dyn Error>> {
+    let mut requested = Requested {
+        candidates: Candidates::All,
+        commit_too_large: false,
+        non_utf8_paths: Vec::new(),
+    };
     if request.files.is_empty() && request.commit.is_none() {
-        return Ok(Candidates::All);
+        return Ok(requested);
     }
     let mut paths: BTreeSet<String> = request
         .files
@@ -239,9 +284,22 @@ fn candidates(location: &Location, request: &UpdateRequest) -> Result<Candidates
         .map(|path| freshness::normalize_path(path).map_err(io::Error::other))
         .collect::<Result<_, _>>()?;
     if let Some(commit) = &request.commit {
-        paths.extend(commits::changed_paths_pinned(&location.root, commit)?);
+        match commits::changed_paths_pinned(&location.root, commit)? {
+            commits::CommitChanges::Paths {
+                paths: changed,
+                non_utf8,
+            } => {
+                paths.extend(changed);
+                requested.non_utf8_paths = non_utf8;
+            }
+            commits::CommitChanges::TooLarge => {
+                requested.commit_too_large = true;
+                return Ok(requested);
+            }
+        }
     }
-    Ok(Candidates::Paths(paths))
+    requested.candidates = Candidates::Paths(paths);
+    Ok(requested)
 }
 
 /// Fails before any model work when the request or the stored snapshot rules out an update.
@@ -260,10 +318,25 @@ pub(crate) fn check_update(
     if !state.lexical {
         return Err(SearchFailure::ReindexRequired.into());
     }
-    if state.coverage.is_none() {
-        return Err(SearchFailure::CoverageRequired.into());
-    }
+    let coverage = state.coverage.ok_or(SearchFailure::CoverageRequired)?;
+    update_budget(&coverage, request.max_tokens)?;
     Ok(())
+}
+
+/// Holds an exclusive lock on the worktree's `cidx-update.lock` until dropped, so updates of one
+/// checkout, such as background hook runs after quick commits, run one at a time. Outside a Git
+/// repository there is nothing to lock and updates rely on the write's generation check alone.
+fn lock_updates(location: &Location) -> Result<Option<std::fs::File>, Box<dyn Error>> {
+    let Ok(path) = crate::hooks::git_path(&location.root, "cidx-update.lock") else {
+        return Ok(None);
+    };
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)?;
+    file.lock()?;
+    Ok(Some(file))
 }
 
 /// Replaces the chunks of changed candidate files, removes those no longer eligible, and
@@ -272,10 +345,10 @@ pub(crate) fn update(
     location: &Location,
     model: &FullEmbedder,
     identity: &IndexIdentity,
-    max_tokens: usize,
     request: &UpdateRequest,
     written_at: i64,
 ) -> Result<UpdateReport, Box<dyn Error>> {
+    let _lock = lock_updates(location)?;
     let state = storage::read_state(location.target(), &location.key)?
         .and_then(|state| state.snapshot)
         .ok_or(SearchFailure::MissingSnapshot)?;
@@ -284,7 +357,12 @@ pub(crate) fn update(
         return Err(SearchFailure::ReindexRequired.into());
     }
     let stored_coverage = state.coverage.ok_or(SearchFailure::CoverageRequired)?;
-    let mut candidates = candidates(location, request)?;
+    let max_tokens = update_budget(&stored_coverage, request.max_tokens)?;
+    let Requested {
+        mut candidates,
+        commit_too_large,
+        non_utf8_paths,
+    } = candidates(location, request)?;
     let root = &location.root;
     let revision = commits::head_pinned(root)?;
     let live = LiveTree::walk(root)?;
@@ -356,6 +434,8 @@ pub(crate) fn update(
         graph_backfilled: backfill,
         ignored: plan.ignored,
         rules_changed,
+        commit_too_large,
+        non_utf8_paths,
         chunks_embedded,
         commit_subjects_embedded,
         commit_subjects_removed: removed_commits.len(),
@@ -371,9 +451,37 @@ pub(crate) fn update(
         rows,
         references,
         references_complete: backfill,
-        coverage: coverage(revision, &live.report),
+        coverage: coverage(revision, &live.report, max_tokens),
         written_at,
+        base_generation: Some(state.generation),
     };
     write(location, identity, ModelPolicy::RequireMatch, &write_set)?;
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn updates_with_the_recorded_budget_and_refuses_another() {
+        let coverage = |max_tokens, chunker_version| storage::StoredCoverage {
+            revision: None,
+            rules_sha256: String::new(),
+            eligible_files: 0,
+            indexed_files: 0,
+            indexed_at: None,
+            updated_at: None,
+            max_tokens,
+            chunker_version,
+        };
+        let current = coverage(Some(512), Some(chunks::CHUNKER_VERSION));
+        assert_eq!(update_budget(&current, None).unwrap(), 512);
+        assert_eq!(update_budget(&current, Some(512)).unwrap(), 512);
+        let refused = update_budget(&current, Some(2048)).unwrap_err();
+        assert!(refused.to_string().contains("512"), "{refused}");
+        let older = coverage(Some(512), Some(chunks::CHUNKER_VERSION - 1));
+        assert!(update_budget(&older, None).is_err());
+        assert!(update_budget(&coverage(None, None), None).is_err());
+    }
 }

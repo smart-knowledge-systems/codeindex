@@ -9,7 +9,7 @@ pub(crate) use state::{
     IndexState, SnapshotState, StoredCoverage, StoredFile, StoredIdentity, read_state,
 };
 mod prune;
-pub(crate) use prune::{PruneReport, prune};
+pub(crate) use prune::{PruneReport, PruneScope, RootPresence, prune};
 mod graph;
 #[cfg(any(feature = "inference", test))]
 pub(crate) use graph::GraphFailure;
@@ -129,6 +129,7 @@ pub(crate) struct Coverage {
     pub(crate) rules: String,
     pub(crate) rules_sha256: String,
     pub(crate) eligible_files: usize,
+    pub(crate) max_tokens: usize,
 }
 
 /// One transaction's changes to a root's snapshot.
@@ -150,6 +151,10 @@ pub(crate) struct WriteSet {
     pub(crate) coverage: Coverage,
     /// Unix milliseconds.
     pub(crate) written_at: i64,
+    /// The snapshot generation the write was planned from, 0 when the root had no snapshot. The
+    /// write fails with `SnapshotChanged` when the stored generation differs. `None` skips the
+    /// check.
+    pub(crate) base_generation: Option<i64>,
 }
 
 #[cfg(any(feature = "inference", test))]
@@ -174,6 +179,48 @@ impl WriteSet {
             )
             .map(|hash| ("commit", hash));
         files.chain(commits).collect()
+    }
+
+    /// Fails unless every chunk row belongs to a listed file and each file's chunk count matches
+    /// its rows, so a malformed write cannot leave rows that no file state explains.
+    fn validate(&self) -> io::Result<()> {
+        let mut counts: HashMap<&str, usize> = HashMap::with_capacity(self.files.len());
+        for file in &self.files {
+            if counts.insert(file.path.as_str(), 0).is_some() {
+                return Err(io::Error::other(format!(
+                    "the write lists {} twice",
+                    file.path
+                )));
+            }
+        }
+        if let Some(path) = self
+            .removed_files
+            .iter()
+            .find(|path| counts.contains_key(path.as_str()))
+        {
+            return Err(io::Error::other(format!(
+                "the write both replaces and removes {path}"
+            )));
+        }
+        for row in self.rows.iter().filter(|row| row.kind == "chunk") {
+            let count = counts.get_mut(row.key.as_str()).ok_or_else(|| {
+                io::Error::other(format!("chunk rows for {} have no file state", row.key))
+            })?;
+            *count += 1;
+        }
+        match self
+            .files
+            .iter()
+            .find(|file| counts[file.path.as_str()] != file.chunks)
+        {
+            Some(file) => Err(io::Error::other(format!(
+                "{} records {} chunks but the write holds {}",
+                file.path,
+                file.chunks,
+                counts[file.path.as_str()]
+            ))),
+            None => Ok(()),
+        }
     }
 
     fn indexed_at(&self, file: &FileState, prior: &HashMap<String, (String, i64)>) -> i64 {
@@ -402,7 +449,16 @@ fn open_sqlite(path: &Path) -> Result<Connection, Box<dyn Error>> {
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | flags,
     )?;
     connection.pragma_update(None, "foreign_keys", true)?;
+    // The index holds plaintext source, so removed rows are overwritten rather than left in
+    // free pages.
+    connection.pragma_update(None, "secure_delete", true)?;
     Ok(connection)
+}
+
+/// Copies a write-ahead log, which can hold removed rows, back into the database and empties
+/// it. A database in rollback-journal mode has no log and this does nothing.
+fn checkpoint(connection: &Connection) -> rusqlite::Result<()> {
+    connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
 }
 
 fn migrate_sqlite(transaction: &Connection) -> Result<(), Box<dyn Error>> {
@@ -445,8 +501,9 @@ fn migrate_sqlite(transaction: &Connection) -> Result<(), Box<dyn Error>> {
         .prepare(
             "SELECT r.backend, r.fingerprint, r.dimensions, r.lexical, r.revision, r.rules,
                     r.rules_sha256, r.eligible_files, r.indexed_files, r.indexed_at, r.updated_at,
-                    r.graph, e.kind, e.key, e.ordinal, e.title, e.start_line, e.end_line,
-                    e.symbol, e.content, e.committed_at, e.embedding, t.names, t.body, t.scope,
+                    r.generation, r.max_tokens, r.chunker_version, r.graph,
+                    e.kind, e.key, e.ordinal, e.title, e.start_line, e.end_line, e.symbol,
+                    e.content, e.committed_at, e.embedding, t.names, t.body, t.scope,
                     f.path, f.sha256, f.chunks, f.indexed_at, f.revision, f.graph_rank,
                     g.from_path, g.ordinal, g.kind, g.from_symbol, g.line, g.target, g.qualifier,
                     g.to_path, g.resolution, g.candidates
@@ -569,8 +626,9 @@ fn migrate_postgres(client: &mut Client) -> Result<(), Box<dyn Error>> {
         .prepare(
             "SELECT r.backend, r.fingerprint, r.dimensions, r.lexical, r.revision, r.rules,
                     r.rules_sha256, r.eligible_files, r.indexed_files, r.indexed_at, r.updated_at,
-                    r.graph, e.kind, e.key, e.ordinal, e.title, e.start_line, e.end_line,
-                    e.symbol, e.content, e.committed_at, e.terms, e.embedding,
+                    r.generation, r.max_tokens, r.chunker_version, r.graph,
+                    e.kind, e.key, e.ordinal, e.title, e.start_line, e.end_line, e.symbol,
+                    e.content, e.committed_at, e.terms, e.embedding,
                     f.path, f.sha256, f.chunks, f.indexed_at, f.revision, f.graph_rank,
                     g.from_path, g.ordinal, g.kind, g.from_symbol, g.line, g.target, g.qualifier,
                     g.to_path, g.resolution, g.candidates
@@ -679,25 +737,40 @@ pub(super) fn check_postgres_model(
     Ok(())
 }
 
+/// The repository row fields a write checks before changing a snapshot.
+#[cfg(any(feature = "inference", test))]
+struct StoredRow<'a> {
+    identity: (&'a str, &'a str, i32),
+    lexical: bool,
+    covered: bool,
+    generation: i64,
+}
+
 /// Checks the stored repository row a write may change, after any identity upsert.
 #[cfg(any(feature = "inference", test))]
 fn require_writable(
     identity: &IndexIdentity,
     dimensions: i32,
     write: &WriteSet,
-    stored: Option<((&str, &str, i32), bool, bool)>,
+    stored: Option<StoredRow<'_>>,
 ) -> Result<(), Box<dyn Error>> {
     use crate::retrieval::SearchFailure;
 
-    let Some((stored, lexical, covered)) = stored else {
+    let Some(stored) = stored else {
         return Err(SearchFailure::MissingSnapshot.into());
     };
-    identity.require_match(stored, dimensions)?;
-    if !write.full && !lexical {
+    identity.require_match(stored.identity, dimensions)?;
+    if !write.full && !stored.lexical {
         return Err(SearchFailure::ReindexRequired.into());
     }
-    if !write.full && !covered {
+    if !write.full && !stored.covered {
         return Err(SearchFailure::CoverageRequired.into());
+    }
+    if write
+        .base_generation
+        .is_some_and(|base| base != stored.generation)
+    {
+        return Err(SearchFailure::SnapshotChanged.into());
     }
     if write.full && !write.references_complete {
         return Err(io::Error::other("a full write must carry every file's references").into());
@@ -717,6 +790,7 @@ pub(super) fn write_sqlite(
     use rusqlite::OptionalExtension;
 
     let dimensions = identity.validate(&write.rows)?;
+    write.validate()?;
     let mut connection = open_sqlite(path)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     migrate_sqlite(&transaction)?;
@@ -730,9 +804,9 @@ pub(super) fn write_sqlite(
             rusqlite::params![root, identity.backend, identity.fingerprint, dimensions],
         )?;
     }
-    let stored: Option<(String, String, i32, bool, bool)> = transaction
+    let stored: Option<(String, String, i32, bool, bool, i64)> = transaction
         .query_row(
-            "SELECT backend, fingerprint, dimensions, lexical, rules_sha256 IS NOT NULL
+            "SELECT backend, fingerprint, dimensions, lexical, rules_sha256 IS NOT NULL, generation
              FROM repositories WHERE root = ?1",
             [root],
             |row| {
@@ -742,6 +816,7 @@ pub(super) fn write_sqlite(
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )
@@ -750,15 +825,14 @@ pub(super) fn write_sqlite(
         identity,
         dimensions,
         write,
-        stored
-            .as_ref()
-            .map(|(backend, fingerprint, width, lexical, covered)| {
-                (
-                    (backend.as_str(), fingerprint.as_str(), *width),
-                    *lexical,
-                    *covered,
-                )
-            }),
+        stored.as_ref().map(
+            |(backend, fingerprint, width, lexical, covered, generation)| StoredRow {
+                identity: (backend.as_str(), fingerprint.as_str(), *width),
+                lexical: *lexical,
+                covered: *covered,
+                generation: *generation,
+            },
+        ),
     )?;
     let prior: HashMap<String, (String, i64)> = {
         let mut statement =
@@ -870,7 +944,7 @@ pub(super) fn write_sqlite(
         "UPDATE repositories SET lexical = 1, revision = ?2, rules = ?3, rules_sha256 = ?4,
              eligible_files = ?5, indexed_files = (SELECT count(*) FROM files WHERE root = ?1),
              updated_at = ?6, indexed_at = CASE WHEN ?7 THEN ?6 ELSE indexed_at END,
-             graph = ?8
+             generation = generation + 1, max_tokens = ?8, chunker_version = ?9, graph = ?10
          WHERE root = ?1",
         rusqlite::params![
             root,
@@ -880,11 +954,14 @@ pub(super) fn write_sqlite(
             i64::try_from(coverage.eligible_files)?,
             write.written_at,
             write.full,
+            i64::try_from(coverage.max_tokens)?,
+            crate::chunks::CHUNKER_VERSION,
             plan.complete,
         ],
     )?;
     validate_root()?;
     transaction.commit()?;
+    checkpoint(&connection)?;
     Ok(())
 }
 
@@ -898,6 +975,7 @@ pub(super) fn write_postgres(
     validate_root: impl FnOnce() -> io::Result<()>,
 ) -> Result<(), Box<dyn Error>> {
     let dimensions = identity.validate(&write.rows)?;
+    write.validate()?;
     let mut client = connect_postgres(connection)?;
     migrate_postgres(&mut client)?;
     let mut transaction = client.transaction()?;
@@ -914,18 +992,19 @@ pub(super) fn write_postgres(
     }
     // Serialize identity checks and snapshot changes for the same root.
     let stored = transaction.query_opt(
-        "SELECT backend, fingerprint, dimensions, lexical, rules_sha256 IS NOT NULL
+        "SELECT backend, fingerprint, dimensions, lexical, rules_sha256 IS NOT NULL, generation
          FROM cidx_rust.repositories WHERE root = $1 FOR UPDATE",
         &[&root],
     )?;
     let stored = stored
         .as_ref()
         .map(|row| -> Result<_, postgres::Error> {
-            Ok((
-                (row.try_get(0)?, row.try_get(1)?, row.try_get(2)?),
-                row.try_get(3)?,
-                row.try_get(4)?,
-            ))
+            Ok(StoredRow {
+                identity: (row.try_get(0)?, row.try_get(1)?, row.try_get(2)?),
+                lexical: row.try_get(3)?,
+                covered: row.try_get(4)?,
+                generation: row.try_get(5)?,
+            })
         })
         .transpose()?;
     require_writable(identity, dimensions, write, stored)?;
@@ -1014,7 +1093,7 @@ pub(super) fn write_postgres(
              rules_sha256 = $4, eligible_files = $5,
              indexed_files = (SELECT count(*) FROM cidx_rust.files WHERE root = $1),
              updated_at = $6, indexed_at = CASE WHEN $7 THEN $6 ELSE indexed_at END,
-             graph = $8
+             generation = generation + 1, max_tokens = $8, chunker_version = $9, graph = $10
          WHERE root = $1",
         &[
             &root,
@@ -1024,6 +1103,8 @@ pub(super) fn write_postgres(
             &i64::try_from(coverage.eligible_files)?,
             &write.written_at,
             &write.full,
+            &i64::try_from(coverage.max_tokens)?,
+            &crate::chunks::CHUNKER_VERSION,
             &plan.complete,
         ],
     )?;
@@ -1053,6 +1134,7 @@ pub(crate) fn full_write(rows: Vec<IndexedEmbedding>) -> WriteSet {
             rules: "{}".into(),
             rules_sha256: "rules".into(),
             eligible_files: files.len(),
+            max_tokens: 2048,
         },
         files,
         removed_files: Vec::new(),
@@ -1061,6 +1143,7 @@ pub(crate) fn full_write(rows: Vec<IndexedEmbedding>) -> WriteSet {
         references: Vec::new(),
         references_complete: true,
         written_at: 1_000,
+        base_generation: None,
     }
 }
 
@@ -1438,8 +1521,10 @@ pub(crate) mod shared_checks {
                 rules: "{}".into(),
                 rules_sha256: "rules-2".into(),
                 eligible_files: 2,
+                max_tokens: 2048,
             },
             written_at: 5_000,
+            base_generation: None,
         }
     }
 
@@ -1482,7 +1567,7 @@ pub(crate) mod shared_checks {
         assert_eq!(coverage.indexed_at, Some(1_000));
 
         let other = identity("two");
-        let edit = change(
+        let mut edit = change(
             &[("edit.rs", "sha-edit-2", 1), ("new.rs", "sha-new", 0)],
             &["gone.rs"],
             vec![chunk("edit.rs", 0, "fn after() {}"), commit("c2")],
@@ -1497,6 +1582,24 @@ pub(crate) mod shared_checks {
             )),
             SearchFailure::ModelMismatch(_)
         ));
+        // A write planned before another landed must not overwrite it.
+        edit.base_generation = Some(before.generation - 1);
+        assert!(matches!(
+            failure(write(
+                target,
+                root,
+                &model,
+                ModelPolicy::RequireMatch,
+                &edit
+            )),
+            SearchFailure::SnapshotChanged
+        ));
+        let unchanged = read_state(target, root).unwrap().unwrap().snapshot.unwrap();
+        assert_eq!(
+            (unchanged.generation, unchanged.files.len()),
+            (before.generation, 3)
+        );
+        edit.base_generation = Some(before.generation);
         write(target, root, &model, ModelPolicy::RequireMatch, &edit).unwrap();
 
         let state = read_state(target, root).unwrap().unwrap();
@@ -1515,7 +1618,11 @@ pub(crate) mod shared_checks {
                 ("new.rs", "sha-new", 5_000)
             ]
         );
-        assert_eq!((after.chunks, after.chunk_files), (2, 2));
+        assert_eq!(
+            (after.chunks, after.chunk_files, after.file_chunks),
+            (2, 2, 2)
+        );
+        assert_eq!(after.generation, before.generation + 1);
         assert_eq!(after.commits, ["c2"]);
         let coverage = after.coverage.unwrap();
         assert_eq!(
@@ -1746,66 +1853,64 @@ pub(crate) mod shared_checks {
         assert!(read_graph(target, legacy).unwrap().edges.is_empty());
     }
 
-    /// Prunes a root whose directory is gone and chunks no file state explains.
+    /// Prunes only the selected root unless every root is in scope, removes a root whose
+    /// directory is gone, and keeps one whose parent directory is gone too.
     pub(crate) fn check_prune(target: Target<'_>, orphan_chunk: impl FnOnce()) {
         let model = identity("one");
-        write(
-            target,
-            "/gone",
-            &model,
-            ModelPolicy::RequireMatch,
-            &full_write(vec![chunk("a.rs", 0, "a"), chunk("b.rs", 0, "b")]),
-        )
-        .unwrap();
-        write(
-            target,
-            "/present",
-            &model,
-            ModelPolicy::RequireMatch,
-            &full_write(vec![chunk("a.rs", 0, "a")]),
-        )
-        .unwrap();
-        orphan_chunk();
-        let is_missing = |root: &str| root == "/gone";
-        let planned = prune(target, true, is_missing).unwrap();
-        assert_eq!(planned.roots, ["/gone"]);
-        assert_eq!((planned.embeddings, planned.files), (3, 2));
-        assert!(
-            read_state(target, "/gone")
-                .unwrap()
-                .unwrap()
-                .snapshot
-                .is_some()
-        );
-        let pruned = prune(target, false, is_missing).unwrap();
-        assert_eq!(
-            (
-                pruned.roots,
-                pruned.embeddings,
-                pruned.files,
-                pruned.keyword_rows
-            ),
-            (
-                planned.roots,
-                planned.embeddings,
-                planned.files,
-                planned.keyword_rows
+        let snapshots: [(&str, &[&str]); 3] = [
+            ("/gone", &["a.rs", "b.rs"]),
+            ("/offline", &["a.rs"]),
+            ("/present", &["a.rs"]),
+        ];
+        for (root, paths) in snapshots {
+            let rows = paths.iter().map(|path| chunk(path, 0, path)).collect();
+            write(
+                target,
+                root,
+                &model,
+                ModelPolicy::RequireMatch,
+                &full_write(rows),
             )
-        );
-        assert!(
-            read_state(target, "/gone")
-                .unwrap()
-                .unwrap()
-                .snapshot
-                .is_none()
-        );
-        let present = read_state(target, "/present")
-            .unwrap()
-            .unwrap()
-            .snapshot
             .unwrap();
+        }
+        orphan_chunk();
+        let presence = |root: &str| match root {
+            "/gone" => RootPresence::Missing,
+            "/offline" => RootPresence::Unreachable,
+            _ => RootPresence::Present,
+        };
+        let snapshot = |root| read_state(target, root).unwrap().unwrap().snapshot;
+        let counts = |report: &PruneReport| {
+            (
+                report.roots.clone(),
+                report.unreachable.clone(),
+                report.embeddings,
+                report.files,
+            )
+        };
+
+        let own = prune(target, PruneScope::Root("/present"), false, presence).unwrap();
+        assert_eq!(counts(&own), (vec![], vec![], 1, 0));
+        assert!(snapshot("/gone").is_some());
+        let present = snapshot("/present").unwrap();
         assert_eq!((present.chunks, present.files.len()), (1, 1));
-        assert!(prune(target, false, is_missing).unwrap().is_clean());
+
+        let planned = prune(target, PruneScope::AllRoots, true, presence).unwrap();
+        assert_eq!(
+            counts(&planned),
+            (vec!["/gone".into()], vec!["/offline".into()], 2, 2)
+        );
+        assert!(snapshot("/gone").is_some());
+        let pruned = prune(target, PruneScope::AllRoots, false, presence).unwrap();
+        assert_eq!(counts(&pruned), counts(&planned));
+        assert_eq!(pruned.keyword_rows, planned.keyword_rows);
+        assert!(snapshot("/gone").is_none());
+        assert!(snapshot("/offline").is_some());
+        assert!(
+            prune(target, PruneScope::AllRoots, false, presence)
+                .unwrap()
+                .is_clean()
+        );
     }
 }
 
@@ -1844,6 +1949,63 @@ mod file_state_tests {
             )
             .unwrap();
         assert_eq!(counts.0, counts.1);
+    }
+
+    #[test]
+    fn overwrites_the_text_of_removed_chunks() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("index.db");
+        let target = Target::Sqlite(&path);
+        let model = identity("one");
+        let removed = r#"let token = "zqremovedterm";"#;
+        let rows = vec![
+            chunk("keep.rs", 0, "fn keep() {}"),
+            chunk("gone.rs", 0, removed),
+        ];
+        write(
+            target,
+            "/r",
+            &model,
+            ModelPolicy::RequireMatch,
+            &full_write(rows),
+        )
+        .unwrap();
+        let contains = |needle: &str| {
+            std::fs::read(&path)
+                .unwrap()
+                .windows(needle.len())
+                .any(|window| window == needle.as_bytes())
+        };
+        assert!(contains(removed) && contains("zqremovedterm"));
+        let removal = WriteSet {
+            full: false,
+            files: Vec::new(),
+            removed_files: vec!["gone.rs".into()],
+            removed_commits: Vec::new(),
+            rows: Vec::new(),
+            ..full_write(Vec::new())
+        };
+        write(target, "/r", &model, ModelPolicy::RequireMatch, &removal).unwrap();
+        // Neither the chunk text nor its keyword term survives in free pages or index segments.
+        assert!(!contains("zqremovedterm"));
+    }
+
+    #[test]
+    fn refuses_chunk_rows_that_disagree_with_file_state() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("index.db");
+        let target = Target::Sqlite(&path);
+        let model = identity("one");
+        let mut unlisted = full_write(vec![chunk("a.rs", 0, "a")]);
+        unlisted.rows.push(chunk("stray.rs", 0, "stray"));
+        let mut miscounted = full_write(vec![chunk("a.rs", 0, "a")]);
+        miscounted.files[0].chunks = 2;
+        let mut contradictory = full_write(vec![chunk("a.rs", 0, "a")]);
+        contradictory.removed_files.push("a.rs".into());
+        for invalid in [unlisted, miscounted, contradictory] {
+            assert!(write(target, "/r", &model, ModelPolicy::RequireMatch, &invalid).is_err());
+        }
+        assert!(!path.exists(), "validation runs before the index is opened");
     }
 
     #[test]
