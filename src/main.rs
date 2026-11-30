@@ -1129,12 +1129,21 @@ fn run() -> Result<(), Box<dyn Error>> {
             options.reject_unsupported()?;
             let format = options.format();
             let options = options.into_options(timestamp::now_ms())?;
-            options.validate()?;
+            let filter = options.validate()?;
             retrieval::validate_queries(&queries)?;
             let scope = retrieval::SearchScope::from(scope).resolve()?;
             let roots = scope.roots(&options)?;
             let session = retrieval::SearchSession::open(&scope)?;
             let results = session.search_batch(&scope, &roots, &queries, &options)?;
+            for (position, result) in results.iter().enumerate() {
+                if result.report.hits.is_empty() {
+                    eprintln!(
+                        "cidx: batch query {}: {}",
+                        position + 1,
+                        result.report.empty_reason(&filter)
+                    );
+                }
+            }
             match format {
                 OutputFormat::Json => write_report(&serde_json::json!({ "results": results })),
                 OutputFormat::Pretty | OutputFormat::Compact => {
