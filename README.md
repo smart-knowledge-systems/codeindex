@@ -20,7 +20,7 @@ Gemlet finds the tokenizer in the local Ollama or Hugging Face model cache. Use 
 cargo run -- scan [DIRECTORY]
 ```
 
-`scan` defaults to the current directory and reports eligible paths and byte counts. It recognizes the original repository walker's extensions case-insensitively, including TypeScript, JavaScript, Python, Rust, Go, Java, C, C++, C#, Kotlin, Swift, Ruby, PHP, Lua, Scala, Markdown, and MDX. It also accepts Zig and Elixir from the original single-file extractor and extensionless names such as `Makefile` and `Dockerfile`.
+`scan` defaults to the current directory and reports eligible paths and byte counts. It recognizes the original repository walker's extensions case-insensitively, including TypeScript, JavaScript, Python, Rust, Go, Java, C, C++, C#, Kotlin, Swift, Ruby, PHP, Lua, Scala, Markdown, and MDX. It also accepts Zig and Elixir from the original single-file extractor and extensionless names such as `Makefile` and `Dockerfile`. The Rust walker excludes extensionless dotfiles such as `.gitignore`, `.editorconfig`, and `.dockerignore` from indexing to reduce configuration noise and the chance of indexing secrets.
 
 The scan is local and read-only. It reports entries skipped for credential filenames or contents, binary or invalid UTF-8 data, or sizes above 512 KiB. Credential findings name the matching rules. Detection uses format and value heuristics.
 
