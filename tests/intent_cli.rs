@@ -259,6 +259,29 @@ fn intent_writes_agents_md_that_drift_compares_with_the_index() {
 }
 
 #[test]
+fn intent_suggests_a_higher_limit_when_some_omissions_can_be_recovered() {
+    let fixture = Fixture::new(true);
+    rusqlite::Connection::open(&fixture.db)
+        .unwrap()
+        .execute(
+            "WITH RECURSIVE dirs(n) AS (
+                 SELECT 1 UNION ALL SELECT n + 1 FROM dirs WHERE n < 5000
+             )
+             INSERT INTO directories (root, path, summary)
+             SELECT ?1, 'dir' || n, '1 file (rs 1).' FROM dirs",
+            [fixture.root.to_str().unwrap()],
+        )
+        .unwrap();
+    for (limit, raises_limit) in [("2", true), ("5000", false)] {
+        let output = fixture.run(&["intent", "--limit", limit]);
+        let markdown = stdout(&output);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(markdown.contains("Raise --limit"), raises_limit);
+        assert_eq!(stderr.contains("Raise --limit"), raises_limit);
+    }
+}
+
+#[test]
 fn drift_refuses_an_explicit_directory() {
     let fixture = Fixture::new(true);
     let path = fixture.root.to_str().unwrap();

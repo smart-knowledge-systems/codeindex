@@ -930,8 +930,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             let stored = storage::read_summaries(location.target(), &location.key)?;
             let report = intent::intent(&stored, limit);
             if report.truncated {
-                let advice = if report.total <= intent::MAX_LIMIT {
-                    ". Raise --limit to include the rest"
+                let advice = if limit < intent::MAX_LIMIT {
+                    ". Raise --limit to include more"
                 } else {
                     ""
                 };

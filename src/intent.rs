@@ -137,8 +137,8 @@ pub(crate) fn render_intent(
     if truncated {
         let reason = if directories_written < total.min(limit) {
             " The MCP response reached its byte limit."
-        } else if total <= MAX_LIMIT {
-            " Raise --limit to include them."
+        } else if limit < MAX_LIMIT {
+            " Raise --limit to include more."
         } else {
             ""
         };
