@@ -1,3 +1,8 @@
+#[cfg(feature = "inference")]
+mod inference;
+#[cfg(feature = "inference")]
+pub(super) use inference::{IndexTarget, persist};
+
 use std::{error::Error, io, path::Path};
 
 use gemlet::FullTokenizer;

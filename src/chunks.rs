@@ -9,7 +9,7 @@ use tree_sitter::{Node, Parser};
 #[derive(Serialize)]
 pub(super) struct ChunkReport {
     pub(super) has_syntax_errors: bool,
-    chunks: Vec<Chunk>,
+    pub(super) chunks: Vec<Chunk>,
 }
 
 impl ChunkReport {
@@ -35,16 +35,16 @@ pub(super) fn with_tokenizer(
 }
 
 #[derive(Serialize)]
-struct Chunk {
+pub(super) struct Chunk {
     name: String,
     kind: Kind,
-    document_title: String,
+    pub(super) document_title: String,
     declaration_has_syntax_errors: bool,
     declaration_start_byte: usize,
-    start_byte: usize,
-    end_byte: usize,
-    start_line: usize,
-    end_line: usize,
+    pub(super) start_byte: usize,
+    pub(super) end_byte: usize,
+    pub(super) start_line: usize,
+    pub(super) end_line: usize,
     tokens: usize,
 }
 

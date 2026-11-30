@@ -22,6 +22,11 @@ impl CommitSubject {
             subject: redact_subject(subject),
         }
     }
+
+    #[cfg(feature = "inference")]
+    pub(super) fn into_redacted(self) -> (String, String) {
+        (self.hash, self.subject)
+    }
 }
 
 fn git(root: &Path, args: &[&str]) -> io::Result<Output> {

@@ -8,7 +8,7 @@ Use native Tree-sitter grammars. Extract named function and type declarations wi
 
 Split long declarations at AST boundaries such as statements, match arms, and field groups. Use the declaration signature as the document title for continuation windows when it fits the budget. Keep the source range contiguous and account for context in the measured prompt. Use the configured document tokenizer, including its prompt and special tokens, to measure each input. If a single AST leaf exceeds the limit, split at valid UTF-8 boundaries and measure again. Keep each chunk linked to its enclosing symbol and source span for citations and aggregation.
 
-Incremental updates replace a changed file's chunks and edges together and remove them for deleted or newly excluded files. A successful traversal records coverage for the revision and rules it used. Status and health checks use that record to report missing files and incomplete runs. Directory summaries and commit history remain separate retrieval signals linked to indexed files. Git ingestion redacts detected credentials in commit subjects before making the subjects available to the CLI and future indexer.
+The current index command writes one complete snapshot per canonical scan root, replacing its previous vectors atomically. Git ingestion redacts detected credentials in commit subjects before passing them to the CLI or the document embedder. Incremental updates will replace a changed file's chunks and edges together and remove them for deleted or newly excluded files. Coverage will record the revision and rules used for status and health checks. Directory summaries and commit history remain separate retrieval signals linked to indexed files.
 
 ## Retrieval
 
@@ -20,11 +20,11 @@ Provide callers, dependents and depth-limited impact through both CLI and MCP. T
 
 ## Embeddings and storage
 
-Extract a gemlet library before integrating model inference into cidx. Keep query and document embedding modes explicit across the provider interface. Begin with the full EmbeddingGemma 2 model. Evaluate QQI for query-only and full-index configurations on code before selecting either as a default. Index metadata records the model, backend, weight fingerprint and dimensions. A different query model or backend can share an index only through an explicit pairing validated on code queries.
+The gemlet library embeds documents with the full EmbeddingGemma 2 model. Keep query and document embedding modes explicit across the provider interface. Evaluate QQI for query-only and full-index configurations on code before selecting either as a default. Index metadata records the backend, model fingerprint and dimensions. A different query model or backend can share an index only through an explicit pairing validated on code queries.
 
 Distribute weights with a versioned manifest at `cdn.fugl.dev/models/<name>/<version>/manifest.json`. Verify file sizes and SHA-256 digests before activating a cached model. Resolve redistribution terms, MLX runtime distribution and the Linux provider before shipping model integration. The Rust binary and the model cache have independent release lifecycles.
 
-Use SQLite with bundled SQLite and statically linked sqlite-vec for local indexes, and PostgreSQL with pgvector for shared indexes. Storage changes come with paired migrations and backend checks. The initializer identifies SQLite indexes with an application ID and uses a separate PostgreSQL schema for Rust metadata. Keep the Rust index format separate from existing cidx indexes until a compatibility decision is made.
+Store vectors as little-endian floats in bundled SQLite and as native pgvector values in PostgreSQL. Use statically linked sqlite-vec for local vector retrieval. Storage changes come with paired migrations and backend checks. The initializer identifies SQLite indexes with an application ID and uses a separate PostgreSQL schema for Rust data. Keep the Rust index format separate from existing cidx indexes until a compatibility decision is made.
 
 ## Verification and rollout
 

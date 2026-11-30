@@ -6,6 +6,10 @@ rust-version = "1.91"
 license-file = "LICENSE"
 publish = false
 
+[features]
+inference = ["gemlet/full"]
+mlx = ["inference", "gemlet/mlx"]
+
 [dependencies]
 cap-fs-ext = "3.4"
 cap-std = "3.4"

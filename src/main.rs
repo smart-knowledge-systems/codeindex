@@ -39,13 +39,19 @@ enum Command {
         #[arg(long)]
         postgres: bool,
     },
-    /// Preview chunks and commit subjects eligible for indexing a Git repository.
+    /// Embed eligible repository sources and recent commit subjects.
     Index {
         #[arg(default_value = ".")]
         path: PathBuf,
         /// Analyze index inputs locally.
         #[arg(long)]
         dry_run: bool,
+        /// Local SQLite index path (default: .cidx-rust.db under the selected directory).
+        #[arg(long, conflicts_with_all = ["postgres", "dry_run"])]
+        db: Option<PathBuf>,
+        /// Use the local PostgreSQL socket configured in CIDX_DATABASE_URL.
+        #[arg(long, conflicts_with = "dry_run")]
+        postgres: bool,
         #[command(flatten)]
         tokenizer: TokenizerOptions,
     },
@@ -127,18 +133,64 @@ fn run() -> Result<(), Box<dyn Error>> {
         Command::Index {
             path,
             dry_run,
+            db,
+            postgres,
             tokenizer,
         } => {
-            if !dry_run {
-                return Err(io::Error::other("index currently requires --dry-run").into());
-            }
             let max_tokens = usize::from(tokenizer.max_tokens);
-            let tokenizer = tokenizer.load()?;
-            write_report(&index_input::preview(&path, &tokenizer, max_tokens)?)
+            if dry_run {
+                let tokenizer = tokenizer.load()?;
+                return write_report(&index_input::preview(&path, &tokenizer, max_tokens)?);
+            }
+            write_index(path, db, postgres, tokenizer)
         }
         Command::Commits { path, limit } => write_report(&commits::recent(&path, limit as usize)?),
         Command::Scan { path } => write_report(&walker::scan(&path)?),
     }
+}
+
+#[cfg(feature = "inference")]
+fn write_index(
+    path: PathBuf,
+    db: Option<PathBuf>,
+    postgres: bool,
+    tokenizer: TokenizerOptions,
+) -> Result<(), Box<dyn Error>> {
+    if tokenizer.tokenizer.is_some() {
+        return Err(io::Error::other(
+            "--tokenizer is available for --dry-run; indexing uses the model's tokenizer",
+        )
+        .into());
+    }
+    let db = db.unwrap_or_else(|| path.join(".cidx-rust.db"));
+    let connection;
+    let target = if postgres {
+        connection = std::env::var("CIDX_DATABASE_URL")
+            .map_err(|_| io::Error::other("--postgres requires CIDX_DATABASE_URL"))?;
+        index_input::IndexTarget::Postgres(&connection)
+    } else {
+        index_input::IndexTarget::Sqlite(&db)
+    };
+    let report = index_input::persist(
+        &path,
+        tokenizer.model_dir.as_deref(),
+        usize::from(tokenizer.max_tokens),
+        target,
+    )?;
+    write_report(&report)
+}
+
+#[cfg(not(feature = "inference"))]
+fn write_index(
+    _: PathBuf,
+    _: Option<PathBuf>,
+    _: bool,
+    _: TokenizerOptions,
+) -> Result<(), Box<dyn Error>> {
+    Err(
+        io::Error::other("writing embeddings requires a build with --features mlx or inference")
+            .into(),
+    )
 }
 
 fn write_report(report: &impl Serialize) -> Result<(), Box<dyn Error>> {

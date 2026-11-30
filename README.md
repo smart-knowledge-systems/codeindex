@@ -1,6 +1,6 @@
 # cidx
 
-Rust rewrite of codeindex, a semantic search engine for codebases. The first command splits Rust declarations into model-sized chunks for indexing. See [SPEC.md](SPEC.md) for the retrieval and storage design.
+Rust rewrite of codeindex, a semantic search engine for codebases. See [SPEC.md](SPEC.md) for the retrieval and storage design.
 
 ```sh
 cargo run -- chunks src/main.rs
@@ -32,13 +32,25 @@ cargo run -- commits . --limit 20
 
 `commits` reads Git history reachable from `HEAD` and emits a JSON array of full `hash` and redacted `subject` fields, newest first. An unborn branch returns an empty array. A non-repository or non-UTF-8 subject fails the command. Detected credentials and subjects larger than 4 KiB are replaced with `[REDACTED]`. The default limit is 20 commits and `--limit` accepts 1 through 1000. The command reads subjects only and fails if Git returns more than 8 MiB. Pattern-based redaction can miss unlabeled or uncommon credentials.
 
-## Index preview
+## Indexing
 
 ```sh
 cargo run -- index --dry-run .
 ```
 
-The preview opens entries through directory handles with symlink following disabled, runs the repository scan, tokenizes eligible Rust declarations, and counts recent redacted commit subjects. It reports the source decisions, tokenizer digest, and totals for chunks, document tokens, and files with parser errors.
+The preview opens entries through directory handles with symlink following disabled, runs the repository scan, tokenizes eligible Rust declarations, and counts recent redacted commit subjects. It reports the source decisions, tokenizer digest, and totals for chunks, document tokens, and files with parser errors. It needs only the tokenizer and does not write to an index.
+
+On Apple Silicon, build with `mlx` to embed sources with the full EmbeddingGemma 2 model. This requires the local Ollama MLX runtime and the model weights. Use `--model-dir` to select a model store or snapshot. Indexing uses the tokenizer from that model.
+
+```sh
+cargo run --locked --features mlx -- index .
+cargo run --locked --features mlx -- index . --db /path/to/cidx-rust.db
+cargo run --locked --features mlx -- index . --postgres
+```
+
+The `inference` feature without `mlx` selects gemlet's Candle backend. Run `index` from a Git repository or point it at a directory inside one. SQLite defaults to `.cidx-rust.db` under the selected directory. The command writes 768-dimensional embeddings for eligible Rust chunks and up to 20 recent redacted commit subjects. Empty subjects and subjects exceeding the model's token limit are skipped. The JSON report includes the counts, backend, model fingerprint, and vector dimensions.
+
+Each successful run replaces the selected directory's snapshot in a single transaction. A failed run preserves any previous snapshot. The index identifies the snapshot by the canonical directory path and refuses to replace it with a different backend, model fingerprint, or vector dimension. Use a separate index when changing models.
 
 ## Index database
 
@@ -48,7 +60,7 @@ cargo run -- init --db /path/to/cidx-rust.db
 cargo run -- init --postgres
 ```
 
-`init` creates or validates the versioned Rust index schema. SQLite defaults to `.cidx-rust.db` and rejects databases owned by another application. The PostgreSQL form reads `CIDX_DATABASE_URL`, requires a Unix-domain socket, and uses a dedicated `cidx_rust` schema in the selected database.
+`init` creates, upgrades, or validates the versioned Rust index schema. `index` applies the same migrations when it writes. SQLite defaults to `.cidx-rust.db` and rejects databases owned by another application. PostgreSQL reads `CIDX_DATABASE_URL`, requires a Unix-domain socket, and uses a dedicated `cidx_rust` schema. Install pgvector on the server and enable the `vector` extension in the `public` schema, or run initialization with a role that can create it.
 
 ## Development
 

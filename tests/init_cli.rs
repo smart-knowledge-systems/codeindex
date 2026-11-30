@@ -21,7 +21,7 @@ fn opens_a_rust_index_twice_and_rejects_an_unrelated_database() {
         );
         let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
         assert_eq!(report["backend"], "sqlite");
-        assert_eq!(report["schema_version"], 1);
+        assert_eq!(report["schema_version"], 2);
     }
 
     let unrelated = scratch.path().join("unrelated.db");
