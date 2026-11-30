@@ -179,6 +179,14 @@ struct SearchFlags {
     /// Alias for --format json.
     #[arg(long)]
     json: bool,
+    #[arg(long, hide = true)]
+    scope: Option<String>,
+    #[arg(long, hide = true)]
+    since: Option<String>,
+    #[arg(long, hide = true)]
+    include_summary: bool,
+    #[arg(long, hide = true)]
+    include_skeleton: bool,
 }
 
 #[cfg(feature = "inference")]
@@ -189,6 +197,19 @@ impl SearchFlags {
             (None, true) => OutputFormat::Pretty,
             (None, false) => OutputFormat::Json,
         }
+    }
+
+    /// Legacy flags parse so they fail with the same message as the MCP option.
+    fn reject_unsupported(&self) -> Result<(), retrieval::SearchFailure> {
+        [
+            ("scope", self.scope.is_some()),
+            ("since", self.since.is_some()),
+            ("include_summary", self.include_summary),
+            ("include_skeleton", self.include_skeleton),
+        ]
+        .into_iter()
+        .find(|(_, set)| *set)
+        .map_or(Ok(()), |(name, _)| Err(retrieval::reject_option(name)))
     }
 
     fn into_options(self) -> retrieval::SearchOptions {
@@ -315,6 +336,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             options,
             scope,
         } => {
+            options.reject_unsupported()?;
             let format = options.format();
             let options = options.into_options();
             retrieval::validate_query(&query)?;

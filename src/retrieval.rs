@@ -17,6 +17,26 @@ pub(crate) const MAX_BATCH_QUERIES: usize = 10;
 const MAX_QUERY_BYTES: usize = 16 * 1024;
 const MAX_MIN_SCORE: f64 = 2.0;
 
+/// Legacy options that search does not implement yet, by snake_case name.
+const UNSUPPORTED_OPTIONS: &[(&str, &str)] = &[
+    (
+        "scope",
+        "the scope option is not supported yet. Search covers the configured repository",
+    ),
+    (
+        "since",
+        "the since option is not supported yet because the index does not store commit dates",
+    ),
+    (
+        "include_summary",
+        "the include_summary option is not supported yet",
+    ),
+    (
+        "include_skeleton",
+        "the include_skeleton option is not supported yet",
+    ),
+];
+
 #[derive(Clone, Serialize)]
 pub(crate) struct SearchHit {
     #[serde(rename = "type")]
@@ -65,6 +85,7 @@ pub(crate) enum SearchFailure {
     #[cfg(feature = "inference")]
     ScopeChanged,
     InvalidQuery(&'static str),
+    UnknownOption(String),
 }
 
 impl std::fmt::Display for SearchFailure {
@@ -88,6 +109,9 @@ impl std::fmt::Display for SearchFailure {
                 "the repository directory changed. Restart search with the intended directory"
             }
             Self::InvalidQuery(message) => message,
+            Self::UnknownOption(name) => {
+                return write!(f, "unknown search option {name}");
+            }
         })
     }
 }
@@ -131,6 +155,24 @@ impl SearchOptions {
         }
         PathFilter::new(&self.languages, &self.directories).map_err(SearchFailure::InvalidQuery)
     }
+}
+
+/// Rejects an option that search does not accept, written in snake_case or camelCase.
+pub(crate) fn reject_option(name: &str) -> SearchFailure {
+    let snake = name.chars().fold(String::new(), |mut snake, c| {
+        if c.is_ascii_uppercase() {
+            snake.push('_');
+        }
+        snake.push(c.to_ascii_lowercase());
+        snake
+    });
+    UNSUPPORTED_OPTIONS
+        .iter()
+        .find(|(option, _)| *option == snake)
+        .map_or_else(
+            || SearchFailure::UnknownOption(name.to_owned()),
+            |(_, message)| SearchFailure::InvalidQuery(message),
+        )
 }
 
 pub(crate) fn validate_query(query: &str) -> Result<&str, SearchFailure> {

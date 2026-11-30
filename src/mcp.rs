@@ -1,4 +1,4 @@
-use std::{error::Error, thread};
+use std::{collections::BTreeMap, error::Error, thread};
 
 use rmcp::{
     ServiceExt,
@@ -13,7 +13,7 @@ use crate::{
     models::CacheFailure,
     retrieval::{
         DEFAULT_LIMIT, DEFAULT_MIN_SCORE, SearchFailure, SearchOptions, SearchScope, SearchSession,
-        validate_queries, validate_query,
+        reject_option, validate_queries, validate_query,
     },
 };
 
@@ -34,6 +34,20 @@ struct OptionParameters {
     include_snippet: Option<bool>,
     /// Attach the query plan and each result's ranking components.
     explain: Option<bool>,
+    /// Keys no field claims. serde cannot deny unknown fields through `flatten`, so the tools
+    /// reject these themselves.
+    #[serde(flatten)]
+    #[schemars(skip)]
+    unknown: BTreeMap<String, serde_json::Value>,
+}
+
+impl OptionParameters {
+    fn reject_unknown(&self) -> Result<(), SearchFailure> {
+        self.unknown
+            .keys()
+            .next()
+            .map_or(Ok(()), |name| Err(reject_option(name)))
+    }
 }
 
 impl From<OptionParameters> for SearchOptions {
@@ -88,6 +102,9 @@ impl Server {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn search(&self, Parameters(args): Parameters<SearchParameters>) -> CallToolResult {
+        if let Err(error) = args.options.reject_unknown() {
+            return tool_error(error.to_string());
+        }
         if let Err(error) = validate_query(&args.query) {
             return tool_error(error.to_string());
         }
@@ -101,6 +118,9 @@ impl Server {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn batch_search(&self, Parameters(args): Parameters<BatchParameters>) -> CallToolResult {
+        if let Err(error) = args.options.reject_unknown() {
+            return tool_error(error.to_string());
+        }
         if let Err(error) = validate_queries(&args.queries) {
             return tool_error(error.to_string());
         }

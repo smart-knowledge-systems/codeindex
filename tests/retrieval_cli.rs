@@ -185,6 +185,21 @@ fn shares_search_option_validation_between_the_cli_and_both_mcp_tools() {
             json!({"lang": ["r s"]}),
             "languages must be names",
         ),
+        (
+            &["--since", "2024-01-01"][..],
+            json!({"since": "2024-01-01"}),
+            "the since option is not supported yet",
+        ),
+        (
+            &["--include-skeleton"][..],
+            json!({"includeSkeleton": true}),
+            "the include_skeleton option is not supported yet",
+        ),
+        (
+            &["--scope", "all"][..],
+            json!({"scope": "all"}),
+            "the scope option is not supported yet",
+        ),
     ];
     for (flags, _, message) in &cases {
         let diagnostic = cli(flags);
@@ -217,6 +232,13 @@ fn shares_search_option_validation_between_the_cli_and_both_mcp_tools() {
         .collect();
     names.sort_unstable();
     assert_eq!(names, ["batchSearch", "search"]);
+    assert!(tools["tools"].as_array().unwrap().iter().all(|tool| {
+        tool["inputSchema"]["properties"]
+            .as_object()
+            .is_some_and(|properties| {
+                properties.contains_key("limit") && !properties.contains_key("unknown")
+            })
+    }));
     let mut id = 3;
     let mut call = |name: &str, arguments: Value| {
         send(
@@ -238,6 +260,18 @@ fn shares_search_option_validation_between_the_cli_and_both_mcp_tools() {
         let mut batch = options.clone();
         batch["queries"] = json!(["parse source", "parse source"]);
         assert!(call("batchSearch", batch).contains(message));
+    }
+    for (name, mut arguments) in [
+        ("search", json!({"query": "parse source"})),
+        ("batchSearch", json!({"queries": ["parse source"]})),
+    ] {
+        arguments["includeSummary"] = json!(true);
+        assert!(
+            call(name, arguments.clone()).contains("include_summary option is not supported yet")
+        );
+        arguments.as_object_mut().unwrap().remove("includeSummary");
+        arguments["top"] = json!(5);
+        assert!(call(name, arguments).contains("unknown search option top"));
     }
     let too_many = vec!["q"; 11];
     for queries in [json!([]), json!(too_many), json!(["ok", " "])] {
