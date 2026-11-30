@@ -90,9 +90,9 @@ enum Command {
         /// Choose a model directory instead of discovering one.
         #[arg(long)]
         model_dir: Option<PathBuf>,
-        /// Token budget per chunk, including the document prompt. Use the value the index used.
-        #[arg(long, default_value_t = FullTokenizer::MAX_TOKENS as u16, value_parser = clap::value_parser!(u16).range(1..=FullTokenizer::MAX_TOKENS as i64))]
-        max_tokens: u16,
+        /// Token budget per chunk. Defaults to, and must equal, the value the index recorded.
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=FullTokenizer::MAX_TOKENS as i64))]
+        max_tokens: Option<u16>,
     },
     /// Report the snapshot's coverage, model and staleness against the working tree.
     Status {
@@ -471,8 +471,12 @@ fn run() -> Result<(), Box<dyn Error>> {
             max_tokens,
         } => {
             let location = store.locate(&path)?;
-            let request = index_input::UpdateRequest { files, commit };
-            run_update(&location, model_dir.as_deref(), max_tokens, &request)
+            let request = index_input::UpdateRequest {
+                files,
+                commit,
+                max_tokens: max_tokens.map(usize::from),
+            };
+            run_update(&location, model_dir.as_deref(), &request)
         }
         #[cfg(not(feature = "inference"))]
         Command::Update { .. } => Err(embedding_unavailable()),
@@ -683,7 +687,6 @@ fn write_index(
 fn run_update(
     location: &location::Location,
     model_dir: Option<&Path>,
-    max_tokens: u16,
     request: &index_input::UpdateRequest,
 ) -> Result<(), Box<dyn Error>> {
     index_input::check_update(location, request)?;
@@ -692,7 +695,6 @@ fn run_update(
         location,
         &model,
         &identity,
-        usize::from(max_tokens),
         request,
         timestamp::now_ms(),
     )?)

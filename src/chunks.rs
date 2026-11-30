@@ -13,6 +13,10 @@ mod managed;
 mod native;
 mod web;
 
+/// Identifies the chunk boundaries and titles this build produces for a source and token budget.
+/// Raise it when they change, so status reports stored snapshots as needing `cidx index`.
+pub(crate) const CHUNKER_VERSION: i64 = 1;
+
 #[derive(Serialize)]
 pub(super) struct ChunkReport {
     pub(super) has_syntax_errors: bool,

@@ -123,6 +123,7 @@ pub(crate) struct Coverage {
     pub(crate) rules: String,
     pub(crate) rules_sha256: String,
     pub(crate) eligible_files: usize,
+    pub(crate) max_tokens: usize,
 }
 
 /// One transaction's changes to a root's snapshot.
@@ -474,7 +475,7 @@ fn migrate_sqlite(transaction: &Connection) -> Result<(), Box<dyn Error>> {
         .prepare(
             "SELECT r.backend, r.fingerprint, r.dimensions, r.lexical, r.revision, r.rules,
                     r.rules_sha256, r.eligible_files, r.indexed_files, r.indexed_at, r.updated_at,
-                    r.generation,
+                    r.generation, r.max_tokens, r.chunker_version,
                     e.kind, e.key, e.ordinal, e.title, e.start_line, e.end_line, e.symbol,
                     e.content, e.committed_at, e.embedding, t.names, t.body, t.scope,
                     f.path, f.sha256, f.chunks, f.indexed_at, f.revision
@@ -591,7 +592,7 @@ fn migrate_postgres(client: &mut Client) -> Result<(), Box<dyn Error>> {
         .prepare(
             "SELECT r.backend, r.fingerprint, r.dimensions, r.lexical, r.revision, r.rules,
                     r.rules_sha256, r.eligible_files, r.indexed_files, r.indexed_at, r.updated_at,
-                    r.generation,
+                    r.generation, r.max_tokens, r.chunker_version,
                     e.kind, e.key, e.ordinal, e.title, e.start_line, e.end_line, e.symbol,
                     e.content, e.committed_at, e.terms, e.embedding,
                     f.path, f.sha256, f.chunks, f.indexed_at, f.revision
@@ -901,7 +902,7 @@ pub(super) fn write_sqlite(
         "UPDATE repositories SET lexical = 1, revision = ?2, rules = ?3, rules_sha256 = ?4,
              eligible_files = ?5, indexed_files = (SELECT count(*) FROM files WHERE root = ?1),
              updated_at = ?6, indexed_at = CASE WHEN ?7 THEN ?6 ELSE indexed_at END,
-             generation = generation + 1
+             generation = generation + 1, max_tokens = ?8, chunker_version = ?9
          WHERE root = ?1",
         rusqlite::params![
             root,
@@ -911,6 +912,8 @@ pub(super) fn write_sqlite(
             i64::try_from(coverage.eligible_files)?,
             write.written_at,
             write.full,
+            i64::try_from(coverage.max_tokens)?,
+            crate::chunks::CHUNKER_VERSION,
         ],
     )?;
     validate_root()?;
@@ -1044,7 +1047,7 @@ pub(super) fn write_postgres(
              rules_sha256 = $4, eligible_files = $5,
              indexed_files = (SELECT count(*) FROM cidx_rust.files WHERE root = $1),
              updated_at = $6, indexed_at = CASE WHEN $7 THEN $6 ELSE indexed_at END,
-             generation = generation + 1
+             generation = generation + 1, max_tokens = $8, chunker_version = $9
          WHERE root = $1",
         &[
             &root,
@@ -1054,6 +1057,8 @@ pub(super) fn write_postgres(
             &i64::try_from(coverage.eligible_files)?,
             &write.written_at,
             &write.full,
+            &i64::try_from(coverage.max_tokens)?,
+            &crate::chunks::CHUNKER_VERSION,
         ],
     )?;
     validate_root()?;
@@ -1082,6 +1087,7 @@ pub(crate) fn full_write(rows: Vec<IndexedEmbedding>) -> WriteSet {
             rules: "{}".into(),
             rules_sha256: "rules".into(),
             eligible_files: files.len(),
+            max_tokens: 2048,
         },
         files,
         removed_files: Vec::new(),
@@ -1463,6 +1469,7 @@ pub(crate) mod shared_checks {
                 rules: "{}".into(),
                 rules_sha256: "rules-2".into(),
                 eligible_files: 2,
+                max_tokens: 2048,
             },
             written_at: 5_000,
             base_generation: None,

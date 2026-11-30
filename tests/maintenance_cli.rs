@@ -115,8 +115,8 @@ impl Fixture {
             .execute(
                 "INSERT INTO repositories (root, backend, fingerprint, dimensions, lexical,
                      revision, rules, rules_sha256, eligible_files, indexed_files, indexed_at,
-                     updated_at)
-                 VALUES (?1, 'fixture', 'one', 2, 1, ?2, '{}', ?3, ?4, ?4, 1000, 1000)",
+                     updated_at, max_tokens, chunker_version)
+                 VALUES (?1, 'fixture', 'one', 2, 1, ?2, '{}', ?3, ?4, ?4, 1000, 1000, 2048, 1)",
                 rusqlite::params![root, head, rules_sha256, files.len() as i64],
             )
             .unwrap();

@@ -31,6 +31,9 @@ pub(crate) struct StoredCoverage {
     pub(crate) indexed_at: Option<i64>,
     /// Unix milliseconds of the last full index or update.
     pub(crate) updated_at: Option<i64>,
+    /// The chunk token budget the snapshot was written with.
+    pub(crate) max_tokens: Option<u64>,
+    pub(crate) chunker_version: Option<i64>,
 }
 
 pub(crate) struct StoredFile {
@@ -79,16 +82,18 @@ fn repository_columns(version: i32) -> &'static str {
         ..=2 => {
             "backend, fingerprint, dimensions, false, CAST(NULL AS TEXT), CAST(NULL AS TEXT),
              CAST(NULL AS BIGINT), CAST(NULL AS BIGINT), CAST(NULL AS BIGINT),
-             CAST(NULL AS BIGINT), CAST(0 AS BIGINT)"
+             CAST(NULL AS BIGINT), CAST(0 AS BIGINT), CAST(NULL AS BIGINT),
+             CAST(NULL AS BIGINT)"
         }
         3 => {
             "backend, fingerprint, dimensions, lexical, CAST(NULL AS TEXT), CAST(NULL AS TEXT),
              CAST(NULL AS BIGINT), CAST(NULL AS BIGINT), CAST(NULL AS BIGINT),
-             CAST(NULL AS BIGINT), CAST(0 AS BIGINT)"
+             CAST(NULL AS BIGINT), CAST(0 AS BIGINT), CAST(NULL AS BIGINT),
+             CAST(NULL AS BIGINT)"
         }
         _ => {
             "backend, fingerprint, dimensions, lexical, revision, rules_sha256, eligible_files,
-             indexed_files, indexed_at, updated_at, generation"
+             indexed_files, indexed_at, updated_at, generation, max_tokens, chunker_version"
         }
     }
 }
@@ -104,6 +109,8 @@ struct RepositoryRow {
     indexed_at: Option<i64>,
     updated_at: Option<i64>,
     generation: i64,
+    max_tokens: Option<i64>,
+    chunker_version: Option<i64>,
 }
 
 impl RepositoryRow {
@@ -118,6 +125,8 @@ impl RepositoryRow {
             indexed_files: u64::try_from(self.indexed_files.unwrap_or_default())?,
             indexed_at: self.indexed_at,
             updated_at: self.updated_at,
+            max_tokens: self.max_tokens.map(u64::try_from).transpose()?,
+            chunker_version: self.chunker_version,
         }))
     }
 }
@@ -175,6 +184,8 @@ fn read_sqlite_state(
                     indexed_at: row.get(8)?,
                     updated_at: row.get(9)?,
                     generation: row.get(10)?,
+                    max_tokens: row.get(11)?,
+                    chunker_version: row.get(12)?,
                 })
             },
         )
@@ -307,6 +318,8 @@ fn read_postgres_state(connection: &str, root: &str) -> Result<Option<IndexState
         indexed_at: row.try_get(8)?,
         updated_at: row.try_get(9)?,
         generation: row.try_get(10)?,
+        max_tokens: row.try_get(11)?,
+        chunker_version: row.try_get(12)?,
     };
     let counts = transaction.query_one(
         "SELECT count(*), count(DISTINCT key) FROM cidx_rust.embeddings

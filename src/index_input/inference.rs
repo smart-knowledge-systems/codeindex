@@ -115,12 +115,37 @@ fn embed_commits(
     Ok((rows, retrieved - subjects.len()))
 }
 
-fn coverage(revision: Option<String>, sources: &walker::ScanReport) -> Coverage {
+fn coverage(revision: Option<String>, sources: &walker::ScanReport, max_tokens: usize) -> Coverage {
     Coverage {
         revision,
         rules: sources.rules().to_json(),
         rules_sha256: sources.rules().sha256(),
         eligible_files: sources.eligible_files(),
+        max_tokens,
+    }
+}
+
+/// The token budget an update chunks with: the snapshot's, which a request may only repeat. A
+/// snapshot from another chunker version needs a full index, since its chunks would not match.
+fn update_budget(
+    coverage: &storage::StoredCoverage,
+    requested: Option<usize>,
+) -> Result<usize, Box<dyn Error>> {
+    let stored = coverage
+        .max_tokens
+        .filter(|_| coverage.chunker_version == Some(chunks::CHUNKER_VERSION))
+        .ok_or_else(|| {
+            io::Error::other(
+                "the index was chunked by a different cidx version. Run cidx index to rebuild it",
+            )
+        })?;
+    let stored = usize::try_from(stored)?;
+    match requested {
+        Some(requested) if requested != stored => Err(io::Error::other(format!(
+            "--max-tokens {requested} differs from the {stored} the index was built with. Omit it, or run cidx index --max-tokens {requested} to rebuild"
+        ))
+        .into()),
+        _ => Ok(stored),
     }
 }
 
@@ -192,7 +217,7 @@ pub(crate) fn persist(
         removed_files: Vec::new(),
         removed_commits: Vec::new(),
         rows,
-        coverage: coverage(revision.clone(), &sources),
+        coverage: coverage(revision.clone(), &sources, max_tokens),
         written_at,
         base_generation: Some(base_generation),
     };
@@ -257,9 +282,8 @@ pub(crate) fn check_update(
     if !state.lexical {
         return Err(SearchFailure::ReindexRequired.into());
     }
-    if state.coverage.is_none() {
-        return Err(SearchFailure::CoverageRequired.into());
-    }
+    let coverage = state.coverage.ok_or(SearchFailure::CoverageRequired)?;
+    update_budget(&coverage, request.max_tokens)?;
     Ok(())
 }
 
@@ -285,7 +309,6 @@ pub(crate) fn update(
     location: &Location,
     model: &FullEmbedder,
     identity: &IndexIdentity,
-    max_tokens: usize,
     request: &UpdateRequest,
     written_at: i64,
 ) -> Result<UpdateReport, Box<dyn Error>> {
@@ -298,6 +321,7 @@ pub(crate) fn update(
         return Err(SearchFailure::ReindexRequired.into());
     }
     let stored_coverage = state.coverage.ok_or(SearchFailure::CoverageRequired)?;
+    let max_tokens = update_budget(&stored_coverage, request.max_tokens)?;
     let mut candidates = candidates(location, request)?;
     let root = &location.root;
     let revision = commits::head_pinned(root)?;
@@ -373,10 +397,37 @@ pub(crate) fn update(
         removed_files,
         removed_commits,
         rows,
-        coverage: coverage(revision, &live.report),
+        coverage: coverage(revision, &live.report, max_tokens),
         written_at,
         base_generation: Some(state.generation),
     };
     write(location, identity, ModelPolicy::RequireMatch, &write_set)?;
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn updates_with_the_recorded_budget_and_refuses_another() {
+        let coverage = |max_tokens, chunker_version| storage::StoredCoverage {
+            revision: None,
+            rules_sha256: String::new(),
+            eligible_files: 0,
+            indexed_files: 0,
+            indexed_at: None,
+            updated_at: None,
+            max_tokens,
+            chunker_version,
+        };
+        let current = coverage(Some(512), Some(chunks::CHUNKER_VERSION));
+        assert_eq!(update_budget(&current, None).unwrap(), 512);
+        assert_eq!(update_budget(&current, Some(512)).unwrap(), 512);
+        let refused = update_budget(&current, Some(2048)).unwrap_err();
+        assert!(refused.to_string().contains("512"), "{refused}");
+        let older = coverage(Some(512), Some(chunks::CHUNKER_VERSION - 1));
+        assert!(update_budget(&older, None).is_err());
+        assert!(update_budget(&coverage(None, None), None).is_err());
+    }
 }
