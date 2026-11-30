@@ -21,7 +21,8 @@ const COMMIT_POOL: usize = 50;
 #[cfg(any(feature = "inference", test))]
 const POSTGRES_FETCH_ROWS: i32 = 256;
 
-// Put invalid cosine distances first so a bad stored vector fails the search.
+// Every pool sorts by score before its cut and puts invalid cosine distances first so a bad
+// stored vector fails the search.
 const SQLITE_SEMANTIC: &str = "
     SELECT key, ordinal, title, start_line, end_line,
            1.0 - vec_distance_cosine(embedding, ?2) AS score, 0.0
@@ -45,7 +46,7 @@ const SQLITE_SYMBOL: &str = "
     SELECT key, ordinal, title, start_line, end_line,
            1.0 - vec_distance_cosine(embedding, ?2) AS score, 0.0
     FROM embeddings WHERE root = ?1 AND kind = 'chunk' AND symbol = ?3
-    ORDER BY key COLLATE BINARY, ordinal
+    ORDER BY score DESC NULLS FIRST, key COLLATE BINARY, ordinal
 ";
 
 const SQLITE_CONTENT: &str = "SELECT content FROM embeddings WHERE root = ?1 AND kind = 'chunk' AND key = ?2 AND ordinal = ?3";
@@ -77,7 +78,7 @@ const POSTGRES_SYMBOL: &str = "
            1.0 - (embedding OPERATOR(public.<=>) $2::text::public.vector) AS score,
            0.0::float8
     FROM cidx_rust.embeddings WHERE root = $1 AND kind = 'chunk' AND symbol = $3
-    ORDER BY key COLLATE \"C\", ordinal
+    ORDER BY score DESC NULLS FIRST, key COLLATE \"C\", ordinal
 ";
 
 #[cfg(any(feature = "inference", test))]
@@ -732,14 +733,52 @@ mod tests {
         );
     }
 
+    const SAME_NAME_ROOT: &str = "/same-name";
+
+    /// More same-name declarations than the symbol pool holds. The closest one sorts last by path.
+    fn same_name_snapshot() -> Vec<IndexedEmbedding> {
+        let declaration = |key: &str, embedding| {
+            chunk(
+                key,
+                0,
+                (1, 1),
+                Some("open_index"),
+                "fn open_index() {}",
+                embedding,
+            )
+        };
+        (0..SYMBOL_POOL + 50)
+            .map(|index| declaration(&format!("a/{index:03}.rs"), [0.0, 1.0]))
+            .chain([declaration("z/defines.rs", [1.0, 0.0])])
+            .collect()
+    }
+
+    fn check_same_name_pool(
+        search: impl Fn(&str, &SearchOptions) -> Result<SearchReport, Box<dyn Error>>,
+    ) {
+        let report = search("open_index", &SearchOptions::default()).unwrap();
+        assert_eq!(report.hits[0].path, "z/defines.rs");
+        assert!(report.hits[0].score >= 1.0);
+    }
+
     fn sqlite_search(
         path: &Path,
         model: &IndexIdentity,
         query: &str,
         options: &SearchOptions,
     ) -> Result<SearchReport, Box<dyn Error>> {
+        sqlite_search_at(path, ROOT, model, query, options)
+    }
+
+    fn sqlite_search_at(
+        path: &Path,
+        root: &str,
+        model: &IndexIdentity,
+        query: &str,
+        options: &SearchOptions,
+    ) -> Result<SearchReport, Box<dyn Error>> {
         let filter = options.validate()?;
-        read_sqlite(path, ROOT, model, |reader| {
+        read_sqlite(path, root, model, |reader| {
             run_query(reader, query, &QUERY, options, &filter)
         })
     }
@@ -785,6 +824,18 @@ mod tests {
         )
         .unwrap();
         check_ranking(|query, options| sqlite_search(&path, &model, query, options));
+        write_sqlite(
+            &path,
+            SAME_NAME_ROOT,
+            &model,
+            ModelPolicy::RequireMatch,
+            &same_name_snapshot(),
+            || Ok(()),
+        )
+        .unwrap();
+        check_same_name_pool(|query, options| {
+            sqlite_search_at(&path, SAME_NAME_ROOT, &model, query, options)
+        });
 
         write_sqlite(
             &path,
@@ -950,6 +1001,21 @@ mod tests {
         )
         .unwrap();
         check_ranking(search);
+        write_postgres(
+            &connection,
+            SAME_NAME_ROOT,
+            &model,
+            ModelPolicy::RequireMatch,
+            &same_name_snapshot(),
+            || Ok(()),
+        )
+        .unwrap();
+        check_same_name_pool(|query, options| {
+            let filter = options.validate()?;
+            read_postgres(&connection, SAME_NAME_ROOT, &model, |reader| {
+                run_query(reader, query, &QUERY, options, &filter)
+            })
+        });
         let replacement = identity("two");
         assert!(
             write_postgres(
