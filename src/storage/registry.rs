@@ -31,7 +31,8 @@ pub(crate) struct RepositoryStatus {
 
 pub(crate) fn validate_name(name: &str) -> io::Result<()> {
     if name.len() <= 64
-        && !matches!(name, "all" | "project")
+        && !name.eq_ignore_ascii_case("all")
+        && !name.eq_ignore_ascii_case("project")
         && name
             .as_bytes()
             .first()
@@ -219,7 +220,7 @@ pub(crate) fn named(target: Target<'_>, name: &str) -> Result<RepositoryStatus, 
     validate_name(name)?;
     repositories(target)?
         .into_iter()
-        .find(|status| status.repository.name == name)
+        .find(|status| status.repository.name.eq_ignore_ascii_case(name))
         .ok_or_else(|| io::Error::other(format!("repository '{name}' is not registered")).into())
 }
 
@@ -320,7 +321,7 @@ pub(crate) fn remove(
             use rusqlite::OptionalExtension;
             let root: String = tx
                 .query_row(
-                    "DELETE FROM repository_registry WHERE name = ?1 AND host = ?2 RETURNING root",
+                    "DELETE FROM repository_registry WHERE lower(name) = lower(?1) AND host = ?2 RETURNING root",
                     [name, host],
                     |row| row.get(0),
                 )
@@ -341,7 +342,7 @@ pub(crate) fn remove(
             let version = pg_version(&mut tx)?.ok_or_else(unregistered)?;
             check_version("PostgreSQL", version)?;
             let root: String = tx.query_opt(
-                "DELETE FROM cidx_rust.repository_registry WHERE name = $1 AND host = $2 RETURNING root",
+                "DELETE FROM cidx_rust.repository_registry WHERE lower(name COLLATE \"C\") = lower($1 COLLATE \"C\") AND host = $2 RETURNING root",
                 &[&name, &host],
             )?.ok_or_else(unregistered)?.try_get(0)?;
             if matches!(action, Removal::Purge) {
@@ -376,6 +377,8 @@ pub(super) mod tests {
             "é",
             "project",
             "all",
+            "ALL",
+            "pRoJeCt",
             "a/b",
             "a,b",
             "a b",
@@ -505,6 +508,23 @@ pub(super) mod tests {
                 true,
             )
             .is_err()
+        );
+        assert!(
+            register(
+                target,
+                &Repository {
+                    name: local.name.to_ascii_uppercase(),
+                    root: "/registry-case-conflict".into(),
+                    ..local.clone()
+                },
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            named(target, &local.name.to_ascii_uppercase())
+                .unwrap()
+                .indexed
         );
         assert!(named(target, &local.name).unwrap().indexed);
         assert!(remove(target, &remote.name, &host, Removal::Purge).is_err());

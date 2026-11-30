@@ -22,15 +22,16 @@ impl std::error::Error for ScopeError {}
 impl Scope {
     pub(crate) fn parse(text: Option<&str>) -> Result<Self, ScopeError> {
         match text.map(str::trim) {
-            None | Some("project") => Ok(Self::Project),
-            Some("all") => Ok(Self::All),
+            None => Ok(Self::Project),
+            Some(scope) if scope.eq_ignore_ascii_case("project") => Ok(Self::Project),
+            Some(scope) if scope.eq_ignore_ascii_case("all") => Ok(Self::All),
             Some(names) => names
                 .split(',')
                 .map(str::trim)
                 .map(|name| {
                     crate::storage::registry::validate_name(name)
                         .map_err(|error| ScopeError(format!("invalid search scope: {error}")))?;
-                    Ok(name.to_owned())
+                    Ok(name.to_ascii_lowercase())
                 })
                 .collect::<Result<_, _>>()
                 .map(Self::Named),
@@ -122,7 +123,7 @@ impl SearchRoot {
             for name in names {
                 let entry = registry
                     .iter()
-                    .find(|entry| entry.repository.name == *name)
+                    .find(|entry| entry.repository.name.eq_ignore_ascii_case(name))
                     .ok_or_else(|| ScopeError(format!("repository '{name}' is not registered")))?;
                 if !entry.indexed {
                     return Err(ScopeError(format!(
@@ -137,7 +138,9 @@ impl SearchRoot {
             .filter(|entry| {
                 entry.indexed
                     && match scope {
-                        Scope::Named(names) => names.contains(&entry.repository.name),
+                        Scope::Named(names) => {
+                            names.contains(&entry.repository.name.to_ascii_lowercase())
+                        }
                         Scope::All | Scope::Project => true,
                     }
             })
@@ -159,7 +162,7 @@ mod tests {
         assert_eq!(Scope::parse(None).unwrap(), Scope::Project);
         assert_eq!(Scope::parse(Some(" all ")).unwrap(), Scope::All);
         assert_eq!(
-            Scope::parse(Some("one, two,one")).unwrap(),
+            Scope::parse(Some("one, TWO,One")).unwrap(),
             Scope::Named(BTreeSet::from(["one".to_owned(), "two".to_owned()]))
         );
         for bad in ["", "one,", "all,two", "project,two", "some/path"] {

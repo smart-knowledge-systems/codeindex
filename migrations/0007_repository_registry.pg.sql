@@ -5,4 +5,6 @@ CREATE TABLE cidx_rust.repository_registry (
     added_at BIGINT NOT NULL
 );
 
+CREATE UNIQUE INDEX repository_registry_name_unique ON cidx_rust.repository_registry (lower(name COLLATE "C"));
+
 UPDATE cidx_rust.index_metadata SET schema_version = 7 WHERE singleton;
