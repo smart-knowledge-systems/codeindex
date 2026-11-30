@@ -355,24 +355,34 @@ fn read_agents_md(
     location: &location::Location,
     explicit: Option<&Path>,
 ) -> Result<(String, String), Box<dyn Error>> {
-    let (file, shown) = match explicit {
-        Some(path) => (
-            open_explicit_agents_md(path).map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!("could not read {}: {error}", path.display()),
-                )
-            })?,
-            path.display().to_string(),
-        ),
-        None => (
-            location
-                .root
-                .open_file(intent::AGENTS_MD)
-                .map_err(missing_agents_md)?
-                .into_std(),
-            intent::AGENTS_MD.to_owned(),
-        ),
+    let shown = explicit.map_or_else(
+        || intent::AGENTS_MD.to_owned(),
+        |path| path.display().to_string(),
+    );
+    let explicit_root_path = explicit.is_some_and(|path| {
+        path.file_name()
+            .is_some_and(|name| name == intent::AGENTS_MD)
+            && path.parent().is_some_and(|parent| {
+                let parent = if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
+                parent
+                    .canonicalize()
+                    .is_ok_and(|parent| parent == location.root.path())
+            })
+    });
+    let file = match explicit {
+        Some(path) if !explicit_root_path => open_explicit_agents_md(path).map_err(|error| {
+            io::Error::new(error.kind(), format!("could not read {shown}: {error}"))
+        })?,
+        _ => location
+            .root
+            .resolve_root_file(intent::AGENTS_MD)
+            .and_then(|path| location.root.open_file(&path))
+            .map_err(|error| root_agents_md_error(&shown, error))?
+            .into_std(),
     };
     Ok((intent::read_bounded(file)?, shown))
 }
@@ -397,12 +407,13 @@ fn open_explicit_agents_md(path: &Path) -> io::Result<std::fs::File> {
     Ok(file)
 }
 
-fn missing_agents_md(error: io::Error) -> io::Error {
-    if error.kind() == io::ErrorKind::NotFound {
-        io::Error::other("AGENTS.md not found. Generate it with cidx intent --out AGENTS.md")
+fn root_agents_md_error(path: &str, error: io::Error) -> io::Error {
+    let message = if error.kind() == io::ErrorKind::NotFound {
+        format!("{path} not found. Generate it with cidx intent --out AGENTS.md")
     } else {
-        error
-    }
+        format!("could not open {path} as a regular file inside the repository: {error}")
+    };
+    io::Error::new(error.kind(), message)
 }
 
 #[derive(Args)]

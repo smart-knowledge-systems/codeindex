@@ -249,6 +249,34 @@ fn intent_writes_agents_md_that_drift_compares_with_the_index() {
     assert!(saved["sections"][0]["similarity"].as_f64().unwrap() < 0.7);
 }
 
+#[cfg(unix)]
+#[test]
+fn drift_follows_root_agents_md_only_inside_the_repository() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new(true);
+    let link = fixture.root.join("AGENTS.md");
+    let target = fixture.root.join("CLAUDE.md");
+    std::fs::write(&target, stdout(&fixture.run(&["intent"]))).unwrap();
+    symlink("CLAUDE.md", &link).unwrap();
+
+    let path = link.to_str().unwrap();
+    let explicit = json(&fixture.run(&["drift", "--json", "--agents-md", path]));
+    let default = json(&fixture.run(&["drift", "--json"]));
+    assert_eq!(default["sections"], explicit["sections"]);
+    assert_eq!(default["fresh"], 3);
+
+    std::fs::remove_file(&link).unwrap();
+    let outside = fixture._scratch.path().join("outside.md");
+    std::fs::rename(target, &outside).unwrap();
+    symlink(outside, &link).unwrap();
+    for args in [&["drift"][..], &["drift", "--agents-md", path]] {
+        let rejected = failure(&fixture.run(args));
+        assert!(rejected.contains("AGENTS.md"), "{rejected}");
+        assert!(rejected.contains("inside the repository"), "{rejected}");
+    }
+}
+
 #[test]
 fn explicit_outputs_keep_files_that_cidx_did_not_write() {
     let fixture = Fixture::new(true);
@@ -625,6 +653,22 @@ mod mcp {
             assert!(text.contains(message), "{name}: {text}");
             assert!(!text.contains(scratch.to_str().unwrap()), "{text}");
         }
+        let root_agents = fixture.root.join("AGENTS.md");
+        std::fs::rename(&root_agents, fixture.root.join("CLAUDE.md")).unwrap();
+        std::os::unix::fs::symlink("CLAUDE.md", &root_agents).unwrap();
+        let linked = tool("drift", json!({}));
+        assert_eq!(linked["structuredContent"], cli);
+        std::fs::remove_file(&root_agents).unwrap();
+        std::os::unix::fs::symlink("docs/ignored.md", &root_agents).unwrap();
+        let rejected = tool("drift", json!({}));
+        assert_eq!(rejected["isError"], true, "{rejected}");
+        assert!(
+            rejected["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("AGENTS.md")
+        );
+
         let listed = tool(
             "searchChanged",
             json!({"changed_since": "1970-01-01", "include_summary": true, "limit": 1}),

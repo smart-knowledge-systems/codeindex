@@ -526,7 +526,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Compare each section of an indexable repository Markdown (.md) file with the stored summary of its directory. Defaults to AGENTS.md. A section is fresh when 1 minus the word similarity is at most threshold, stale otherwise, and missing when it is empty or its directory has no summary. Also lists summarized directories without a section. Same operation as cidx drift.",
+        description = "Compare each section of an indexable repository Markdown (.md) file with the stored summary of its directory. Defaults to AGENTS.md, which can link to an eligible Markdown file inside the repository. A section is fresh when 1 minus the word similarity is at most threshold, stale otherwise, and missing when it is empty or its directory has no summary. Also lists summarized directories without a section. Same operation as cidx drift.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn drift(&self, Parameters(args): Parameters<DriftParameters>) -> CallToolResult {
@@ -723,9 +723,10 @@ fn run(
 }
 
 fn read_agents_md(location: &crate::location::Location, path: &str) -> Result<String, QueryError> {
+    let root_alias = (path == crate::intent::AGENTS_MD).then_some(path);
     location
         .root
-        .read_indexable_markdown(std::path::Path::new(path))
+        .read_indexable_markdown(std::path::Path::new(path), root_alias)
         .map_err(|error| {
             QueryError(
                 if error

@@ -212,6 +212,11 @@ fn is_ignored<'a>(path: &Path, is_dir: bool, rules: impl Iterator<Item = &'a Git
         .is_some_and(|matched| matched.is_ignore())
 }
 
+#[cfg(feature = "inference")]
+fn ineligible_markdown() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "expected indexable Markdown")
+}
+
 fn is_hard_ignored(name: &OsStr) -> bool {
     [
         ".git",
@@ -309,8 +314,7 @@ impl ScanRoot {
 
     /// Opens a repository-relative regular file through the pinned root, so neither `..` nor a
     /// symlink can reach outside it.
-    pub(super) fn open_file(&self, relative: &str) -> io::Result<File> {
-        let path = Path::new(relative);
+    pub(super) fn open_file(&self, path: &Path) -> io::Result<File> {
         let (parent, name) = match (path.parent(), path.file_name()) {
             (Some(parent), Some(name)) => (parent, name),
             _ => return Err(io::Error::other("expected a file path")),
@@ -327,18 +331,51 @@ impl ScanRoot {
         open_regular(&directory, name)
     }
 
+    pub(super) fn resolve_root_file(&self, name: &str) -> io::Result<PathBuf> {
+        if !self.dir.symlink_metadata(name)?.is_symlink() {
+            return Ok(PathBuf::from(name));
+        }
+        let target = self.dir.read_link_contents(name)?;
+        let relative = if target.is_absolute() {
+            target.strip_prefix(&self.path).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "symlink points outside the repository",
+                )
+            })?
+        } else {
+            &target
+        };
+        self.dir.canonicalize(relative)
+    }
+
     #[cfg(feature = "inference")]
     pub(super) fn read_indexable_markdown(
         &self,
         relative: &Path,
+        root_alias: Option<&str>,
     ) -> Result<String, Box<dyn Error>> {
-        let ineligible =
-            || io::Error::new(io::ErrorKind::InvalidInput, "expected indexable Markdown");
+        let (directory, name) = self.indexable_markdown_entry(relative)?;
+        let resolved = root_alias
+            .map(|name| self.resolve_root_file(name))
+            .transpose()?;
+        let (directory, name) = match resolved.as_deref() {
+            Some(path) if path != relative => self.indexable_markdown_entry(path)?,
+            _ => (directory, name),
+        };
+        Ok(read_candidate(&directory, name)?.map_err(|_| ineligible_markdown())?)
+    }
+
+    #[cfg(feature = "inference")]
+    fn indexable_markdown_entry<'a>(
+        &self,
+        relative: &'a Path,
+    ) -> Result<(Dir, &'a OsStr), Box<dyn Error>> {
         if !relative
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
         {
-            return Err(ineligible().into());
+            return Err(ineligible_markdown().into());
         }
 
         let index_rules =
@@ -350,12 +387,12 @@ impl ScanRoot {
         let mut parts = relative.components().peekable();
         while let Some(part) = parts.next() {
             let std::path::Component::Normal(name) = part else {
-                return Err(ineligible().into());
+                return Err(ineligible_markdown().into());
             };
             let is_dir = parts.peek().is_some();
             let path = parent.join(name);
             if is_hard_ignored(name) || contains_credential_filename(&path) {
-                return Err(ineligible().into());
+                return Err(ineligible_markdown().into());
             }
             if let Some((rules, _)) =
                 load_ignore(&directory, &self.path.join(&parent), ".gitignore")?
@@ -367,15 +404,15 @@ impl ScanRoot {
                 .chain(git_rules.iter().rev())
                 .chain(std::iter::once(&defaults));
             if is_ignored(&self.path.join(&path), is_dir, rules) {
-                return Err(ineligible().into());
+                return Err(ineligible_markdown().into());
             }
             if !is_dir {
-                return Ok(read_candidate(&directory, name)?.map_err(|_| ineligible())?);
+                return Ok((directory, name));
             }
             directory = directory.open_dir_nofollow(name)?;
             parent = path;
         }
-        Err(ineligible().into())
+        Err(ineligible_markdown().into())
     }
 
     pub(super) fn visit(
