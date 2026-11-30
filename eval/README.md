@@ -1,0 +1,98 @@
+# Retrieval evaluation
+
+`codeindex-0732641.json` labels file-level retrieval on the TypeScript codeindex at revision `0732641983aad6ee98d2b364e823ac2a86e4a6df` of `smart-knowledge-systems/codeindex`. `cidx eval` scores any tool's ranked file paths against it, so cidx and Gortex are measured on the same corpus with the same metrics.
+
+## Dataset
+
+Each query has an `id`, the `query` text, a `kind`, the `expected_files` that answer it, and a short `rationale`. `ident` queries name a symbol. `nl` queries describe behavior in prose. Paths are relative to the corpus root and must exist at the pinned revision. The unit test `shipped_labels_exist_in_the_pinned_corpus_when_available` checks each path with `git cat-file -e` and skips the existence check when the revision is not in the local object store.
+
+The queries come from the TypeScript eval sets `eval/dataset.json` and `eval/cross-repo-dataset.json` on `main`. Their labels were repaired against the pinned revision, where several labeled files had been deleted or split. The identifier queries are new and target exported or central functions. These source queries were dropped:
+
+- `negative-kubernetes` has no relevant file, so hit and recall are undefined for it.
+- `kotlin-sealed-class`, `kotlin-extension-function` and `kotlin-coroutine-suspend` describe constructs that `test/fixtures/sample.kt` does not contain.
+- `swift-enum-associated-values`, `swift-async-await` and `swift-property-wrapper` describe constructs that `test/fixtures/sample.swift` does not contain. Its only enum has plain cases.
+- `ruby-block-yield` and `ruby-proc-lambda` describe constructs that `test/fixtures/sample.rb` does not contain.
+- `lua-closure-upvalue` and `lua-coroutine-resume` describe closures and coroutines that `test/fixtures/sample.lua` does not use.
+
+## Metrics
+
+`cidx eval` deduplicates each ranked path list, keeping first occurrences, then reports per query kind and overall:
+
+- `hit` at each k: the share of queries with any labeled file in the top k.
+- `recall` at each k: the mean share of each query's labeled files found in the top k.
+- `mrr_at_10`: the mean reciprocal rank of the first labeled file, counting zero beyond rank 10.
+- `coverage`: whether every labeled file is in the index. A `partial` status lists the missing files and the command prints `PARTIAL INDEX` to stderr. An `unknown` status means the results carried no file inventory. Treat scores from either as incomplete.
+- `latency`: `cold_ms` is the first query, `warm_median_ms` and `warm_p95_ms` cover the rest. The p95 uses the nearest rank. In live mode the cold time includes resolving the index and loading the model.
+
+`--k` takes comma-separated cutoffs and defaults to `1,5,10`. Live search returns at most 50 files, so live cutoffs must be 50 or less.
+
+## Check out the corpus
+
+Clone the corpus into a scratch directory, outside any checkout you work in:
+
+```sh
+SCRATCH="$(mktemp -d)"
+git clone --no-checkout https://github.com/smart-knowledge-systems/codeindex.git "$SCRATCH/corpus"
+git -C "$SCRATCH/corpus" checkout --detach 0732641983aad6ee98d2b364e823ac2a86e4a6df
+```
+
+## Run cidx
+
+Index the corpus into a scratch database, then evaluate it with the same database and model:
+
+```sh
+cargo run --locked --release --features mlx -- index "$SCRATCH/corpus" --db "$SCRATCH/cidx.db"
+cargo run --locked --release --features mlx -- eval \
+  --dataset eval/codeindex-0732641.json \
+  --path "$SCRATCH/corpus" --db "$SCRATCH/cidx.db" \
+  > "$SCRATCH/cidx-report.json"
+```
+
+Live mode accepts `--postgres` and `--model-dir` like `search`, and ranks files with the same search operation as `cidx search` and the MCP `search` tool. It reads the indexed file list from the snapshot to compute coverage.
+
+The corpus is TypeScript, JavaScript and Markdown. A build that indexes only Rust sources covers none of the labeled files and reports a partial index.
+
+## Score another tool
+
+`--results <path>` scores a ranked-results file without loading a model or opening a database:
+
+```json
+{
+  "corpus": {
+    "repo": "https://github.com/smart-knowledge-systems/codeindex.git",
+    "revision": "0732641983aad6ee98d2b364e823ac2a86e4a6df"
+  },
+  "indexed_files": ["src/cli.ts", "src/config.ts"],
+  "queries": [
+    {"id": "config-loading", "ranked_paths": ["src/config.ts", "src/cli.ts"], "latency_ms": 41.5}
+  ]
+}
+```
+
+`corpus` must match the dataset. `queries` needs exactly one entry per dataset query, in the order they ran, so the first entry is the cold query. `ranked_paths` are corpus-relative and best first. Duplicates are allowed and scored once. `latency_ms` is optional. `indexed_files` is optional, but without it coverage is `unknown`. When it is present, every ranked path must appear in it.
+
+```sh
+cargo run --locked -- eval --dataset eval/codeindex-0732641.json --results "$SCRATCH/gortex-results.json"
+```
+
+## Produce Gortex results
+
+These steps have not been run. Gortex is cloned at `~/code/public/gortex`. Its `gortex eval recall` command scores symbol IDs against its own fixture format and reports only aggregates, so drive its search tool once per query instead and record the file of each result in rank order.
+
+Build Gortex, then track and index only the scratch corpus:
+
+```sh
+(cd ~/code/public/gortex && go build -o "$SCRATCH/gortex" ./cmd/gortex)
+"$SCRATCH/gortex" daemon start
+"$SCRATCH/gortex" track "$SCRATCH/corpus"
+"$SCRATCH/gortex" status
+```
+
+Confirm the search operation and result schema before scripting, then call search for one query:
+
+```sh
+"$SCRATCH/gortex" call capabilities --arg domain=search --arg detail=schema
+"$SCRATCH/gortex" call search --format json --arg operation=symbols --arg 'query=configuration loading'
+```
+
+For each dataset query, time the call, map each result to its corpus-relative file path in rank order, and append `{"id", "ranked_paths", "latency_ms"}` to the results file. Record the corpus file inventory Gortex indexed as `indexed_files`. Keep the dataset order so the first call is the cold query, and restart the daemon before the run if the cold time matters. Enable an embedder for semantic ranking when comparing against cidx's vector search, and record which one in the run notes. Stop the daemon with `"$SCRATCH/gortex" daemon stop` and remove the tracked repository with `"$SCRATCH/gortex" untrack "$SCRATCH/corpus"` when done.
