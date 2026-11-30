@@ -18,6 +18,7 @@ const MAX_QUERY_BYTES: usize = 16 * 1024;
 const MAX_MIN_SCORE: f64 = 2.0;
 
 /// Legacy options that search does not implement yet, by snake_case name.
+#[cfg(feature = "inference")]
 const UNSUPPORTED_OPTIONS: &[(&str, &str)] = &[
     (
         "scope",
@@ -85,6 +86,7 @@ pub(crate) enum SearchFailure {
     #[cfg(feature = "inference")]
     ScopeChanged,
     InvalidQuery(&'static str),
+    #[cfg(feature = "inference")]
     UnknownOption(String),
 }
 
@@ -109,6 +111,7 @@ impl std::fmt::Display for SearchFailure {
                 "the repository directory changed. Restart search with the intended directory"
             }
             Self::InvalidQuery(message) => message,
+            #[cfg(feature = "inference")]
             Self::UnknownOption(name) => {
                 return write!(f, "unknown search option {name}");
             }
@@ -158,6 +161,7 @@ impl SearchOptions {
 }
 
 /// Rejects an option that search does not accept, written in snake_case or camelCase.
+#[cfg(feature = "inference")]
 pub(crate) fn reject_option(name: &str) -> SearchFailure {
     let snake = name.chars().fold(String::new(), |mut snake, c| {
         if c.is_ascii_uppercase() {
