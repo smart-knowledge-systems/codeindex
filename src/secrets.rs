@@ -148,6 +148,10 @@ pub(super) fn redact_subject(subject: &str) -> String {
     visit_hits(subject, ScanTarget::CommitSubject, |_, range| {
         spans.push(range)
     });
+    apply_spans(subject, spans)
+}
+
+fn apply_spans(subject: &str, mut spans: Vec<Range<usize>>) -> String {
     spans.sort_unstable_by_key(|range| range.start);
     let mut spans = spans.into_iter().peekable();
     let mut redacted = String::with_capacity(subject.len());
@@ -159,7 +163,7 @@ pub(super) fn redact_subject(subject: &str) -> String {
         let Some(before) = subject.get(cursor..span.start) else {
             return "[REDACTED]".into();
         };
-        if !subject.is_char_boundary(span.end) {
+        if span.end < span.start || !subject.is_char_boundary(span.end) {
             return "[REDACTED]".into();
         }
         redacted.push_str(before);
@@ -224,7 +228,7 @@ fn assignment_value(
         .filter(|byte| matches!(byte, b'"' | b'\'' | b'`'));
     let start = leading + usize::from(quote.is_some());
     let value = match quote {
-        Some(quote) => quoted_value(&input[1..], quote),
+        Some(quote) => quoted_value(&input[1..], quote, target),
         None if target == ScanTarget::CommitSubject
             && key.to_ascii_lowercase().ends_with("passphrase") =>
         {
@@ -285,10 +289,12 @@ fn assignment_value(
     .then_some(range)
 }
 
-fn quoted_value(input: &str, quote: u8) -> &str {
+fn quoted_value(input: &str, quote: u8, target: ScanTarget) -> &str {
     let mut escaped = false;
     for (index, byte) in input.bytes().enumerate() {
-        if matches!(byte, b'\r' | b'\n') || (!escaped && byte == quote) {
+        if (target == ScanTarget::Source && matches!(byte, b'\r' | b'\n'))
+            || (!escaped && byte == quote)
+        {
             return &input[..index];
         }
         escaped = !escaped && byte == b'\\';
@@ -467,6 +473,22 @@ mod tests {
         let redacted = redact_subject(&annotated);
         assert!(!redacted.contains(&value));
         assert!(redacted.ends_with("; done"));
+    }
+
+    #[test]
+    fn subject_redaction_fails_closed_for_invalid_spans_and_overlong_input() {
+        for span in [1..2, 0..5] {
+            assert_eq!(apply_spans("é", vec![span]), "[REDACTED]");
+        }
+        let at_limit = "a".repeat(MAX_SUBJECT_BYTES);
+        assert_eq!(redact_subject(&at_limit), at_limit);
+        assert_eq!(redact_subject(&(at_limit + "b")), "[REDACTED]");
+    }
+
+    #[test]
+    fn embedded_carriage_return_does_not_end_a_quoted_subject_value() {
+        let subject = "password=\"fixture8\rtail\"; kept";
+        assert_eq!(redact_subject(subject), "password=\"[REDACTED]\"; kept");
     }
 
     #[test]

@@ -11,8 +11,17 @@ const GIT_OUTPUT_LIMIT: u64 = 8 * 1024 * 1024;
 
 #[derive(Serialize)]
 pub(super) struct CommitSubject {
-    pub(super) hash: String,
-    pub(super) subject: String,
+    hash: String,
+    subject: String,
+}
+
+impl CommitSubject {
+    fn from_raw(hash: &str, subject: &str) -> Self {
+        Self {
+            hash: hash.to_owned(),
+            subject: redact_subject(subject),
+        }
+    }
 }
 
 fn git(root: &Path, args: &[&str]) -> io::Result<Output> {
@@ -153,10 +162,7 @@ fn parse_subjects(output: &[u8]) -> io::Result<Vec<CommitSubject>> {
                 "Git returned a non-UTF-8 commit subject",
             )
         })?;
-        commits.push(CommitSubject {
-            hash: hash.to_owned(),
-            subject: redact_subject(subject),
-        });
+        commits.push(CommitSubject::from_raw(hash, subject));
     }
     Ok(commits)
 }

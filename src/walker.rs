@@ -1,8 +1,13 @@
 use std::error::Error;
 use std::ffi::OsStr;
-use std::fs::{self, File, ReadDir};
-use std::io::{self, Read};
-use std::path::Path;
+use std::io::{self, BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::{
+    ambient_authority,
+    fs::{Dir, File, OpenOptions, ReadDir},
+};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde::Serialize;
@@ -48,37 +53,76 @@ enum SkipReason {
 }
 
 struct Directory {
+    dir: Dir,
+    path: PathBuf,
     entries: ReadDir,
     rules: Option<Gitignore>,
 }
 
 impl Directory {
-    fn open(path: &Path) -> Result<Self, Box<dyn Error>> {
+    fn open(dir: Dir, path: PathBuf) -> Result<Self, Box<dyn Error>> {
+        let entries = dir.entries()?;
+        let rules = load_ignore(&dir, &path, ".gitignore")?;
         Ok(Self {
-            entries: fs::read_dir(path)?,
-            rules: load_ignore(path, ".gitignore")?,
+            dir,
+            path,
+            entries,
+            rules,
         })
     }
 }
 
-fn load_ignore(root: &Path, name: &str) -> Result<Option<Gitignore>, Box<dyn Error>> {
+fn open_regular(dir: &Dir, name: &OsStr) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        // A file replaced by a FIFO must not stall the scan before fstat.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = dir.open_with(name, &options)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("expected a regular file"));
+    }
+    Ok(file)
+}
+
+fn load_ignore(dir: &Dir, root: &Path, name: &str) -> Result<Option<Gitignore>, Box<dyn Error>> {
     let path = root.join(name);
-    match fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.is_file() => {}
-        Ok(_) => {
-            return Err(
-                io::Error::other(format!("{} must be a regular file", path.display())).into(),
-            );
-        }
+    let file = match open_regular(dir, OsStr::new(name)) {
+        Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err.into()),
-    }
+        Err(err) => {
+            return Err(io::Error::new(
+                err.kind(),
+                format!("could not open {}: {err}", path.display()),
+            )
+            .into());
+        }
+    };
     let mut builder = GitignoreBuilder::new(root);
-    let invalid = || io::Error::other(format!("could not read rules from {}", path.display()));
-    if builder.add(&path).is_some() {
-        return Err(invalid().into());
+    for (index, line) in BufReader::new(file).lines().enumerate() {
+        let invalid = || {
+            io::Error::other(format!(
+                "could not read rule {}:{}",
+                path.display(),
+                index + 1
+            ))
+        };
+        let line = line.map_err(|_| invalid())?;
+        let rule = if index == 0 {
+            line.trim_start_matches('\u{feff}')
+        } else {
+            &line
+        };
+        builder
+            .add_line(Some(path.clone()), rule)
+            .map_err(|_| invalid())?;
     }
-    Ok(Some(builder.build().map_err(|_| invalid())?))
+    Ok(Some(builder.build().map_err(|_| {
+        io::Error::other(format!("could not compile rules from {}", path.display()))
+    })?))
 }
 
 fn is_hard_ignored(name: &OsStr) -> bool {
@@ -99,8 +143,8 @@ fn report_path(path: &Path) -> io::Result<String> {
         .ok_or_else(|| io::Error::other("repository contains a non-UTF-8 candidate path"))
 }
 
-fn read_candidate(path: &Path) -> io::Result<Result<String, SkipReason>> {
-    let file = File::open(path)?;
+fn read_candidate(dir: &Dir, name: &OsStr) -> io::Result<Result<String, SkipReason>> {
+    let file = open_regular(dir, name)?;
     let mut bytes = Vec::new();
     file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
@@ -122,7 +166,8 @@ fn read_candidate(path: &Path) -> io::Result<Result<String, SkipReason>> {
 
 pub(super) fn scan(root: &Path) -> Result<ScanReport, Box<dyn Error>> {
     let root = root.canonicalize()?;
-    let index_rules = load_ignore(&root, ".indexignore")?;
+    let root_dir = Dir::open_ambient_dir(&root, ambient_authority())?;
+    let index_rules = load_ignore(&root_dir, &root, ".indexignore")?;
     let mut defaults = GitignoreBuilder::new(&root);
     for pattern in DEFAULT_IGNORES {
         defaults.add_line(None, pattern)?;
@@ -132,14 +177,18 @@ pub(super) fn scan(root: &Path) -> Result<ScanReport, Box<dyn Error>> {
         files: Vec::new(),
         skipped: Vec::new(),
     };
-    let mut directories = vec![Directory::open(&root)?];
-    while let Some(directory) = directories.last_mut() {
-        let Some(entry) = directory.entries.next() else {
+    let mut directories = vec![Directory::open(root_dir, root.clone())?];
+    while let Some(entries) = directories
+        .last_mut()
+        .map(|directory| &mut directory.entries)
+    {
+        let Some(entry) = entries.next() else {
             directories.pop();
             continue;
         };
         let entry = entry?;
-        if is_hard_ignored(&entry.file_name()) {
+        let name = entry.file_name();
+        if is_hard_ignored(&name) {
             continue;
         }
 
@@ -147,7 +196,8 @@ pub(super) fn scan(root: &Path) -> Result<ScanReport, Box<dyn Error>> {
         if !kind.is_dir() && !kind.is_file() {
             continue;
         }
-        let path = entry.path();
+        let directory = directories.last().expect("directory of current entry");
+        let path = directory.path.join(&name);
         let ignored = index_rules
             .iter()
             .chain(
@@ -171,13 +221,17 @@ pub(super) fn scan(root: &Path) -> Result<ScanReport, Box<dyn Error>> {
                 reason: SkipReason::CredentialFilename,
             });
         } else if kind.is_dir() {
-            directories.push(Directory::open(&path)?);
+            let dir = directory.dir.open_dir_nofollow(&name)?;
+            directories.push(Directory::open(dir, path)?);
         } else if path.extension() == Some(OsStr::new("rs")) {
-            match read_candidate(&path)? {
-                Ok(source) => report.files.push(ScannedFile {
-                    path: report_path(relative)?,
-                    bytes: source.len(),
-                }),
+            match read_candidate(&directory.dir, &name)? {
+                Ok(source) => {
+                    let path = report_path(relative)?;
+                    report.files.push(ScannedFile {
+                        path,
+                        bytes: source.len(),
+                    });
+                }
                 Err(reason) => report.skipped.push(SkippedFile {
                     path: report_path(relative)?,
                     reason,
@@ -188,4 +242,20 @@ pub(super) fn scan(root: &Path) -> Result<ScanReport, Box<dyn Error>> {
     report.files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     report.skipped.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(report)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opened_entries_do_not_follow_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("regular.rs"), "fn visible() {}").unwrap();
+        std::os::unix::fs::symlink("regular.rs", root.path().join(".gitignore")).unwrap();
+        let dir = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
+        assert!(load_ignore(&dir, root.path(), ".gitignore").is_err());
+        assert!(open_regular(&dir, OsStr::new(".gitignore")).is_err());
+        assert!(open_regular(&dir, OsStr::new("regular.rs")).is_ok());
+    }
 }
