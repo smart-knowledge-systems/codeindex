@@ -8,6 +8,7 @@ CREATE INDEX embeddings_symbol ON embeddings (root, symbol) WHERE symbol IS NOT 
 CREATE VIRTUAL TABLE embedding_terms USING fts5 (
     names,
     body,
+    scope,
     root UNINDEXED,
     kind UNINDEXED,
     key UNINDEXED,

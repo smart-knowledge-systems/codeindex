@@ -97,6 +97,14 @@ impl IndexedEmbedding {
     }
 }
 
+/// One FTS5 token per indexed root. Matching it keeps keyword lookups inside the root through
+/// the full-text index, while the UNINDEXED `root` column stays the exact filter.
+#[cfg(any(feature = "inference", test))]
+fn keyword_scope(root: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("root{:x}", Sha256::digest(root.as_bytes()))
+}
+
 #[cfg(any(feature = "inference", test))]
 const TSVECTOR_MAX_POSITION: usize = 16_383;
 #[cfg(any(feature = "inference", test))]
@@ -264,7 +272,7 @@ fn migrate_sqlite(transaction: &Connection) -> Result<(), Box<dyn Error>> {
         .prepare(
             "SELECT r.backend, r.fingerprint, r.dimensions, r.lexical, e.kind, e.key,
                     e.ordinal, e.title, e.start_line, e.end_line, e.symbol, e.content,
-                    e.embedding, t.names, t.body
+                    e.embedding, t.names, t.body, t.scope
              FROM repositories r JOIN embeddings e ON e.root = r.root
              JOIN embedding_terms t ON (t.root, t.kind, t.key, t.ordinal)
                  = (e.root, e.kind, e.key, e.ordinal) LIMIT 0",
@@ -506,7 +514,11 @@ pub(super) fn write_sqlite(
         "UPDATE repositories SET lexical = 1 WHERE root = ?1",
         [root],
     )?;
-    transaction.execute("DELETE FROM embedding_terms WHERE root = ?1", [root])?;
+    let scope = keyword_scope(root);
+    transaction.execute(
+        "DELETE FROM embedding_terms WHERE embedding_terms MATCH ?1 AND root = ?2",
+        rusqlite::params![format!("scope : \"{scope}\""), root],
+    )?;
     transaction.execute("DELETE FROM embeddings WHERE root = ?1", [root])?;
     {
         let mut insert = transaction.prepare(
@@ -515,8 +527,8 @@ pub(super) fn write_sqlite(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )?;
         let mut insert_terms = transaction.prepare(
-            "INSERT INTO embedding_terms (names, body, root, kind, key, ordinal)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO embedding_terms (names, body, scope, root, kind, key, ordinal)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )?;
         for row in rows {
             let bytes: Vec<u8> = row
@@ -540,6 +552,7 @@ pub(super) fn write_sqlite(
             insert_terms.execute(rusqlite::params![
                 row.name_terms().join(" "),
                 row.body_terms().join(" "),
+                scope,
                 root,
                 row.kind,
                 row.key,

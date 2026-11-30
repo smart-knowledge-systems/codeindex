@@ -30,11 +30,12 @@ const SQLITE_SEMANTIC: &str = "
     ORDER BY score DESC NULLS FIRST, key COLLATE BINARY, ordinal
 ";
 
-// FTS5 bm25 is lower for better matches. The path, declaration and title column counts triple.
+// FTS5 bm25 is lower for better matches. The path, declaration and title column counts triple,
+// and the root scope token adds nothing.
 const SQLITE_KEYWORD: &str = "
     SELECT t.key, t.ordinal, e.title, e.start_line, e.end_line,
            1.0 - vec_distance_cosine(e.embedding, ?2) AS score,
-           -bm25(embedding_terms, 3.0, 1.0) AS keyword
+           -bm25(embedding_terms, 3.0, 1.0, 0.0) AS keyword
     FROM embedding_terms t
     JOIN embeddings e
       ON e.root = t.root AND e.kind = t.kind AND e.key = t.key AND e.ordinal = t.ordinal
@@ -98,14 +99,20 @@ impl CandidateQuery<'_> {
         self.filter.is_empty()
     }
 
-    fn sqlite_match(&self) -> Option<String> {
+    fn sqlite_match(&self, root: &str) -> Option<String> {
         let terms: Vec<String> = self
             .plan
             .terms
             .iter()
             .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
             .collect();
-        (!terms.is_empty()).then(|| terms.join(" OR "))
+        (!terms.is_empty()).then(|| {
+            format!(
+                "scope : \"{}\" AND {{names body}} : ({})",
+                super::keyword_scope(root),
+                terms.join(" OR ")
+            )
+        })
     }
 
     #[cfg(any(feature = "inference", test))]
@@ -334,7 +341,7 @@ impl SnapshotReader for SqliteReader<'_> {
             kinds.push((EntryKind::Commit, COMMIT_POOL, COMMIT_POOL));
         }
         let mut output = Vec::new();
-        let expression = query.sqlite_match();
+        let expression = query.sqlite_match(root);
         for (kind, semantic_pool, keyword_pool) in kinds {
             let stored = stored_kind(kind);
             self.pool(
@@ -892,6 +899,16 @@ mod tests {
         .unwrap();
         let replaced = sqlite_search(&path, &model, "search_sqlite", &options).unwrap();
         assert_eq!(paths(&replaced), ["src/rank.rs"]);
+        let connection = Connection::open(&path).unwrap();
+        let counts: (i64, i64) = connection
+            .query_row(
+                "SELECT (SELECT count(*) FROM embeddings), (SELECT count(*) FROM embedding_terms)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(counts.0, counts.1);
+        drop(connection);
         let replacement = identity("two");
         assert!(matches!(
             failure(sqlite_search(&path, &replacement, "rank", &options)),
