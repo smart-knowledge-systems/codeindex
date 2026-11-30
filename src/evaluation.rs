@@ -566,6 +566,122 @@ mod tests {
     }
 
     #[test]
+    fn rejects_invalid_datasets_and_results() {
+        type Case = (&'static str, fn(&mut Dataset, &mut Run), &'static str);
+        let cases: &[Case] = &[
+            ("valid", |_, _| {}, ""),
+            (
+                "empty repo",
+                |d, _| d.corpus.repo.clear(),
+                "requires a corpus",
+            ),
+            (
+                "ref name revision",
+                |d, _| d.corpus.revision = "main".into(),
+                "requires a corpus",
+            ),
+            (
+                "short revision",
+                |d, _| d.corpus.revision = "123".into(),
+                "requires a corpus",
+            ),
+            ("no queries", |d, _| d.queries.clear(), "requires a corpus"),
+            (
+                "duplicate id",
+                |d, _| d.queries[1].id = "a".into(),
+                "invalid dataset query",
+            ),
+            (
+                "no labels",
+                |d, _| d.queries[0].expected_files.clear(),
+                "invalid dataset query",
+            ),
+            (
+                "parent label",
+                |d, _| {
+                    d.queries[0].expected_files.insert("../a.rs".into());
+                },
+                "invalid dataset query",
+            ),
+            (
+                "absolute label",
+                |d, _| {
+                    d.queries[0].expected_files.insert("/a.rs".into());
+                },
+                "invalid dataset query",
+            ),
+            (
+                "corpus mismatch",
+                |_, r| r.corpus.revision = "7654321".into(),
+                "different corpora",
+            ),
+            (
+                "absolute inventory",
+                |_, r| r.indexed_files = Some(BTreeSet::from(["/a.rs".into()])),
+                "repository-relative",
+            ),
+            (
+                "unknown id",
+                |_, r| r.queries[1].id = "c".into(),
+                "unexpected result id",
+            ),
+            (
+                "duplicate result",
+                |_, r| r.queries[1].id = "a".into(),
+                "invalid result for query \"a\"",
+            ),
+            (
+                "missing result",
+                |_, r| {
+                    r.queries.pop();
+                },
+                "missing result for query \"b\"",
+            ),
+            (
+                "unindexed path",
+                |_, r| r.queries[0].ranked_paths.push("c.rs".into()),
+                "invalid result",
+            ),
+            (
+                "dot path",
+                |_, r| r.queries[0].ranked_paths.push("./a.rs".into()),
+                "invalid result",
+            ),
+            (
+                "nan latency",
+                |_, r| r.queries[0].latency_ms = Some(f64::NAN),
+                "invalid result",
+            ),
+            (
+                "infinite latency",
+                |_, r| r.queries[0].latency_ms = Some(f64::INFINITY),
+                "invalid result",
+            ),
+            (
+                "negative latency",
+                |_, r| r.queries[0].latency_ms = Some(-1.0),
+                "invalid result",
+            ),
+        ];
+        for (case, mutate, expected) in cases {
+            let (dataset, run) = fixture();
+            let mut dataset: Dataset = serde_json::from_value(dataset).unwrap();
+            let mut run: Run = serde_json::from_value(run).unwrap();
+            mutate(&mut dataset, &mut run);
+            let outcome = dataset
+                .validate()
+                .and_then(|()| run.paired_queries(&dataset).map(drop));
+            match outcome {
+                Ok(()) => assert!(expected.is_empty(), "{case} passed"),
+                Err(error) => assert!(
+                    !expected.is_empty() && error.to_string().contains(expected),
+                    "{case}: {error}"
+                ),
+            }
+        }
+    }
+
+    #[test]
     fn scores_first_occurrences_against_all_labels() {
         let nl = query("nl", Kind::Nl, &["a.rs", "b.rs"]);
         let ident = query("ident", Kind::Ident, &["b.rs"]);
