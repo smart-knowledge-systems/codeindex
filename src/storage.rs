@@ -125,6 +125,8 @@ pub(crate) struct FileState {
 /// What the walk saw when the snapshot was written.
 #[cfg(any(feature = "inference", test))]
 pub(crate) struct Coverage {
+    /// HEAD when a write last left the snapshot matching every eligible file. A write that
+    /// leaves files unprocessed keeps the previous value.
     pub(crate) revision: Option<String>,
     pub(crate) rules: String,
     pub(crate) rules_sha256: String,
@@ -149,6 +151,8 @@ pub(crate) struct WriteSet {
     /// `references` covers every file, so no stored reference is kept. Full writes need it.
     pub(crate) references_complete: bool,
     pub(crate) coverage: Coverage,
+    /// HEAD when the write walked the tree, recorded on each file it writes.
+    pub(crate) revision: Option<String>,
     /// Unix milliseconds.
     pub(crate) written_at: i64,
     /// The snapshot generation the write was planned from, 0 when the root had no snapshot. The
@@ -933,7 +937,7 @@ pub(super) fn write_sqlite(
                 file.sha256,
                 i64::try_from(file.chunks)?,
                 write.indexed_at(file, &prior),
-                write.coverage.revision,
+                write.revision,
             ])?;
         }
     }
@@ -1081,7 +1085,7 @@ pub(super) fn write_postgres(
                 &file.sha256,
                 &i64::try_from(file.chunks)?,
                 &write.indexed_at(file, &prior),
-                &write.coverage.revision,
+                &write.revision,
             ],
         )?;
     }
@@ -1142,6 +1146,7 @@ pub(crate) fn full_write(rows: Vec<IndexedEmbedding>) -> WriteSet {
         rows,
         references: Vec::new(),
         references_complete: true,
+        revision: Some("a".repeat(40)),
         written_at: 1_000,
         base_generation: None,
     }
@@ -1523,6 +1528,7 @@ pub(crate) mod shared_checks {
                 eligible_files: 2,
                 max_tokens: 2048,
             },
+            revision: Some("c".repeat(40)),
             written_at: 5_000,
             base_generation: None,
         }
@@ -1530,10 +1536,11 @@ pub(crate) mod shared_checks {
 
     /// Replaces one file, removes another and swaps a commit without touching other files.
     /// `keyword_terms` lists each stored chunk of the root with its keyword terms, by key and
-    /// ordinal.
+    /// ordinal, and `file_revisions` lists each stored file with its recorded revision, by path.
     pub(crate) fn check_incremental_writes(
         target: Target<'_>,
         keyword_terms: impl Fn(&str) -> Vec<(String, i64, String)>,
+        file_revisions: impl Fn(&str) -> Vec<(String, Option<String>)>,
     ) {
         let root = "/incremental";
         let model = identity("one");
@@ -1621,6 +1628,15 @@ pub(crate) mod shared_checks {
                 ("edit.rs", "sha-edit-2", 5_000),
                 ("keep.rs", "sha-keep.rs", 1_000),
                 ("new.rs", "sha-new", 5_000)
+            ]
+        );
+        let (written, kept) = (Some("c".repeat(40)), Some("a".repeat(40)));
+        assert_eq!(
+            file_revisions(root),
+            [
+                ("edit.rs".to_owned(), written.clone()),
+                ("keep.rs".to_owned(), kept),
+                ("new.rs".to_owned(), written)
             ]
         );
         assert_eq!(
@@ -1994,20 +2010,34 @@ mod file_state_tests {
                 .unwrap()
                 .is_none()
         );
-        check_incremental_writes(Target::Sqlite(&path), |root| {
-            let connection = Connection::open(&path).unwrap();
-            let mut statement = connection
-                .prepare(
-                    "SELECT key, ordinal, body FROM embedding_terms
+        check_incremental_writes(
+            Target::Sqlite(&path),
+            |root| {
+                let connection = Connection::open(&path).unwrap();
+                let mut statement = connection
+                    .prepare(
+                        "SELECT key, ordinal, body FROM embedding_terms
                      WHERE root = ?1 AND kind = 'chunk' ORDER BY key, ordinal",
-                )
-                .unwrap();
-            statement
-                .query_map([root], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-                .unwrap()
-                .collect::<Result<_, _>>()
-                .unwrap()
-        });
+                    )
+                    .unwrap();
+                statement
+                    .query_map([root], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap()
+            },
+            |root| {
+                let connection = Connection::open(&path).unwrap();
+                let mut statement = connection
+                    .prepare("SELECT path, revision FROM files WHERE root = ?1 ORDER BY path")
+                    .unwrap();
+                statement
+                    .query_map([root], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap()
+            },
+        );
         check_graph_writes(Target::Sqlite(&path));
         check_prune(Target::Sqlite(&path), || {
             let connection = Connection::open(&path).unwrap();

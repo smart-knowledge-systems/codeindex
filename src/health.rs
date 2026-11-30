@@ -314,7 +314,7 @@ impl StatusReport {
                 if matches {
                     ""
                 } else {
-                    " (differs from the indexed revision)"
+                    " (differs from the revision the index last fully matched)"
                 }
             );
         }
@@ -488,10 +488,10 @@ pub(crate) fn evaluate(
                 Severity::Warning,
                 fails(!current),
                 if current {
-                    "the index was last written at HEAD".to_owned()
+                    "the index last matched every eligible file at HEAD".to_owned()
                 } else {
                     format!(
-                        "the index was last written at {} and HEAD is {}",
+                        "the index last matched every eligible file at {} and HEAD is {}",
                         coverage.revision.as_deref().unwrap_or("no commit"),
                         status.head.as_deref().unwrap_or("no commit")
                     )

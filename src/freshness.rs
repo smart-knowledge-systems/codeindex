@@ -130,6 +130,76 @@ pub(crate) fn plan_update(
     plan
 }
 
+#[cfg(any(feature = "inference", test))]
+/// How much of the walked tree a write leaves the snapshot matching.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Reach {
+    /// The snapshot holds every eligible file with the content the write walked.
+    Complete,
+    /// The snapshot holds every eligible file, but this many keep content the write did not
+    /// process.
+    Held(usize),
+    /// This many files differ, and some eligible files are missing from the snapshot or stored
+    /// files are gone from the tree, so the write cannot tell its own gaps from earlier ones.
+    Gapped(usize),
+}
+
+#[cfg(feature = "inference")]
+impl Reach {
+    pub(crate) fn unprocessed(self) -> usize {
+        match self {
+            Self::Complete => 0,
+            Self::Held(count) | Self::Gapped(count) => count,
+        }
+    }
+}
+
+#[cfg(any(feature = "inference", test))]
+/// The coverage a write records.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Accounting {
+    pub(crate) reach: Reach,
+    /// The eligible files the snapshot answers for. A write that reaches every eligible file
+    /// records the walk's count. A gapped write carries the previous difference between this
+    /// count and the stored files, so an earlier deficit stays visible until a write closes it.
+    pub(crate) eligible_files: usize,
+}
+
+#[cfg(any(feature = "inference", test))]
+/// Accounts for a write from the snapshot `before` it, the coverage count recorded with that
+/// snapshot, the file digests the write leaves stored `after` it, and the `live` files the walk
+/// saw that are still present.
+pub(crate) fn account(
+    before: &BTreeMap<String, StoredFile>,
+    recorded_eligible: usize,
+    after: &BTreeMap<String, String>,
+    live: &BTreeMap<String, String>,
+) -> Accounting {
+    let differing = after
+        .iter()
+        .filter(|(path, sha256)| live.get(*path) != Some(*sha256))
+        .count()
+        + live
+            .keys()
+            .filter(|path| !after.contains_key(*path))
+            .count();
+    let same_paths = after.keys().eq(live.keys());
+    match (differing, same_paths) {
+        (0, _) => Accounting {
+            reach: Reach::Complete,
+            eligible_files: live.len(),
+        },
+        (unprocessed, true) => Accounting {
+            reach: Reach::Held(unprocessed),
+            eligible_files: live.len(),
+        },
+        (unprocessed, false) => Accounting {
+            reach: Reach::Gapped(unprocessed),
+            eligible_files: (recorded_eligible + after.len()).saturating_sub(before.len()),
+        },
+    }
+}
+
 /// Normalizes a repository-relative path to the walker's slash-separated form.
 pub(crate) fn normalize_path(path: &str) -> Result<String, String> {
     let invalid = || {
@@ -232,6 +302,46 @@ mod tests {
         assert_eq!(some.remove, ["gone.rs"]);
         assert_eq!(some.unchanged, 1);
         assert_eq!(some.unknown, ["missing.rs"]);
+    }
+
+    #[test]
+    fn accounts_for_reached_files_and_carries_an_unclosed_gap() {
+        let before = stored(&[("a.rs", "1"), ("b.rs", "2")]);
+        let complete = account(&before, 3, &live(&[("a.rs", "1")]), &live(&[("a.rs", "1")]));
+        assert_eq!(
+            complete,
+            Accounting {
+                reach: Reach::Complete,
+                eligible_files: 1
+            }
+        );
+        let held = account(
+            &before,
+            3,
+            &live(&[("a.rs", "1"), ("b.rs", "2")]),
+            &live(&[("a.rs", "1"), ("b.rs", "x")]),
+        );
+        assert_eq!(
+            held,
+            Accounting {
+                reach: Reach::Held(1),
+                eligible_files: 2
+            }
+        );
+        // One file was missing before the write, and the write adds c.rs but leaves d.rs.
+        let gapped = account(
+            &before,
+            3,
+            &live(&[("a.rs", "1"), ("b.rs", "2"), ("c.rs", "3")]),
+            &live(&[("a.rs", "1"), ("b.rs", "2"), ("c.rs", "3"), ("d.rs", "4")]),
+        );
+        assert_eq!(
+            gapped,
+            Accounting {
+                reach: Reach::Gapped(1),
+                eligible_files: 4
+            }
+        );
     }
 
     #[test]
