@@ -10,6 +10,7 @@ use crate::{
     walker,
 };
 
+#[derive(Clone, Copy)]
 pub(crate) enum IndexTarget<'a> {
     Sqlite(&'a Path),
     Postgres(&'a str),
@@ -38,6 +39,12 @@ pub(crate) fn persist(
         .to_str()
         .ok_or_else(|| io::Error::other("the repository root must be valid UTF-8"))?;
     let (model, identity) = model::load(model_dir)?;
+    match target {
+        IndexTarget::Sqlite(path) => storage::check_sqlite_model(path, key, &identity, policy)?,
+        IndexTarget::Postgres(connection) => {
+            storage::check_postgres_model(connection, key, &identity, policy)?
+        }
+    }
 
     let mut rows = Vec::new();
     let sources = root.visit(|path, source| {

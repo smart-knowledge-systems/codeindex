@@ -13,7 +13,7 @@ use std::{
 #[cfg(unix)]
 use postgres::config::Host;
 use postgres::{Client, Config, NoTls};
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 
 const SCHEMA_VERSION: i32 = 2;
@@ -318,6 +318,88 @@ pub(super) fn init_postgres(connection: &str) -> Result<InitReport, Box<dyn Erro
     })
 }
 
+/// Reads the stored identity without writing so a mismatch fails before any embedding work.
+#[cfg(any(feature = "inference", test))]
+pub(super) fn check_sqlite_model(
+    path: &Path,
+    root: &str,
+    identity: &IndexIdentity,
+    policy: ModelPolicy,
+) -> Result<(), Box<dyn Error>> {
+    if policy == ModelPolicy::Replace {
+        return Ok(());
+    }
+    let dimensions = identity.validate(&[])?;
+    let path = search::resolve_sqlite_search_path(path)?;
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    check_sqlite_header(&path)?;
+    let connection = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    connection.pragma_update(None, "trusted_schema", false)?;
+    let stored: Option<(String, String, i32)> = match sqlite_state(&connection)? {
+        SqliteState::Empty | SqliteState::Owned(1) => None,
+        SqliteState::Owned(version) => {
+            check_version("SQLite", version)?;
+            connection
+                .query_row(
+                    "SELECT backend, fingerprint, dimensions FROM repositories WHERE root = ?1",
+                    [root],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?
+        }
+    };
+    if let Some((backend, fingerprint, width)) = stored {
+        identity.require_match((&backend, &fingerprint, width), dimensions)?;
+    }
+    Ok(())
+}
+
+/// Reads the stored identity without writing so a mismatch fails before any embedding work.
+#[cfg(feature = "inference")]
+pub(super) fn check_postgres_model(
+    connection: &str,
+    root: &str,
+    identity: &IndexIdentity,
+    policy: ModelPolicy,
+) -> Result<(), Box<dyn Error>> {
+    if policy == ModelPolicy::Replace {
+        return Ok(());
+    }
+    let dimensions = identity.validate(&[])?;
+    let mut client = connect_postgres(connection)?;
+    let mut transaction = client.build_transaction().read_only(true).start()?;
+    transaction.batch_execute("SET LOCAL search_path = pg_catalog")?;
+    let exists: bool = transaction
+        .query_one(
+            "SELECT pg_catalog.to_regclass('cidx_rust.repositories') IS NOT NULL",
+            &[],
+        )?
+        .try_get(0)?;
+    let stored = if exists {
+        transaction.query_opt(
+            "SELECT backend, fingerprint, dimensions FROM cidx_rust.repositories WHERE root = $1",
+            &[&root],
+        )?
+    } else {
+        None
+    };
+    if let Some(stored) = stored {
+        identity.require_match(
+            (stored.try_get(0)?, stored.try_get(1)?, stored.try_get(2)?),
+            dimensions,
+        )?;
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
 #[cfg(any(feature = "inference", test))]
 pub(super) fn write_sqlite(
     path: &Path,
@@ -616,5 +698,41 @@ mod snapshot_tests {
             )
             .unwrap();
         assert_eq!(stored, ("replacement".into(), 3, "replaced".into(), 1));
+    }
+
+    #[test]
+    fn checks_the_stored_model_without_writing() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("index.db");
+        let mut identity = IndexIdentity {
+            backend: "fixture".into(),
+            fingerprint: "stored".into(),
+            dimensions: 2,
+            source: "fixture".into(),
+        };
+        let root = "/fixture";
+        check_sqlite_model(&path, root, &identity, ModelPolicy::RequireMatch).unwrap();
+        assert!(!path.exists());
+        init_sqlite(&path).unwrap();
+        check_sqlite_model(&path, root, &identity, ModelPolicy::RequireMatch).unwrap();
+        write_sqlite(
+            &path,
+            root,
+            &identity,
+            ModelPolicy::RequireMatch,
+            &[],
+            || Ok(()),
+        )
+        .unwrap();
+
+        identity.fingerprint = "loaded".into();
+        let mismatch =
+            check_sqlite_model(&path, root, &identity, ModelPolicy::RequireMatch).unwrap_err();
+        assert!(matches!(
+            mismatch.downcast_ref(),
+            Some(crate::retrieval::SearchFailure::ModelMismatch(_))
+        ));
+        check_sqlite_model(&path, root, &identity, ModelPolicy::Replace).unwrap();
+        check_sqlite_model(&path, "/other", &identity, ModelPolicy::RequireMatch).unwrap();
     }
 }
