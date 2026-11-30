@@ -197,26 +197,6 @@ fn load_ignore(
     Ok(Some((rules, crate::source::sha256_hex(&bytes))))
 }
 
-fn default_ignores(root: &Path) -> Result<Gitignore, ignore::Error> {
-    let mut defaults = GitignoreBuilder::new(root);
-    for pattern in DEFAULT_IGNORES {
-        defaults.add_line(None, pattern)?;
-    }
-    defaults.build()
-}
-
-fn is_ignored<'a>(path: &Path, is_dir: bool, rules: impl Iterator<Item = &'a Gitignore>) -> bool {
-    rules
-        .map(|rules| rules.matched(path, is_dir))
-        .find(|matched| !matched.is_none())
-        .is_some_and(|matched| matched.is_ignore())
-}
-
-#[cfg(feature = "inference")]
-fn ineligible_markdown() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, "expected indexable Markdown")
-}
-
 fn is_hard_ignored(name: &OsStr) -> bool {
     [
         ".git",
@@ -349,72 +329,6 @@ impl ScanRoot {
         self.dir.canonicalize(relative)
     }
 
-    #[cfg(feature = "inference")]
-    pub(super) fn read_indexable_markdown(
-        &self,
-        relative: &Path,
-        root_alias: Option<&str>,
-    ) -> Result<String, Box<dyn Error>> {
-        let (directory, name) = self.indexable_markdown_entry(relative)?;
-        let resolved = root_alias
-            .map(|name| self.resolve_root_file(name))
-            .transpose()?;
-        let (directory, name) = match resolved.as_deref() {
-            Some(path) if path != relative => self.indexable_markdown_entry(path)?,
-            _ => (directory, name),
-        };
-        Ok(read_candidate(&directory, name)?.map_err(|_| ineligible_markdown())?)
-    }
-
-    #[cfg(feature = "inference")]
-    fn indexable_markdown_entry<'a>(
-        &self,
-        relative: &'a Path,
-    ) -> Result<(Dir, &'a OsStr), Box<dyn Error>> {
-        if !relative
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-        {
-            return Err(ineligible_markdown().into());
-        }
-
-        let index_rules =
-            load_ignore(&self.dir, &self.path, ".indexignore")?.map(|(rules, _)| rules);
-        let defaults = default_ignores(&self.path)?;
-        let mut directory = self.dir.try_clone()?;
-        let mut parent = PathBuf::new();
-        let mut git_rules = Vec::new();
-        let mut parts = relative.components().peekable();
-        while let Some(part) = parts.next() {
-            let std::path::Component::Normal(name) = part else {
-                return Err(ineligible_markdown().into());
-            };
-            let is_dir = parts.peek().is_some();
-            let path = parent.join(name);
-            if is_hard_ignored(name) || contains_credential_filename(&path) {
-                return Err(ineligible_markdown().into());
-            }
-            if let Some((rules, _)) =
-                load_ignore(&directory, &self.path.join(&parent), ".gitignore")?
-            {
-                git_rules.push(rules);
-            }
-            let rules = index_rules
-                .iter()
-                .chain(git_rules.iter().rev())
-                .chain(std::iter::once(&defaults));
-            if is_ignored(&self.path.join(&path), is_dir, rules) {
-                return Err(ineligible_markdown().into());
-            }
-            if !is_dir {
-                return Ok((directory, name));
-            }
-            directory = directory.open_dir_nofollow(name)?;
-            parent = path;
-        }
-        Err(ineligible_markdown().into())
-    }
-
     pub(super) fn visit(
         &self,
         accept: impl FnMut(&str, &str) -> Result<(), Box<dyn Error>>,
@@ -458,7 +372,11 @@ fn visit(
         });
         rules
     });
-    let defaults = default_ignores(root)?;
+    let mut defaults = GitignoreBuilder::new(root);
+    for pattern in DEFAULT_IGNORES {
+        defaults.add_line(None, pattern)?;
+    }
+    let defaults = defaults.build()?;
     let mut report = ScanReport {
         files: Vec::new(),
         skipped: Vec::new(),
@@ -490,7 +408,7 @@ fn visit(
         }
         let directory = directories.last().expect("directory of current entry");
         let path = directory.path.join(&name);
-        let rules = index_rules
+        let ignored = index_rules
             .iter()
             .chain(
                 directories
@@ -498,8 +416,11 @@ fn visit(
                     .rev()
                     .filter_map(|dir| dir.rules.as_ref()),
             )
-            .chain(std::iter::once(&defaults));
-        if is_ignored(&path, kind.is_dir(), rules) {
+            .chain(std::iter::once(&defaults))
+            .map(|rules| rules.matched(&path, kind.is_dir()))
+            .find(|matched| !matched.is_none())
+            .is_some_and(|matched| matched.is_ignore());
+        if ignored {
             continue;
         }
 

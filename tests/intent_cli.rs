@@ -585,25 +585,25 @@ mod mcp {
         )
         .unwrap();
         std::fs::create_dir(fixture.root.join("docs")).unwrap();
-        std::fs::write(fixture.root.join("docs/x.MD"), "## src\n\nNotes.\n").unwrap();
         std::fs::create_dir(fixture.root.join(".git")).unwrap();
         std::fs::write(fixture.root.join("docs/.gitignore"), "ignored.md\n").unwrap();
-        for path in [".env", ".git/config", ".git/details.md", "docs/ignored.md"] {
-            std::fs::write(fixture.root.join(path), "## private\n\nNotes.\n").unwrap();
+        for path in [
+            ".env",
+            ".git/config",
+            "docs/ignored.md",
+            "docs/unindexed.md",
+            "docs/x.md",
+        ] {
+            std::fs::write(fixture.root.join(path), "## src\n\nNotes.\n").unwrap();
         }
-        #[cfg(unix)]
-        {
-            std::fs::write(scratch.join("outside.md"), "## src\n\nOutside.\n").unwrap();
-            std::os::unix::fs::symlink(scratch.join("outside.md"), fixture.root.join("link.md"))
-                .unwrap();
-            std::fs::create_dir(fixture.root.join("docs/deep")).unwrap();
-            std::fs::write(
-                fixture.root.join("docs/deep/notes.md"),
-                "## src\n\nNotes.\n",
+        rusqlite::Connection::open(&fixture.db)
+            .unwrap()
+            .execute(
+                "INSERT INTO files (root, path, sha256, chunks, indexed_at)
+                 VALUES (?1, 'docs/x.md', 'sha', 1, 1000)",
+                [fixture.root.to_str().unwrap()],
             )
             .unwrap();
-            std::os::unix::fs::symlink("docs", fixture.root.join("linked-docs")).unwrap();
-        }
         let mut child = McpChild(
             command(env!("CARGO_BIN_EXE_cidx"))
                 .env("CIDX_DATA_DIR", "/nonexistent/cidx-test-data")
@@ -673,19 +673,23 @@ mod mcp {
         let cli = cli_json(&fixture.run(&["drift", "--json"]));
         assert_eq!(drift["structuredContent"], cli);
         assert_eq!(drift["structuredContent"]["fresh"], 3);
-        let nested = tool("drift", json!({"agentsMdPath": "docs/x.MD"}));
-        assert_eq!(nested["structuredContent"]["agents_md"], "docs/x.MD");
+        let nested = tool("drift", json!({"agentsMdPath": "docs/x.md"}));
+        assert_eq!(nested["structuredContent"]["agents_md"], "docs/x.md");
         assert_eq!(nested["structuredContent"]["stale"], 1);
 
-        for path in [".env", ".git/config", ".git/details.md", "docs/ignored.md"] {
+        for path in [
+            ".env",
+            ".git/config",
+            "docs/ignored.md",
+            "docs/unindexed.md",
+            "DOCS/X.md",
+            "./docs/x.md",
+        ] {
             let rejected = tool("drift", json!({"agents_md_path": path}));
             assert_eq!(rejected["isError"], true, "{path}: {rejected}");
-            assert!(
-                rejected["content"][0]["text"]
-                    .as_str()
-                    .unwrap()
-                    .contains(path),
-                "{rejected}"
+            assert_eq!(
+                rejected["content"][0]["text"],
+                format!("{path} is not an indexed Markdown file in this repository")
             );
         }
         for (name, arguments, message) in [
@@ -711,11 +715,6 @@ mod mcp {
                 "invalid path",
             ),
             (
-                "drift",
-                json!({"agents_md_path": "missing.md"}),
-                "missing.md not found",
-            ),
-            (
                 "search",
                 json!({"query": "parse", "includeSummary": true}),
                 "could not load the embedding model",
@@ -729,28 +728,29 @@ mod mcp {
         }
         #[cfg(unix)]
         {
-            for path in ["link.md", "linked-docs/deep/notes.md"] {
-                let rejected = tool("drift", json!({"agents_md_path": path}));
-                assert_eq!(rejected["isError"], true, "{rejected}");
-                let text = rejected["content"][0]["text"].as_str().unwrap();
-                assert!(text.contains(&format!("could not open {path}")), "{text}");
-                assert!(!text.contains(scratch.to_str().unwrap()), "{text}");
-            }
-            let root_agents = fixture.root.join("AGENTS.md");
-            std::fs::rename(&root_agents, fixture.root.join("CLAUDE.md")).unwrap();
-            std::os::unix::fs::symlink("CLAUDE.md", &root_agents).unwrap();
-            let linked = tool("drift", json!({}));
-            assert_eq!(linked["structuredContent"], cli);
-            std::fs::remove_file(&root_agents).unwrap();
-            std::os::unix::fs::symlink("docs/ignored.md", &root_agents).unwrap();
-            let rejected = tool("drift", json!({}));
+            std::fs::rename(fixture.root.join("docs"), scratch.join("docs")).unwrap();
+            std::os::unix::fs::symlink(scratch.join("docs"), fixture.root.join("docs")).unwrap();
+            let rejected = tool("drift", json!({"agents_md_path": "docs/x.md"}));
             assert_eq!(rejected["isError"], true, "{rejected}");
-            assert!(
-                rejected["content"][0]["text"]
-                    .as_str()
-                    .unwrap()
-                    .contains("AGENTS.md")
-            );
+            std::fs::remove_file(fixture.root.join("docs")).unwrap();
+        }
+        for (path, expected) in [
+            ("docs/x.md", "docs/x.md not found on disk"),
+            (
+                "AGENTS.md",
+                "AGENTS.md not found on disk. Generate it with cidx intent --out AGENTS.md",
+            ),
+        ] {
+            if path == "AGENTS.md" {
+                std::fs::remove_file(fixture.root.join(path)).unwrap();
+            } else {
+                std::fs::remove_dir_all(fixture.root.join("docs")).unwrap_or_else(|error| {
+                    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+                });
+            }
+            let rejected = tool("drift", json!({"agents_md_path": path}));
+            assert_eq!(rejected["isError"], true, "{rejected}");
+            assert_eq!(rejected["content"][0]["text"], expected);
         }
 
         let listed = tool(

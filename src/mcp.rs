@@ -222,7 +222,7 @@ struct DriftParameters {
     /// Largest drift, 1 minus similarity, that a section may have and stay fresh, from 0 to 1.
     /// Defaults to 0.3.
     threshold: Option<f64>,
-    /// Repository-relative path of an indexable Markdown (.md) file. Defaults to AGENTS.md.
+    /// Repository-relative path of an indexed Markdown (.md) file. Defaults to AGENTS.md.
     #[serde(alias = "agentsMdPath")]
     agents_md_path: Option<String>,
 }
@@ -526,7 +526,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Compare each section of an indexable repository Markdown (.md) file with the stored summary of its directory. Defaults to AGENTS.md, which can link to an eligible Markdown file inside the repository. A section is fresh when 1 minus the word similarity rounded to three decimal places is at most threshold, stale otherwise, and missing when it is empty or its directory has no summary. Also lists summarized directories without a section. Same operation as cidx drift.",
+        description = "Compare each section of an indexed Markdown (.md) file with the stored summary of its directory. Defaults to AGENTS.md. The path must match the indexed path byte for byte and contain no symlinks. A section is fresh when 1 minus the word similarity rounded to three decimal places is at most threshold, stale otherwise, and missing when it is empty or its directory has no summary. Also lists summarized directories without a section.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn drift(&self, Parameters(args): Parameters<DriftParameters>) -> CallToolResult {
@@ -538,7 +538,8 @@ impl Server {
                         .agents_md_path
                         .as_deref()
                         .unwrap_or(crate::intent::AGENTS_MD);
-                    Ok((freshness::normalize_path(path)?, threshold))
+                    freshness::normalize_path(path)?;
+                    Ok((path.to_owned(), threshold))
                 });
         match request {
             Ok((path, threshold)) => self.submit(Work::Drift(path, threshold)).await,
@@ -713,34 +714,51 @@ fn run(
         Work::Drift(path, threshold) => scope
             .ensure_current()
             .map_err(Into::into)
-            .and_then(|()| storage::read_directory_summaries(location.target(), &location.key))
-            .and_then(|summaries| {
-                let text = read_agents_md(location, &path)?;
-                json(crate::intent::drift(&summaries, &text, path, threshold))
+            .and_then(|()| storage::read_summaries(location.target(), &location.key))
+            .and_then(|stored| {
+                let text = read_indexed_markdown(location, &stored.files, &path)?;
+                json(crate::intent::drift(
+                    &stored.directories,
+                    &text,
+                    path,
+                    threshold,
+                ))
             }),
     };
     encoded.map_err(|error| search_diagnostic(error.as_ref(), fallback))
 }
 
-fn read_agents_md(location: &crate::location::Location, path: &str) -> Result<String, QueryError> {
-    let root_alias = (path == crate::intent::AGENTS_MD).then_some(path);
-    location
+fn read_indexed_markdown(
+    location: &crate::location::Location,
+    files: &[String],
+    path: &str,
+) -> Result<String, QueryError> {
+    if !path.ends_with(".md")
+        || files
+            .binary_search_by(|file| file.as_str().cmp(path))
+            .is_err()
+    {
+        return Err(QueryError(format!(
+            "{path} is not an indexed Markdown file in this repository"
+        )));
+    }
+    let file = location
         .root
-        .read_indexable_markdown(std::path::Path::new(path), root_alias)
+        .open_file(std::path::Path::new(path))
         .map_err(|error| {
-            QueryError(
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-                {
-                    format!("{path} not found. Generate it with cidx intent --out AGENTS.md")
+            QueryError(if error.kind() == std::io::ErrorKind::NotFound {
+                let hint = if path == crate::intent::AGENTS_MD {
+                    ". Generate it with cidx intent --out AGENTS.md"
                 } else {
-                    format!(
-                        "could not open {path} as an eligible Markdown file inside the repository"
-                    )
-                },
-            )
-        })
+                    ""
+                };
+                format!("{path} not found on disk{hint}")
+            } else {
+                format!("could not open {path} as a regular file inside the repository")
+            })
+        })?;
+    crate::intent::read_bounded(file)
+        .map_err(|error| QueryError(format!("could not read {path}: {error}")))
 }
 
 fn answer(graph: &StoredGraph, work: GraphWork) -> Result<serde_json::Value, Box<dyn Error>> {
