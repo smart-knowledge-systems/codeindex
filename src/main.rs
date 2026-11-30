@@ -2,6 +2,7 @@ mod chunks;
 mod commits;
 mod index_input;
 mod secrets;
+mod storage;
 mod walker;
 
 use std::error::Error;
@@ -28,6 +29,15 @@ enum Command {
         path: PathBuf,
         #[command(flatten)]
         tokenizer: TokenizerOptions,
+    },
+    /// Initialize a Rust index database.
+    Init {
+        /// Local SQLite database path (default: .cidx-rust.db).
+        #[arg(long, conflicts_with = "postgres")]
+        db: Option<PathBuf>,
+        /// Use the local PostgreSQL socket configured in CIDX_DATABASE_URL.
+        #[arg(long)]
+        postgres: bool,
     },
     /// Preview chunks and commit subjects eligible for indexing a Git repository.
     Index {
@@ -102,6 +112,17 @@ fn run() -> Result<(), Box<dyn Error>> {
                 report,
             };
             write_report(&output)
+        }
+        Command::Init { db, postgres } => {
+            let report = if postgres {
+                let connection = std::env::var("CIDX_DATABASE_URL")
+                    .map_err(|_| io::Error::other("--postgres requires CIDX_DATABASE_URL"))?;
+                storage::init_postgres(&connection)?
+            } else {
+                let db = db.unwrap_or_else(|| PathBuf::from(".cidx-rust.db"));
+                storage::init_sqlite(&db)?
+            };
+            write_report(&report)
         }
         Command::Index {
             path,

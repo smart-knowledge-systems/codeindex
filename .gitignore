@@ -1,1 +1,3 @@
 /target/
+/.cidx-rust.db
+/.cidx-rust.db-*

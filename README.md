@@ -40,6 +40,16 @@ cargo run -- index --dry-run .
 
 The preview opens entries through directory handles with symlink following disabled, runs the repository scan, tokenizes eligible Rust declarations, and counts recent redacted commit subjects. It reports the source decisions, tokenizer digest, and totals for chunks, document tokens, and files with parser errors.
 
+## Index database
+
+```sh
+cargo run -- init
+cargo run -- init --db /path/to/cidx-rust.db
+cargo run -- init --postgres
+```
+
+`init` creates or validates the versioned Rust index schema. SQLite defaults to `.cidx-rust.db` and rejects databases owned by another application. The PostgreSQL form reads `CIDX_DATABASE_URL`, requires a Unix-domain socket, and uses a dedicated `cidx_rust` schema in the selected database.
+
 ## Development
 
 Fresh source builds, including CI, require SSH read access to the pinned gemlet repository on `git.fugl.dev`. The CLI contract tests use a synthetic tokenizer fixture and run without a model cache.

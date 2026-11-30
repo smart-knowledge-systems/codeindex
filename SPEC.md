@@ -24,7 +24,7 @@ Extract a gemlet library before integrating model inference into cidx. Keep quer
 
 Distribute weights with a versioned manifest at `cdn.fugl.dev/models/<name>/<version>/manifest.json`. Verify file sizes and SHA-256 digests before activating a cached model. Resolve redistribution terms, MLX runtime distribution and the Linux provider before shipping model integration. The Rust binary and the model cache have independent release lifecycles.
 
-Use SQLite with bundled SQLite and statically linked sqlite-vec for local indexes, and PostgreSQL with pgvector for shared indexes. Storage changes come with paired migrations and backend checks. Keep the initial Rust index format separate from existing cidx indexes until a compatibility decision is made.
+Use SQLite with bundled SQLite and statically linked sqlite-vec for local indexes, and PostgreSQL with pgvector for shared indexes. Storage changes come with paired migrations and backend checks. The initializer identifies SQLite indexes with an application ID and uses a separate PostgreSQL schema for Rust metadata. Keep the Rust index format separate from existing cidx indexes until a compatibility decision is made.
 
 ## Verification and rollout
 

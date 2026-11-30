@@ -132,6 +132,10 @@ fn is_hard_ignored(name: &OsStr) -> bool {
         ".codeindex.db-wal",
         ".codeindex.db-shm",
         ".codeindex.db-journal",
+        ".cidx-rust.db",
+        ".cidx-rust.db-wal",
+        ".cidx-rust.db-shm",
+        ".cidx-rust.db-journal",
     ]
     .into_iter()
     .any(|excluded| name.eq_ignore_ascii_case(excluded))
