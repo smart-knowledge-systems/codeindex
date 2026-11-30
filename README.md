@@ -14,7 +14,27 @@ Byte ranges are zero-based with exclusive ends. Line ranges are one-based and in
 
 Gemlet finds the tokenizer in the local Ollama or Hugging Face model cache. Use `--model-dir <path>` to choose a store or snapshot, or `--tokenizer <path>` to supply only the tokenizer JSON. The command does not load inference weights or require MLX.
 
+## Repository scan
+
+```sh
+cargo run -- scan [DIRECTORY]
+```
+
+`scan` defaults to the current directory. It reports eligible `.rs` files with repository-relative paths and byte counts. It also reports entries skipped for credential filenames or contents, binary or invalid UTF-8 data, or sizes above 512 KiB. Credential findings name the matching rules. The scan is local and read-only. Detection uses format and value heuristics.
+
+The walker applies soft build and dependency defaults, then `.gitignore` files from the root down, then the root `.indexignore`. Use `.indexignore` negations to override ignore rules and reopen an excluded directory before including files in it. Git metadata, local index databases, sensitive paths, and symlinks are excluded independently of ignore negations. Ignore rules apply from the selected directory down. Git-local and global excludes are outside that rule set. Read errors, invalid ignore rules, and non-UTF-8 candidate paths fail the scan.
+
+## Commit subjects
+
+```sh
+cargo run -- commits . --limit 20
+```
+
+`commits` reads Git history reachable from `HEAD` and emits a JSON array of full `hash` and redacted `subject` fields, newest first. An unborn branch returns an empty array. A non-repository or non-UTF-8 subject fails the command. Detected credentials and subjects larger than 4 KiB are replaced with `[REDACTED]`. The default limit is 20 commits and `--limit` accepts 1 through 1000. The command reads subjects only and fails if Git returns more than 8 MiB. Pattern-based redaction can miss unlabeled or uncommon credentials.
+
 ## Development
+
+The minimum Rust version is 1.91.
 
 Fresh source builds, including CI, require SSH read access to the pinned gemlet repository on `git.fugl.dev`. The CLI contract tests use a synthetic tokenizer fixture and run without a model cache.
 

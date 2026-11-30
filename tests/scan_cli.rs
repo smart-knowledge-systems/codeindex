@@ -1,0 +1,87 @@
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use serde_json::Value;
+
+fn write(root: &Path, relative: &str, bytes: impl AsRef<[u8]>) {
+    let path = root.join(relative);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn walks_and_scans_without_returning_credentials() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    write(root, ".gitignore", "/root-blocked.rs\n");
+    write(
+        root,
+        ".indexignore",
+        "!/root-blocked.rs\n!/target/\n!/nested/restored.rs\n!/.git/\n",
+    );
+    write(root, "nested/.gitignore", "*.rs\n!visible.rs\n");
+    for path in [
+        "root-blocked.rs",
+        "nested/visible.rs",
+        "nested/restored.rs",
+        "nested/blocked.rs",
+        "target/override.rs",
+        "node_modules/soft-default.rs",
+        ".git/never.rs",
+        "other.txt",
+    ] {
+        write(root, path, "fn example() {}\n");
+    }
+
+    write(root, ".env", "PASSWORD=example");
+    write(root, "binary.rs", b"\0\xff");
+    write(root, "large.rs", vec![b'x'; 512 * 1024 + 1]);
+    let sample = format!("gh{}_{}", "p", "a".repeat(36));
+    write(
+        root,
+        "sensitive.rs",
+        format!("const KEY: &str = \"{sample}\";\n"),
+    );
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("root-blocked.rs"), root.join("link.rs")).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_cidx"))
+        .arg("scan")
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(!stdout.contains(&sample));
+    assert!(output.stderr.is_empty());
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    let files: Vec<_> = report["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["path"].as_str().unwrap().replace('\\', "/"))
+        .collect();
+    assert_eq!(
+        files,
+        [
+            "nested/restored.rs",
+            "nested/visible.rs",
+            "root-blocked.rs",
+            "target/override.rs"
+        ]
+    );
+    assert_eq!(
+        report["skipped"],
+        serde_json::json!([
+            {"path": ".env", "reason": "credential_filename"},
+            {"path": "binary.rs", "reason": "binary_or_invalid_utf8"},
+            {"path": "large.rs", "reason": "too_large"},
+            {"path": "sensitive.rs", "reason": "credential_content", "rules": ["github-token"]}
+        ])
+    );
+}
