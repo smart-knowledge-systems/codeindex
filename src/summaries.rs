@@ -129,7 +129,14 @@ fn bounded_list(label: &str, items: &[String], separator: &str, budget: usize) -
         listed += 1;
     }
     match (listed, items.len() - listed) {
-        (0, total) => format!(" {label}: {total} names."),
+        (0, total) => {
+            let count = format!(" {label}: {total} names.");
+            if count.len() <= budget {
+                count
+            } else {
+                String::new()
+            }
+        }
         (_, 0) => text + ".",
         (_, omitted) => format!("{text} and {omitted} more."),
     }
@@ -303,6 +310,16 @@ mod tests {
         );
         assert_eq!(summaries["src/deep"], "1 file (py 1).");
         assert_eq!(build(&stored, &chunks), summaries, "summaries are stable");
+    }
+
+    #[test]
+    fn bounded_list_omits_count_when_it_cannot_fit() {
+        let names = ["long_name".to_owned()];
+        assert_eq!(bounded_list("Declares", &names, ", ", 0), "");
+        assert_eq!(
+            bounded_list("Declares", &names, ", ", 19),
+            " Declares: 1 names."
+        );
     }
 
     #[test]
