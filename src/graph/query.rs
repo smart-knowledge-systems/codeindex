@@ -1,7 +1,7 @@
 //! Graph questions shared by the CLI and MCP, each answered within a result budget.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     fmt::Write,
 };
 
@@ -366,11 +366,38 @@ pub(crate) struct ImpactReport {
 /// A node of the reverse traversal: a file, or a declaration within it.
 type Node = (String, Option<String>);
 
+/// How a traversal reached a node: the path's provenance and the edge that ended it.
+#[derive(Clone, Copy)]
+struct Reach {
+    provenance: Provenance,
+    via: EdgeKind,
+    resolution: Resolution,
+}
+
+impl Reach {
+    fn strength(self) -> (Provenance, Resolution) {
+        (self.provenance, self.resolution)
+    }
+}
+
+/// Keeps the strongest way to reach `node` within one depth.
+fn offer(level: &mut BTreeMap<Node, Reach>, node: Node, reach: Reach) {
+    match level.get_mut(&node) {
+        Some(current) if reach.strength() < current.strength() => *current = reach,
+        Some(_) => {}
+        None => {
+            level.insert(node, reach);
+        }
+    }
+}
+
 /// Files and declarations that reach `subject` through at most `depth` edges, nearest first.
-/// A file subject follows every edge into the file. A symbol subject follows calls and
-/// inheritance into the declaration, then into each caller's declaration, and into the file
-/// for references made outside any declaration. Edges that only match a name are followed and
-/// mark everything after them as name-only.
+/// A file subject follows every edge into the file. A symbol subject starts at each declaration
+/// that a call or inheritance naming it resolved to, as structural only when that edge was, and
+/// also reports the references to it that reached no file. It follows calls and inheritance into
+/// each declaration, then into each caller's declaration, and into the file for references made
+/// outside any declaration. Each depth keeps the strongest path to every entry before the next
+/// depth expands it, and a name-only edge marks everything after it as name-only.
 pub(crate) fn impact(
     graph: &StoredGraph,
     subject: &str,
@@ -380,104 +407,101 @@ pub(crate) fn impact(
     let as_file = crate::freshness::normalize_path(subject)
         .ok()
         .filter(|path| graph.files.contains_key(path));
-    let (subject, subject_kind, starts): (String, SubjectKind, Vec<(Node, Provenance)>) =
-        match as_file {
-            Some(path) => (
-                path.clone(),
-                SubjectKind::File,
-                vec![((path, None), Provenance::Structural)],
-            ),
-            None => {
-                let query = SymbolQuery::parse(subject)?;
-                let starts = graph
-                    .edges
-                    .iter()
-                    .filter(|edge| edge.reference.kind != EdgeKind::Import && query.matches(edge))
-                    .filter_map(|edge| edge.to_path.clone())
-                    .map(|path| ((path, Some(query.name.to_owned())), Provenance::Structural))
-                    .collect();
-                (subject.trim().to_owned(), SubjectKind::Symbol, starts)
-            }
-        };
-    let mut best: BTreeMap<Node, (usize, Provenance, EdgeKind, Resolution)> = BTreeMap::new();
-    let subjects: BTreeSet<Node> = starts.iter().map(|(node, _)| node.clone()).collect();
-    let mut visited = subjects.clone();
-    let mut queue: VecDeque<(Node, usize, Provenance)> = starts
-        .into_iter()
-        .map(|(node, provenance)| (node, 0, provenance))
-        .collect();
-    let unresolved_symbol = subject_kind == SubjectKind::Symbol && queue.is_empty();
-    if unresolved_symbol {
-        // A symbol no edge resolved still has name-matched callers worth reporting.
-        let query = SymbolQuery::parse(&subject)?;
-        for edge in graph
-            .edges
-            .iter()
-            .filter(|edge| edge.reference.kind != EdgeKind::Import && query.matches(edge))
-        {
-            let node = (edge.from_path.clone(), edge.reference.from_symbol.clone());
-            if visited.insert(node.clone()) {
-                best.insert(
-                    node.clone(),
-                    (
-                        1,
-                        Provenance::NameOnly,
-                        edge.reference.kind,
-                        edge.resolution,
-                    ),
-                );
-                queue.push_back((node, 1, Provenance::NameOnly));
-            }
+    let mut seeds: BTreeMap<Node, Provenance> = BTreeMap::new();
+    let mut first = BTreeMap::new();
+    let (subject, subject_kind) = match as_file {
+        Some(path) => {
+            seeds.insert((path.clone(), None), Provenance::Structural);
+            (path, SubjectKind::File)
         }
-    }
-    while let Some(((path, symbol), level, provenance)) = queue.pop_front() {
-        if level >= depth {
-            continue;
-        }
-        let incoming = graph.edges.iter().filter(|edge| {
-            edge.to_path.as_deref() == Some(path.as_str())
-                && match &symbol {
-                    None => edge.from_path != path,
-                    Some(name) => {
-                        edge.reference.kind != EdgeKind::Import && &edge.reference.target == name
+        None => {
+            let query = SymbolQuery::parse(subject)?;
+            for edge in graph
+                .edges
+                .iter()
+                .filter(|edge| edge.reference.kind != EdgeKind::Import && query.matches(edge))
+            {
+                let provenance = Provenance::of(edge.resolution);
+                match &edge.to_path {
+                    Some(path) => {
+                        let seed = seeds
+                            .entry((path.clone(), Some(query.name.to_owned())))
+                            .or_insert(provenance);
+                        *seed = (*seed).min(provenance);
                     }
+                    None => offer(
+                        &mut first,
+                        (edge.from_path.clone(), edge.reference.from_symbol.clone()),
+                        Reach {
+                            provenance,
+                            via: edge.reference.kind,
+                            resolution: edge.resolution,
+                        },
+                    ),
                 }
-        });
-        for edge in incoming {
-            let node = (edge.from_path.clone(), edge.reference.from_symbol.clone());
-            let node = if subject_kind == SubjectKind::File {
-                (node.0, None)
-            } else {
-                node
-            };
-            if subjects.contains(&node) || node == (path.clone(), symbol.clone()) {
-                continue;
             }
-            let reached = provenance.max(Provenance::of(edge.resolution));
-            let candidate = (level + 1, reached, edge.reference.kind, edge.resolution);
-            let improved = best
-                .get(&node)
-                .is_none_or(|current| (candidate.0, candidate.1) < (current.0, current.1));
-            if improved {
-                best.insert(node.clone(), candidate);
-            }
-            if visited.insert(node.clone()) {
-                queue.push_back((node, level + 1, reached));
-            }
+            first.retain(|node, _| !seeds.contains_key(node));
+            (subject.trim().to_owned(), SubjectKind::Symbol)
+        }
+    };
+    let mut incoming: BTreeMap<&str, Vec<&Edge>> = BTreeMap::new();
+    for edge in &graph.edges {
+        if let Some(to) = edge.to_path.as_deref() {
+            incoming.entry(to).or_default().push(edge);
         }
     }
-    let mut affected: Vec<Affected> = best
+    let mut settled: BTreeMap<Node, (usize, Reach)> = BTreeMap::new();
+    let mut frontier = seeds.clone();
+    let mut next = first;
+    for level in 1..=depth {
+        for ((path, symbol), provenance) in &frontier {
+            let into = incoming.get(path.as_str()).into_iter().flatten();
+            for edge in into.filter(|edge| match symbol {
+                None => edge.from_path != *path,
+                Some(name) => {
+                    edge.reference.kind != EdgeKind::Import && edge.reference.target == *name
+                }
+            }) {
+                let node = match subject_kind {
+                    SubjectKind::File => (edge.from_path.clone(), None),
+                    SubjectKind::Symbol => {
+                        (edge.from_path.clone(), edge.reference.from_symbol.clone())
+                    }
+                };
+                if seeds.contains_key(&node) || settled.contains_key(&node) {
+                    continue;
+                }
+                let reach = Reach {
+                    provenance: (*provenance).max(Provenance::of(edge.resolution)),
+                    via: edge.reference.kind,
+                    resolution: edge.resolution,
+                };
+                offer(&mut next, node, reach);
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next
+            .iter()
+            .map(|(node, reach)| (node.clone(), reach.provenance))
+            .collect();
+        settled.extend(
+            std::mem::take(&mut next)
+                .into_iter()
+                .map(|(node, reach)| (node, (level, reach))),
+        );
+    }
+    let mut affected: Vec<Affected> = settled
         .into_iter()
-        .map(
-            |((path, symbol), (depth, provenance, via, resolution))| Affected {
-                path,
-                symbol,
-                depth,
-                via,
-                resolution,
-                provenance,
-            },
-        )
+        .map(|((path, symbol), (depth, reach))| Affected {
+            path,
+            symbol,
+            depth,
+            via: reach.via,
+            resolution: reach.resolution,
+            provenance: reach.provenance,
+        })
         .collect();
     affected.sort_by(|left, right| {
         (left.depth, left.provenance)
@@ -901,6 +925,125 @@ mod tests {
         let external = impact(&graph, "println", 2, 10).unwrap();
         assert_eq!(external.affected[0].path, "store.rs");
         assert_eq!(external.affected[0].provenance, Provenance::NameOnly);
+    }
+
+    fn graph_of(paths: &[&str], edges: Vec<Edge>) -> StoredGraph {
+        StoredGraph {
+            files: paths.iter().map(|path| ((*path).to_owned(), 0.0)).collect(),
+            edges,
+        }
+    }
+
+    fn reached(report: &ImpactReport) -> Vec<(&str, Option<&str>, usize, Provenance)> {
+        report
+            .affected
+            .iter()
+            .map(|entry| {
+                (
+                    entry.path.as_str(),
+                    entry.symbol.as_deref(),
+                    entry.depth,
+                    entry.provenance,
+                )
+            })
+            .collect()
+    }
+
+    /// `x` reaches `db` at depth 2 through name-only `a` first and structural `b` second, so the
+    /// structural path must be settled before `y`, which imports `x`, is reached.
+    #[test]
+    fn settles_the_strongest_path_at_each_depth_before_expanding() {
+        use EdgeKind::Import;
+        use Resolution::{Name, Path};
+        let graph = graph_of(
+            &["db.rs", "a.rs", "b.rs", "x.rs", "y.rs"],
+            vec![
+                edge("a.rs", None, Import, "db", Some("db.rs"), Name),
+                edge("b.rs", None, Import, "./db", Some("db.rs"), Path),
+                edge("x.rs", None, Import, "./a", Some("a.rs"), Path),
+                edge("x.rs", None, Import, "./b", Some("b.rs"), Path),
+                edge("y.rs", None, Import, "./x", Some("x.rs"), Path),
+            ],
+        );
+        let report = impact(&graph, "db.rs", 3, 10).unwrap();
+        assert_eq!(
+            reached(&report),
+            [
+                ("b.rs", None, 1, Provenance::Structural),
+                ("a.rs", None, 1, Provenance::NameOnly),
+                ("x.rs", None, 2, Provenance::Structural),
+                ("y.rs", None, 3, Provenance::Structural),
+            ]
+        );
+    }
+
+    /// `store::save` matches a name-only edge into `db.rs` through its receiver, so `db.rs`'s
+    /// `save` is only a name-matched seed and its structural caller `job` stays name-only. The
+    /// unresolved `save` call in `script.rs` is reported beside the resolved callers.
+    #[test]
+    fn seeds_symbols_by_the_edge_that_named_them_and_keeps_unresolved_callers() {
+        use EdgeKind::Call;
+        use Resolution::{Imported, Name, Unresolved};
+        let receiver = |mut edge: Edge, qualifier: &str| {
+            edge.reference.qualifier = Some(qualifier.to_owned());
+            edge
+        };
+        let graph = graph_of(
+            &[
+                "store.rs",
+                "db.rs",
+                "app.rs",
+                "cli.rs",
+                "job.rs",
+                "script.rs",
+            ],
+            vec![
+                edge(
+                    "app.rs",
+                    Some("run"),
+                    Call,
+                    "save",
+                    Some("store.rs"),
+                    Imported,
+                ),
+                receiver(
+                    edge("cli.rs", Some("main"), Call, "save", Some("db.rs"), Name),
+                    "store",
+                ),
+                receiver(
+                    edge(
+                        "job.rs",
+                        Some("tick"),
+                        Call,
+                        "save",
+                        Some("db.rs"),
+                        Imported,
+                    ),
+                    "db",
+                ),
+                edge("script.rs", None, Call, "save", None, Unresolved),
+            ],
+        );
+        let qualified = impact(&graph, "store::save", 2, 10).unwrap();
+        assert_eq!(
+            reached(&qualified),
+            [
+                ("app.rs", Some("run"), 1, Provenance::Structural),
+                ("cli.rs", Some("main"), 1, Provenance::NameOnly),
+                ("job.rs", Some("tick"), 1, Provenance::NameOnly),
+            ]
+        );
+        let ambiguous = impact(&graph, "save", 2, 10).unwrap();
+        assert_eq!(
+            reached(&ambiguous),
+            [
+                ("app.rs", Some("run"), 1, Provenance::Structural),
+                ("job.rs", Some("tick"), 1, Provenance::Structural),
+                ("cli.rs", Some("main"), 1, Provenance::NameOnly),
+                ("script.rs", None, 1, Provenance::NameOnly),
+            ]
+        );
+        assert_eq!(ambiguous.affected[3].resolution, Unresolved);
     }
 
     #[test]
