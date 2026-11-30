@@ -71,9 +71,9 @@ cargo run --locked --features mlx -- mcp --path .
 
 Use the same directory, database, and model as `index`. Both commands accept `--db <path>`, `--postgres`, and `--model-dir <path>`. The `inference` feature enables the same commands with Candle. Search queries must fit the model's token budget.
 
-The CLI and the MCP stdio `search` tool use the same ranker. The tool accepts `query` and an optional `limit`. Results include the repository-relative file path, the strongest chunk's title and line range, and the cosine similarity score. The default is 10 files and the maximum is 50. The response reports whether the limit omitted more ranked files. Search reads the existing snapshot and refuses an embedding model that differs from the one that wrote it. The MCP server fixes the repository and storage location at startup. Restart it if the checkout moves or is replaced.
+The CLI and the MCP stdio `search` tool use the same ranker. The tool accepts `query` and an optional `limit`. Results include the repository-relative file path, the strongest chunk's title and line range, and the cosine similarity score. The default is 10 files and the maximum is 50. The response reports whether the limit omitted more ranked files. Search reads the existing snapshot and refuses an embedding model that differs from the one that wrote it. The MCP server fixes the repository and SQLite path or PostgreSQL connection settings at startup. Restart it if the checkout moves or is replaced.
 
-PostgreSQL search sets a five-second connection and lock timeout and a 30-second server statement timeout.
+PostgreSQL search reconnects to the configured Unix-socket endpoint for each request. If the endpoint is redirected, each connection still has to match the repository and model. Search sets a five-second connection and lock timeout and a 30-second server statement timeout.
 
 ## Development
 

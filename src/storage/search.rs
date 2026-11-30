@@ -263,7 +263,11 @@ mod tests {
         assert!(search_sqlite(&path, root, &model, &query, 1).is_err());
         assert!(!path.exists());
         init_sqlite(&path).unwrap();
-        assert!(search_sqlite(&path, root, &model, &query, 1).is_err());
+        let missing = search_sqlite(&path, root, &model, &query, 1).err().unwrap();
+        assert!(matches!(
+            missing.downcast_ref::<SearchFailure>(),
+            Some(SearchFailure::MissingSnapshot)
+        ));
         let commit = IndexedEmbedding {
             kind: "commit",
             start_line: None,
@@ -301,12 +305,10 @@ mod tests {
         assert!((hits[0].score - 1.0).abs() < f64::EPSILON);
         assert_eq!(hits[1].path, "b.rs");
         model.fingerprint = "two".into();
-        assert!(
-            search_sqlite(&path, root, &model, &query, 1)
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("different embedding model")
-        );
+        let mismatch = search_sqlite(&path, root, &model, &query, 1).err().unwrap();
+        assert!(matches!(
+            mismatch.downcast_ref::<SearchFailure>(),
+            Some(SearchFailure::ModelMismatch)
+        ));
     }
 }
