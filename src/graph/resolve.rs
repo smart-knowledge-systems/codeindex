@@ -617,13 +617,14 @@ fn resolve_name(
                 Resolution::Imported,
             );
         }
-        if language == SourceKind::Rust && matches!(head, "crate" | "self" | "super") {
-            if let Some(module) = rust(layout, from, qualifier) {
-                return found(
-                    narrow(&module.files, name, declarations),
-                    Resolution::Module,
-                );
-            }
+        if language == SourceKind::Rust
+            && matches!(head, "crate" | "self" | "super")
+            && let Some(module) = rust(layout, from, qualifier)
+        {
+            return found(
+                narrow(&module.files, name, declarations),
+                Resolution::Module,
+            );
         }
     } else {
         if declarations.declares(from, name) {
