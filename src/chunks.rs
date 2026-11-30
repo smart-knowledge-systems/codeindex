@@ -11,12 +11,16 @@ use crate::source::SourceKind;
 
 mod managed;
 mod native;
+mod references;
 mod web;
 
 #[derive(Serialize)]
 pub(super) struct ChunkReport {
     pub(super) has_syntax_errors: bool,
     pub(super) chunks: Vec<Chunk>,
+    /// Imports, calls and inheritance read from the same parse.
+    #[serde(skip)]
+    pub(super) references: Vec<crate::graph::Reference>,
 }
 
 impl ChunkReport {
@@ -434,6 +438,22 @@ pub(super) fn extract_file(
     }
 }
 
+/// The references in one file without chunking it, for files whose chunks are already stored.
+#[cfg(feature = "inference")]
+pub(super) fn references_for(path: &Path, source: &str) -> Vec<crate::graph::Reference> {
+    let Some(language) = SourceKind::for_path(path).filter(|kind| *kind != SourceKind::Text) else {
+        return Vec::new();
+    };
+    let mut parser = Parser::new();
+    let Some(tree) = grammar(language)
+        .and_then(|grammar| parser.set_language(&grammar).ok())
+        .and_then(|()| parser.parse(source, None))
+    else {
+        return Vec::new();
+    };
+    references::extract(language, tree.root_node(), source)
+}
+
 fn grammar(language: SourceKind) -> Option<tree_sitter::Language> {
     Some(
         match language {
@@ -564,6 +584,7 @@ fn extract_text(
     Ok(ChunkReport {
         has_syntax_errors: false,
         chunks: chunker.chunks,
+        references: Vec::new(),
     })
 }
 
@@ -605,6 +626,7 @@ fn extract_syntax(
                 return Ok(ChunkReport {
                     has_syntax_errors: tree.root_node().has_error(),
                     chunks: chunker.chunks,
+                    references: references::extract(language, tree.root_node(), source),
                 });
             }
         }
