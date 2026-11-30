@@ -78,6 +78,10 @@ fn c_declaration<'tree, 'src>(
     node: Node<'tree>,
     source: &'src str,
 ) -> Option<Declaration<'tree, 'src>> {
+    let declaration_node = node
+        .parent()
+        .filter(|parent| parent.kind() == "template_declaration")
+        .unwrap_or(node);
     let (kind, name) = match node.kind() {
         "function_definition" | "declaration" | "field_declaration" => {
             let declarator = node.child_by_field_name("declarator")?;
@@ -86,7 +90,7 @@ fn c_declaration<'tree, 'src>(
                 return None;
             }
             let kind = if node.kind() == "field_declaration"
-                || node
+                || declaration_node
                     .parent()
                     .is_some_and(|parent| parent.kind() == "field_declaration_list")
             {
@@ -138,12 +142,7 @@ fn c_declaration<'tree, 'src>(
         _ => return None,
     };
     let mut declaration = Declaration::named(kind, node, name, source)?;
-    if let Some(template) = node
-        .parent()
-        .filter(|parent| parent.kind() == "template_declaration")
-    {
-        declaration.node = template;
-    }
+    declaration.node = declaration_node;
     Some(declaration)
 }
 
@@ -288,6 +287,19 @@ mod tests {
             .map(|declaration| declaration.name)
             .collect();
         assert_eq!(names, ["allocate", "factory"]);
+    }
+
+    #[test]
+    fn cpp_member_templates_are_methods() {
+        let source = "struct Runner { template <typename T> T run() { return T(); } };";
+        let tree = parse(SourceKind::Cpp, source);
+        let class = tree.root_node().named_child(0).unwrap();
+        let body = class.child_by_field_name("body").unwrap();
+        let template = child_of_kind(body, "template_declaration").unwrap();
+        let function = child_of_kind(template, "function_definition").unwrap();
+        let declaration = declaration(SourceKind::Cpp, function, source).unwrap();
+        assert_eq!(declaration.kind, Kind::Method);
+        assert_eq!(declaration.node, template);
     }
 
     #[test]
