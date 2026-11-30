@@ -316,9 +316,24 @@ fn write_report(report: &impl Serialize) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[cfg(feature = "inference")]
+fn hint(err: &(dyn Error + 'static)) -> &'static str {
+    match err.downcast_ref() {
+        Some(retrieval::SearchFailure::ModelMismatch(_)) => {
+            ". Pass --model-dir to choose the model that built the index, or reindex with this model"
+        }
+        _ => "",
+    }
+}
+
+#[cfg(not(feature = "inference"))]
+fn hint(_: &(dyn Error + 'static)) -> &'static str {
+    ""
+}
+
 fn main() -> ExitCode {
     if let Err(err) = run() {
-        eprintln!("cidx: {err}");
+        eprintln!("cidx: {err}{}", hint(err.as_ref()));
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS

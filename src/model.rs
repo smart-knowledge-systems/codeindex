@@ -23,10 +23,16 @@ pub(crate) fn load(
     let metadata = model
         .identity()
         .ok_or_else(|| io::Error::other("gemlet model identity is missing"))?;
+    let origin = match (model_dir, &cached) {
+        (Some(_), _) => "the explicit model directory",
+        (None, Some(_)) => "the default cidx model cache",
+        (None, None) => "Ollama or Hugging Face discovery",
+    };
     let identity = IndexIdentity {
         backend: format!("{}/{device}", metadata.backend),
         fingerprint: metadata.fingerprint.clone(),
         dimensions: DIMENSIONS,
+        source: format!("{} from {origin}", model.source_label()),
     };
     Ok((model, identity))
 }

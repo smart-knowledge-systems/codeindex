@@ -38,6 +38,8 @@ pub(super) struct IndexIdentity {
     pub(super) backend: String,
     pub(super) fingerprint: String,
     pub(super) dimensions: usize,
+    /// Where the loaded model came from, for diagnostics. It takes no part in matching.
+    pub(super) source: String,
 }
 
 #[cfg(any(feature = "inference", test))]
@@ -68,12 +70,16 @@ impl IndexIdentity {
         i32::try_from(self.dimensions).map_err(io::Error::other)
     }
 
-    fn require_match(&self, stored: (&str, &str, i32), dimensions: i32) -> io::Result<()> {
+    fn require_match(
+        &self,
+        stored: (&str, &str, i32),
+        dimensions: i32,
+    ) -> Result<(), crate::retrieval::SearchFailure> {
         if stored == (&self.backend, &self.fingerprint, dimensions) {
             return Ok(());
         }
-        Err(io::Error::other(
-            "repository already uses a different embedding model or dimensions",
+        Err(crate::retrieval::SearchFailure::ModelMismatch(
+            self.source.clone(),
         ))
     }
 }
@@ -437,6 +443,7 @@ mod snapshot_tests {
             backend: "fixture".into(),
             fingerprint: "first".into(),
             dimensions: 2,
+            source: "fixture".into(),
         };
         let row = |title: &str, embedding| IndexedEmbedding {
             kind: "chunk",

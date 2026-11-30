@@ -152,9 +152,7 @@ pub(crate) fn search_sqlite(
         )
         .optional()?
         .ok_or(SearchFailure::MissingSnapshot)?;
-    identity
-        .require_match((&backend, &fingerprint, width), dimensions)
-        .map_err(|_| SearchFailure::ModelMismatch)?;
+    identity.require_match((&backend, &fingerprint, width), dimensions)?;
     let query: Vec<u8> = query.iter().flat_map(|value| value.to_le_bytes()).collect();
     let mut statement = transaction.prepare(SQLITE_SEARCH)?;
     let mut rows = statement.query(rusqlite::params![root, query, limit])?;
@@ -212,12 +210,10 @@ pub(crate) fn search_postgres(
             &[&root],
         )?
         .ok_or(SearchFailure::MissingSnapshot)?;
-    identity
-        .require_match(
-            (stored.try_get(0)?, stored.try_get(1)?, stored.try_get(2)?),
-            dimensions,
-        )
-        .map_err(|_| SearchFailure::ModelMismatch)?;
+    identity.require_match(
+        (stored.try_get(0)?, stored.try_get(1)?, stored.try_get(2)?),
+        dimensions,
+    )?;
     let components: Vec<_> = query.iter().map(f32::to_string).collect();
     let query = format!("[{}]", components.join(","));
     transaction
@@ -248,6 +244,7 @@ mod tests {
             backend: "fixture".into(),
             fingerprint: "one".into(),
             dimensions: 2,
+            source: "fixture".into(),
         };
         let root = "/fixture";
         let query = [1.0, 0.0];
@@ -308,7 +305,7 @@ mod tests {
         let mismatch = search_sqlite(&path, root, &model, &query, 1).err().unwrap();
         assert!(matches!(
             mismatch.downcast_ref::<SearchFailure>(),
-            Some(SearchFailure::ModelMismatch)
+            Some(SearchFailure::ModelMismatch(source)) if source == "fixture"
         ));
     }
 }

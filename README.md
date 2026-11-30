@@ -34,7 +34,7 @@ Serve files relative to the manifest, using an Ollama store or Hugging Face snap
 
 Verified versions are cached under `<data-dir>/models/<name>/<version>`. The data directory defaults to `$XDG_DATA_HOME/cidx` or `~/.local/share/cidx` on Linux and `~/Library/Application Support/cidx` on macOS. Set `CIDX_DATA_DIR` to override it. `status` and `verify` report each cached version's path and integrity as JSON. `verify` also exits unsuccessfully if any cached version fails its checks. Remove the directory of a corrupt version reported by `status` and run `fetch` again to recover it. If a fetch was killed, you can remove its leftover `.fetch-*` directory once all fetches have stopped.
 
-Without `--model-dir`, chunking, indexing, and CLI and MCP search use the verified default cidx model when present and look in Ollama or Hugging Face caches when absent. A failed cache verification stops model loading. Pass the path from `model fetch` to `--model-dir` to select another compatible version.
+Without `--model-dir`, chunking, indexing, and CLI and MCP search use the verified default cidx model when present and look in Ollama or Hugging Face caches when absent. Fetching the default model therefore changes the model these commands load. An index built with an Ollama or Hugging Face model refuses the cached model, and the error names the model source that was loaded. Pass that index's model to `--model-dir`, in the MCP server's launch arguments for MCP, or reindex with the cached model. A failed cache verification stops model loading. Pass the path from `model fetch` to `--model-dir` to select another compatible version.
 
 ## Repository scan
 

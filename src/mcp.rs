@@ -71,8 +71,14 @@ fn tool_error(message: impl Into<String>) -> CallToolResult {
 }
 
 fn search_diagnostic(error: &(dyn Error + 'static), fallback: &str) -> String {
-    if let Some(error) = error.downcast_ref::<SearchFailure>() {
-        return error.to_string();
+    match error.downcast_ref::<SearchFailure>() {
+        Some(SearchFailure::ModelMismatch(_)) => {
+            return format!(
+                "{error}. Set --model-dir in this MCP server's launch arguments to the model that built the index, or reindex with this model"
+            );
+        }
+        Some(error) => return error.to_string(),
+        None => {}
     }
     fallback.to_owned()
 }
@@ -99,7 +105,7 @@ pub(crate) fn serve(scope: SearchScope) -> Result<(), Box<dyn Error>> {
                         Err(error) => {
                             let _ = reply.send(Err(search_diagnostic(
                                 error.as_ref(),
-                                "could not load the embedding model. Check the local weights, runtime, and --model-dir",
+                                "could not load the embedding model. Check the local weights, runtime, and the --model-dir launch argument",
                             )));
                             continue;
                         }
