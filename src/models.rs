@@ -711,6 +711,63 @@ mod tests {
         Dir::open_ambient_dir(root, ambient_authority()).unwrap()
     }
 
+    #[test]
+    fn base_url_requires_https_or_loopback_http_without_extras() {
+        for url in [
+            "http://example.com/models",
+            "http://localhost/models",
+            "https://user@example.com/models",
+            "https://user:secret@example.com/models",
+            "https://example.com/models?token=x",
+            "https://example.com/models#fragment",
+            "ftp://127.0.0.1/models",
+            "example.com/models",
+        ] {
+            assert!(Remote::new(Some(url.into()), "a", "1").is_err(), "{url}");
+        }
+        for url in [
+            "https://example.com/models",
+            "http://127.0.0.1:8080/models",
+            "http://[::1]/models",
+        ] {
+            assert!(Remote::new(Some(url.into()), "a", "1").is_ok(), "{url}");
+        }
+    }
+
+    #[test]
+    fn model_ids_reject_traversal_and_other_spellings() {
+        for id in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            ".hidden",
+            "-flag",
+            "Upper",
+        ] {
+            assert!(!valid_id(id), "{id:?}");
+        }
+        assert!(valid_id("embeddinggemma-2.1_b"));
+    }
+
+    #[test]
+    fn verification_rejects_unlisted_and_missing_entries() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = record(scratch.path(), &[("weights", WEIGHTS)]);
+        fs::write(scratch.path().join("extra"), []).unwrap();
+        let unlisted = verify_dir(&dir, Check::Full).unwrap_err();
+        assert!(
+            unlisted.to_string().contains("unlisted entry"),
+            "{unlisted}"
+        );
+
+        fs::remove_file(scratch.path().join("extra")).unwrap();
+        fs::remove_file(scratch.path().join("weights")).unwrap();
+        let missing = verify_dir(&dir, Check::Recorded).unwrap_err();
+        assert!(missing.to_string().contains("missing weights"), "{missing}");
+    }
+
     struct InterruptedOnce<'a> {
         interrupted: bool,
         bytes: &'a [u8],

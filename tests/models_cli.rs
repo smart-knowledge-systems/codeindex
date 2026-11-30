@@ -386,3 +386,42 @@ fn fetch_refuses_a_manifest_above_the_total_size_cap() {
         .unwrap();
     assert!(raised.status.success(), "{raised:?}");
 }
+
+#[test]
+fn fetch_refuses_redirects() {
+    let target = TcpListener::bind("127.0.0.1:0").unwrap();
+    target.set_nonblocking(true).unwrap();
+    let redirect = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/models", redirect.local_addr().unwrap());
+    let location = format!(
+        "http://{}/models/{VERSION}/manifest.json",
+        target.local_addr().unwrap()
+    );
+    let worker = thread::spawn(move || {
+        let (mut stream, _) = redirect.accept().unwrap();
+        let mut request = BufReader::new(&mut stream);
+        let mut line = String::new();
+        while request.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+            line.clear();
+        }
+        write!(
+            stream,
+            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+    });
+
+    let data = tempfile::tempdir().unwrap();
+    let output = cidx(&data)
+        .args(["model", "fetch", "--base-url", &base_url])
+        .output()
+        .unwrap();
+    worker.join().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(
+        target.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "fetch followed the redirect"
+    );
+    assert!(!version_path(&data).exists());
+}
