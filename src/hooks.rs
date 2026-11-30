@@ -13,9 +13,12 @@ use crate::{commits, walker::ScanRoot};
 /// The line that marks a hook as written by cidx. Changing it orphans installed hooks.
 const HOOK_MARKER: &str = "# Installed by cidx install-hook. Remove with cidx uninstall-hook.";
 const BACKUP_SUFFIX: &str = ".cidx-backup";
+const LOG_NAME: &str = "cidx-post-commit.log";
+const HOOK_MODE: u32 = 0o755;
 
-/// Where a repository keeps its post-commit hook and the hook's log.
+/// Where a repository keeps its post-commit hook and this worktree's hook log.
 pub(crate) struct HookPaths {
+    /// The hook in the repository's own hooks directory, whatever `core.hooksPath` says.
     pub(crate) hook: PathBuf,
     log: PathBuf,
 }
@@ -42,49 +45,187 @@ fn rev_parse_path(root: &ScanRoot, query: &[&str]) -> Result<PathBuf, Box<dyn Er
     Ok(PathBuf::from(text))
 }
 
-/// Finds the hook unless the repository routes hooks elsewhere, which cidx leaves to its owner.
-pub(crate) fn locate(root: &ScanRoot, command: &str) -> Result<HookPaths, Box<dyn Error>> {
-    let configured = commits::git_pinned(root, &["config", "--get", "core.hooksPath"])?;
-    if configured.status.success() {
-        let value = String::from_utf8_lossy(&configured.stdout);
-        return Err(io::Error::other(format!(
-            "core.hooksPath is set to {}, so cidx will not install a hook. Add this line to that post-commit hook instead: {command}",
-            value.trim()
-        ))
-        .into());
-    }
+/// The hook at the repository's default location, shared by its worktrees, and this worktree's
+/// log.
+pub(crate) fn locate(root: &ScanRoot) -> Result<HookPaths, Box<dyn Error>> {
     Ok(HookPaths {
-        hook: git_path(root, "hooks/post-commit")?,
-        log: git_path(root, "cidx-post-commit.log")?,
+        hook: rev_parse_path(root, &["--git-common-dir"])?.join("hooks/post-commit"),
+        log: git_path(root, LOG_NAME)?,
     })
+}
+
+/// The `core.hooksPath` setting, which routes hooks away from the default location.
+pub(crate) fn hooks_path_override(root: &ScanRoot) -> Result<Option<String>, Box<dyn Error>> {
+    let configured = commits::git_pinned(root, &["config", "--get", "core.hooksPath"])?;
+    match configured.status.code() {
+        Some(0) => Ok(Some(
+            String::from_utf8_lossy(&configured.stdout)
+                .trim()
+                .to_owned(),
+        )),
+        Some(1) => Ok(None),
+        _ => {
+            Err(io::Error::other("could not read core.hooksPath from the Git configuration").into())
+        }
+    }
+}
+
+/// The indexed directory relative to the worktree's top level, empty for the top level itself.
+pub(crate) fn worktree_subdirectory(root: &ScanRoot) -> Result<String, Box<dyn Error>> {
+    let top = rev_parse_path(root, &["--show-toplevel"])?.canonicalize()?;
+    let relative = root.path().strip_prefix(&top).map_err(|_| {
+        io::Error::other("the directory is not inside the Git worktree it belongs to")
+    })?;
+    relative
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| io::Error::other("hook paths must be valid UTF-8").into())
 }
 
 fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
-/// The update command a hook runs, with the commit supplied by the shell variable `commit`.
-pub(crate) fn update_command(cidx: &str, arguments: &[String]) -> String {
-    let mut words = vec![quote(cidx), "update".to_owned()];
-    words.extend(arguments.iter().map(|argument| quote(argument)));
-    words.extend(["--commit".to_owned(), "\"$commit\"".to_owned()]);
-    words.join(" ")
+/// What a hook runs: the cidx binary, the indexed directory relative to the top level of the
+/// worktree that commits, and the store and model options passed to `cidx update`.
+#[derive(Debug, PartialEq)]
+pub(crate) struct HookSpec {
+    pub(crate) cidx: String,
+    pub(crate) subdirectory: String,
+    pub(crate) options: Vec<String>,
 }
 
-/// A hook that updates the index in the background so the commit returns immediately.
-pub(crate) fn script(command: &str, log: &Path) -> io::Result<String> {
-    let log = log
-        .to_str()
-        .ok_or_else(|| io::Error::other("the Git directory path must be valid UTF-8"))?;
-    Ok(format!(
-        "#!/bin/sh\n{HOOK_MARKER}\ncommit=$(git rev-parse --verify --quiet HEAD) || exit 0\n{command} >{} 2>&1 </dev/null &\n",
+const COMMIT_LINE: &str = "commit=$(git rev-parse --verify --quiet HEAD) || exit 0";
+/// Git runs a post-commit hook from the top of the committing worktree, so these name that
+/// worktree's directory and its own log even when the hook is shared by linked worktrees.
+const WORKTREE_LINES: &str = "top=$(git rev-parse --show-toplevel) || exit 0\nlog=$(git rev-parse --path-format=absolute --git-path cidx-post-commit.log) || exit 0";
+const ROOT_WORD: &str = "\"$top\"";
+const TAIL: [&str; 6] = [
+    "--commit",
+    "\"$commit\"",
+    ">>\"$log\"",
+    "2>&1",
+    "</dev/null",
+    "&",
+];
+
+impl HookSpec {
+    /// The lines after the marker, which a hook routed through `core.hooksPath` can include.
+    pub(crate) fn body(&self) -> String {
+        let mut words = vec![quote(&self.cidx), "update".to_owned()];
+        words.push(match self.subdirectory.as_str() {
+            "" => ROOT_WORD.to_owned(),
+            subdirectory => format!("{ROOT_WORD}/{}", quote(subdirectory)),
+        });
+        words.extend(self.options.iter().map(|option| quote(option)));
+        words.extend(TAIL.map(str::to_owned));
+        format!("{COMMIT_LINE}\n{WORKTREE_LINES}\n{}\n", words.join(" "))
+    }
+
+    /// A hook that appends each background update's output to the committing worktree's log, so
+    /// the commit returns immediately.
+    pub(crate) fn script(&self) -> String {
+        format!("#!/bin/sh\n{HOOK_MARKER}\n{}", self.body())
+    }
+
+    fn parse(words: &[String]) -> Option<Self> {
+        let (head, tail) = words.split_at_checked(words.len().checked_sub(TAIL.len())?)?;
+        let [cidx, update, root, options @ ..] = head else {
+            return None;
+        };
+        let subdirectory = match root.strip_prefix(ROOT_WORD)? {
+            "" => "",
+            rest => rest.strip_prefix('/')?,
+        };
+        (update == "update" && tail.iter().eq(TAIL.iter())).then(|| Self {
+            cidx: cidx.clone(),
+            subdirectory: subdirectory.to_owned(),
+            options: options.to_vec(),
+        })
+    }
+}
+
+/// The script the first cidx hook wrote, which ran one baked directory and truncated one log.
+fn previous_script(cidx: &str, root: &str, options: &[String], log: &str) -> String {
+    let mut words = vec![quote(cidx), "update".to_owned(), quote(root)];
+    words.extend(options.iter().map(|option| quote(option)));
+    words.extend(["--commit".to_owned(), "\"$commit\"".to_owned()]);
+    format!(
+        "#!/bin/sh\n{HOOK_MARKER}\n{COMMIT_LINE}\n{} >{} 2>&1 </dev/null &\n",
+        words.join(" "),
         quote(log)
-    ))
+    )
+}
+
+/// Splits a line into words with the single-quote and backslash rules `quote` relies on.
+fn shell_words(line: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut chars = line.chars();
+    while let Some(next) = chars.next() {
+        match next {
+            ' ' => words.extend(word.take()),
+            '\'' => {
+                let word = word.get_or_insert_default();
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        quoted => word.push(quoted),
+                    }
+                }
+            }
+            '\\' => word.get_or_insert_default().push(chars.next()?),
+            other => word.get_or_insert_default().push(other),
+        }
+    }
+    words.extend(word);
+    Some(words)
+}
+
+/// A hook cidx wrote, identified by being byte-equal to the script that cidx would write for
+/// the options it names.
+#[derive(Debug, PartialEq)]
+enum Recognized {
+    Current(HookSpec),
+    /// A hook from an earlier cidx, which still runs but bakes in one worktree.
+    Previous {
+        cidx: String,
+        options: Vec<String>,
+    },
+}
+
+fn recognize(text: &str) -> Option<Recognized> {
+    let words = shell_words(text.lines().last()?)?;
+    if let Some(spec) = HookSpec::parse(&words) {
+        return (spec.script() == text).then_some(Recognized::Current(spec));
+    }
+    let (head, tail) = words.split_at_checked(words.len().checked_sub(4)?)?;
+    let [cidx, update, root, options @ ..] = head else {
+        return None;
+    };
+    let [commit, variable, log, rest @ ..] = tail else {
+        return None;
+    };
+    let log = log.strip_prefix('>')?;
+    let options = options.to_vec();
+    let matches = update == "update"
+        && commit == "--commit"
+        && variable == "\"$commit\""
+        && rest.is_empty()
+        && previous_script(cidx, root, &options, log) == text;
+    matches.then(|| Recognized::Previous {
+        cidx: cidx.clone(),
+        options,
+    })
 }
 
 enum Existing {
     Absent,
-    Ours(String),
+    Ours {
+        hook: Recognized,
+        content: String,
+        mode: Option<u32>,
+    },
     Foreign,
 }
 
@@ -97,17 +238,41 @@ fn existing(hook: &Path) -> io::Result<Existing> {
     if !metadata.is_file() {
         return Ok(Existing::Foreign);
     }
-    let content = fs::read(hook)?;
-    match String::from_utf8(content) {
-        Ok(text) if text.lines().nth(1) == Some(HOOK_MARKER) => Ok(Existing::Ours(text)),
-        _ => Ok(Existing::Foreign),
-    }
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        Some(metadata.permissions().mode() & 0o777)
+    };
+    #[cfg(not(unix))]
+    let mode = None;
+    let Ok(content) = String::from_utf8(fs::read(hook)?) else {
+        return Ok(Existing::Foreign);
+    };
+    Ok(match recognize(&content) {
+        Some(hook) => Existing::Ours {
+            hook,
+            content,
+            mode,
+        },
+        None => Existing::Foreign,
+    })
 }
 
 fn backup_path(hook: &Path) -> PathBuf {
     let mut name = hook.as_os_str().to_owned();
     name.push(BACKUP_SUFFIX);
     PathBuf::from(name)
+}
+
+#[cfg(unix)]
+fn make_executable(file: &fs::File) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(fs::Permissions::from_mode(HOOK_MODE))
+}
+
+#[cfg(not(unix))]
+fn make_executable(_: &fs::File) -> io::Result<()> {
+    Ok(())
 }
 
 /// Writes through a sibling file so a reader never sees a partial hook.
@@ -118,12 +283,7 @@ fn write_executable(path: &Path, content: &str) -> io::Result<()> {
     fs::create_dir_all(parent)?;
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     io::Write::write_all(&mut file, content.as_bytes())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o755))?;
-    }
+    make_executable(file.as_file())?;
     file.persist(path).map_err(|error| error.error)?;
     Ok(())
 }
@@ -132,6 +292,7 @@ fn write_executable(path: &Path, content: &str) -> io::Result<()> {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum InstallAction {
     Created,
+    /// The hook's content or its executable mode changed.
     Updated,
     Unchanged,
     /// A foreign hook was moved to `backup`.
@@ -147,21 +308,46 @@ pub(crate) struct InstallReport {
     command: String,
 }
 
+/// Refuses when `core.hooksPath` routes hooks elsewhere, which cidx leaves to its owner.
+pub(crate) fn require_default_hooks(
+    root: &ScanRoot,
+    spec: &HookSpec,
+) -> Result<(), Box<dyn Error>> {
+    match hooks_path_override(root)? {
+        Some(value) => Err(io::Error::other(format!(
+            "core.hooksPath is set to {value}, so cidx will not install a hook. Add these lines to that post-commit hook instead:\n{}",
+            spec.body()
+        ))
+        .into()),
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn install(
     paths: &HookPaths,
-    command: &str,
+    spec: &HookSpec,
     force: bool,
 ) -> Result<InstallReport, Box<dyn Error>> {
-    let content = script(command, &paths.log)?;
+    let content = spec.script();
     let report = |action, backup| InstallReport {
         hook: paths.hook.clone(),
         action,
         backup,
-        command: command.to_owned(),
+        command: spec.body(),
     };
     match existing(&paths.hook)? {
-        Existing::Ours(current) if current == content => Ok(report(InstallAction::Unchanged, None)),
-        Existing::Ours(_) => {
+        Existing::Ours {
+            content: current,
+            mode,
+            ..
+        } if current == content => {
+            if mode.is_none_or(|mode| mode == HOOK_MODE) {
+                return Ok(report(InstallAction::Unchanged, None));
+            }
+            make_executable(&fs::File::open(&paths.hook)?)?;
+            Ok(report(InstallAction::Updated, None))
+        }
+        Existing::Ours { .. } => {
             write_executable(&paths.hook, &content)?;
             Ok(report(InstallAction::Updated, None))
         }
@@ -220,7 +406,7 @@ pub(crate) fn uninstall(paths: &HookPaths) -> Result<UninstallReport, Box<dyn Er
         ))
         .into()),
         Existing::Absent => Ok(report(UninstallAction::NotInstalled)),
-        Existing::Ours(_) => {
+        Existing::Ours { .. } => {
             fs::remove_file(&paths.hook)?;
             match fs::remove_file(&paths.log) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
@@ -236,30 +422,107 @@ pub(crate) fn uninstall(paths: &HookPaths) -> Result<UninstallReport, Box<dyn Er
     }
 }
 
-/// Whether the cidx hook is installed. Repositories that route hooks elsewhere report false.
-pub(crate) fn installed(root: &ScanRoot) -> Result<bool, Box<dyn Error>> {
-    let paths = locate(root, "")?;
-    Ok(matches!(existing(&paths.hook)?, Existing::Ours(_)))
+/// Whether Git will run a working cidx hook after each commit, or why it will not.
+pub(crate) fn diagnose(root: &ScanRoot) -> Result<String, String> {
+    let paths = locate(root).map_err(|error| error.to_string())?;
+    let routed = hooks_path_override(root).map_err(|error| error.to_string())?;
+    let existing = existing(&paths.hook).map_err(|error| error.to_string())?;
+    let hook = paths.hook.display();
+    let (hook_spec, mode) = match (existing, routed) {
+        (Existing::Ours { .. }, Some(value)) => {
+            return Err(format!(
+                "core.hooksPath is set to {value}, so Git does not run the cidx hook at {hook}. Run cidx install-hook for the lines to add there"
+            ));
+        }
+        (_, Some(value)) => {
+            return Err(format!(
+                "core.hooksPath is set to {value}. Run cidx install-hook for the lines to add to its post-commit hook"
+            ));
+        }
+        (Existing::Absent, None) => {
+            return Err(
+                "no cidx post-commit hook. Run cidx install-hook to update after each commit"
+                    .to_owned(),
+            );
+        }
+        (Existing::Foreign, None) => {
+            return Err(format!("{hook} was not installed by cidx"));
+        }
+        (Existing::Ours { hook, mode, .. }, None) => (hook, mode),
+    };
+    let (cidx, options) = match hook_spec {
+        Recognized::Current(spec) => (spec.cidx, spec.options),
+        Recognized::Previous { .. } => {
+            return Err(format!(
+                "{hook} was written by an earlier cidx. Run cidx install-hook to update it"
+            ));
+        }
+    };
+    if mode.is_some_and(|mode| mode & 0o100 == 0) {
+        return Err(format!(
+            "{hook} is not executable, so Git skips it. Run cidx install-hook to restore its mode"
+        ));
+    }
+    if !Path::new(&cidx).is_file() {
+        return Err(format!(
+            "the hook runs {cidx}, which no longer exists. Run cidx install-hook from the current build"
+        ));
+    }
+    if options.iter().any(|option| option == "--postgres")
+        && std::env::var_os("CIDX_DATABASE_URL").is_none()
+    {
+        return Err(
+            "the hook uses --postgres but CIDX_DATABASE_URL is not set here. Set it in the environment that commits"
+                .to_owned(),
+        );
+    }
+    Ok("the post-commit hook runs cidx update".to_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn spec(options: &[&str]) -> HookSpec {
+        HookSpec {
+            cidx: "/opt/cidx".into(),
+            subdirectory: String::new(),
+            options: options.iter().map(|option| (*option).to_owned()).collect(),
+        }
+    }
+
     #[test]
-    fn quotes_every_argument_for_the_shell() {
-        let command = update_command(
-            "/opt/cidx",
-            &["/repo/it's here".into(), "--postgres".into()],
-        );
+    fn quotes_every_argument_and_recognizes_only_its_own_scripts() {
+        let nested = HookSpec {
+            cidx: "/opt/it's/cidx".into(),
+            subdirectory: "src/it's here".into(),
+            options: vec!["--db".into(), "/data/index.db".into()],
+        };
+        let script = nested.script();
+        assert!(script.starts_with(&format!("#!/bin/sh\n{HOOK_MARKER}\n")));
+        assert!(script.ends_with(
+            r#"'/opt/it'\''s/cidx' update "$top"/'src/it'\''s here' '--db' '/data/index.db' --commit "$commit" >>"$log" 2>&1 </dev/null &
+"#
+        ));
+        assert_eq!(recognize(&script), Some(Recognized::Current(nested)));
+        let top = spec(&["--postgres"]);
+        assert_eq!(recognize(&top.script()), Some(Recognized::Current(top)));
+
+        let options = vec!["--db".to_owned(), "/r/.cidx-rust.db".to_owned()];
+        let previous = previous_script("/opt/cidx", "/r", &options, "/r/.git/cidx-post-commit.log");
         assert_eq!(
-            command,
-            r#"'/opt/cidx' update '/repo/it'\''s here' '--postgres' --commit "$commit""#
+            recognize(&previous),
+            Some(Recognized::Previous {
+                cidx: "/opt/cidx".into(),
+                options
+            })
         );
-        let script = script(&command, Path::new("/repo/.git/cidx-post-commit.log")).unwrap();
-        assert!(script.starts_with("#!/bin/sh\n"));
-        assert_eq!(script.lines().nth(1), Some(HOOK_MARKER));
-        assert!(script.ends_with(" >'/repo/.git/cidx-post-commit.log' 2>&1 </dev/null &\n"));
+
+        let appended = format!("{}echo mine\n", spec(&[]).script());
+        let edited = spec(&[]).script().replace("2>&1", "2>/dev/null");
+        for foreign in [appended, edited, "#!/bin/sh\necho mine\n".to_owned()] {
+            assert_eq!(recognize(&foreign), None, "{foreign}");
+        }
     }
 
     #[test]
@@ -267,22 +530,31 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let paths = HookPaths {
             hook: scratch.path().join("hooks/post-commit"),
-            log: scratch.path().join("cidx-post-commit.log"),
+            log: scratch.path().join(LOG_NAME),
         };
-        let created = install(&paths, "cidx update", false).unwrap();
+        let first = spec(&[]);
+        let created = install(&paths, &first, false).unwrap();
         assert!(matches!(created.action, InstallAction::Created));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&paths.hook).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o755);
+            let mode = || fs::metadata(&paths.hook).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(), HOOK_MODE);
+            fs::set_permissions(&paths.hook, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(matches!(
+                install(&paths, &first, false).unwrap().action,
+                InstallAction::Updated
+            ));
+            assert_eq!(mode(), HOOK_MODE);
         }
         assert!(matches!(
-            install(&paths, "cidx update", false).unwrap().action,
+            install(&paths, &first, false).unwrap().action,
             InstallAction::Unchanged
         ));
         assert!(matches!(
-            install(&paths, "cidx update --db x", false).unwrap().action,
+            install(&paths, &spec(&["--postgres"]), false)
+                .unwrap()
+                .action,
             InstallAction::Updated
         ));
         fs::write(&paths.log, "log").unwrap();
@@ -297,14 +569,14 @@ mod tests {
         ));
 
         fs::write(&paths.hook, "#!/bin/sh\necho mine\n").unwrap();
-        let refused = install(&paths, "cidx update", false).err().unwrap();
+        let refused = install(&paths, &first, false).err().unwrap();
         assert!(refused.to_string().contains("--force"), "{refused}");
         assert!(uninstall(&paths).is_err());
-        let replaced = install(&paths, "cidx update", true).unwrap();
+        let replaced = install(&paths, &first, true).unwrap();
         assert!(matches!(replaced.action, InstallAction::Replaced));
         fs::write(&paths.hook, "#!/bin/sh\necho edited\n").unwrap();
-        assert!(install(&paths, "cidx update", true).is_err());
-        fs::write(&paths.hook, script("cidx update", &paths.log).unwrap()).unwrap();
+        assert!(install(&paths, &first, true).is_err());
+        fs::write(&paths.hook, first.script()).unwrap();
         assert!(matches!(
             uninstall(&paths).unwrap().action,
             UninstallAction::Restored

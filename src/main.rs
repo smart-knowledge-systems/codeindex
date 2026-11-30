@@ -578,13 +578,14 @@ fn run() -> Result<(), Box<dyn Error>> {
             force,
         } => {
             let location = store.locate(&path)?;
-            let command = hook_command(&location, model_dir.as_deref())?;
-            let paths = hooks::locate(&location.root, &command)?;
-            write_report(&hooks::install(&paths, &command, force)?)
+            let spec = hook_spec(&location, &store, model_dir.as_deref())?;
+            hooks::require_default_hooks(&location.root, &spec)?;
+            let paths = hooks::locate(&location.root)?;
+            write_report(&hooks::install(&paths, &spec, force)?)
         }
         Command::UninstallHook { path } => {
             let root = walker::ScanRoot::open(&path)?;
-            write_report(&hooks::uninstall(&hooks::locate(&root, "")?)?)
+            write_report(&hooks::uninstall(&hooks::locate(&root)?)?)
         }
         Command::Commits { path, limit } => write_report(&commits::recent(&path, limit as usize)?),
         Command::Scan { path } => write_report(&walker::scan(&path)?),
@@ -750,26 +751,32 @@ fn describe_model(model_dir: Option<PathBuf>) -> Result<String, String> {
         .map_err(|error| format!("{error}. Run cidx model fetch or pass --model-dir"))
 }
 
-/// The update command a post-commit hook runs for this location.
-fn hook_command(
+/// What a post-commit hook runs for this location. A default SQLite index stays unnamed so each
+/// worktree that commits updates the index under its own directory.
+fn hook_spec(
     location: &location::Location,
+    store: &StoreArgs,
     model_dir: Option<&Path>,
-) -> Result<String, Box<dyn Error>> {
+) -> Result<hooks::HookSpec, Box<dyn Error>> {
     let utf8 = |path: &Path| {
         path.to_str()
             .map(str::to_owned)
             .ok_or_else(|| io::Error::other("hook paths must be valid UTF-8"))
     };
-    let cidx = std::env::current_exe()?.canonicalize()?;
-    let mut arguments = vec![location.key.clone()];
-    match location.sqlite_path() {
-        Some(db) => arguments.extend(["--db".to_owned(), utf8(db)?]),
-        None => arguments.push("--postgres".to_owned()),
+    let mut options = Vec::new();
+    match (location.sqlite_path(), &store.db) {
+        (Some(db), Some(_)) => options.extend(["--db".to_owned(), utf8(db)?]),
+        (Some(_), None) => {}
+        (None, _) => options.push("--postgres".to_owned()),
     }
     if let Some(model_dir) = model_dir {
-        arguments.extend(["--model-dir".to_owned(), utf8(&model_dir.canonicalize()?)?]);
+        options.extend(["--model-dir".to_owned(), utf8(&model_dir.canonicalize()?)?]);
     }
-    Ok(hooks::update_command(&utf8(&cidx)?, &arguments))
+    Ok(hooks::HookSpec {
+        cidx: utf8(&std::env::current_exe()?.canonicalize()?)?,
+        subdirectory: hooks::worktree_subdirectory(&location.root)?,
+        options,
+    })
 }
 
 /// The snapshot key of `path`: its canonical path, or for a directory that is gone, its

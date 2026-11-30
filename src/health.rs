@@ -711,14 +711,7 @@ pub(crate) fn doctor(location: &Location, model: Result<String, String>) -> Doct
         },
         _ => Err("not checked without a readable index".to_owned()),
     };
-    let hook = match crate::hooks::installed(&location.root) {
-        Ok(true) => Ok("the post-commit hook runs cidx update".to_owned()),
-        Ok(false) => Err(
-            "no cidx post-commit hook. Run cidx install-hook to update after each commit"
-                .to_owned(),
-        ),
-        Err(error) => Err(error.to_string()),
-    };
+    let hook = crate::hooks::diagnose(&location.root);
     let checks = vec![
         check("git", true, git),
         check("embedding", true, embedding),
