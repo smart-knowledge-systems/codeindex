@@ -781,6 +781,8 @@ mod tests {
                     dimensions: 2,
                 },
                 lexical: true,
+                graph: true,
+                edges: Default::default(),
                 coverage: Some(StoredCoverage {
                     revision: Some(HEAD.into()),
                     rules_sha256: rules_sha256.into(),

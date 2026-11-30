@@ -773,8 +773,8 @@ fn prune_text(report: &storage::PruneReport) -> String {
         "Removed"
     };
     let mut output = format!(
-        "{verb} {} embeddings, {} file states and {} keyword rows.\n",
-        report.embeddings, report.files, report.keyword_rows
+        "{verb} {} embeddings, {} file states, {} graph edges and {} keyword rows.\n",
+        report.embeddings, report.files, report.edges, report.keyword_rows
     );
     for root in &report.roots {
         output.push_str(&format!(

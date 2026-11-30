@@ -1256,6 +1256,7 @@ mod tests {
 
         let target = crate::storage::Target::Postgres(&connection);
         crate::storage::shared_checks::check_incremental_writes(target);
+        crate::storage::shared_checks::check_graph_writes(target);
         crate::storage::shared_checks::check_prune(target, || {
             let mut client = super::super::connect_postgres(&connection).unwrap();
             client

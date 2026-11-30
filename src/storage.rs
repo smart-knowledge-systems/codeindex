@@ -10,6 +10,8 @@ pub(crate) use state::{
 };
 mod prune;
 pub(crate) use prune::{PruneReport, prune};
+mod graph;
+pub(crate) use graph::{EdgeCounts, GraphFailure, StoredGraph, read_graph};
 
 #[cfg(any(feature = "inference", test))]
 use std::collections::HashMap;
@@ -139,6 +141,10 @@ pub(crate) struct WriteSet {
     pub(crate) removed_commits: Vec<String>,
     /// Chunks of `files` and commits to add.
     pub(crate) rows: Vec<IndexedEmbedding>,
+    /// References of the files they name, replacing those files' stored references.
+    pub(crate) references: Vec<(String, Vec<crate::graph::Reference>)>,
+    /// `references` covers every file, so no stored reference is kept. Full writes need it.
+    pub(crate) references_complete: bool,
     pub(crate) coverage: Coverage,
     /// Unix milliseconds.
     pub(crate) written_at: i64,
@@ -691,6 +697,9 @@ fn require_writable(
     if !write.full && !covered {
         return Err(SearchFailure::CoverageRequired.into());
     }
+    if write.full && !write.references_complete {
+        return Err(io::Error::other("a full write must carry every file's references").into());
+    }
     Ok(())
 }
 
@@ -852,11 +861,14 @@ pub(super) fn write_sqlite(
             ])?;
         }
     }
+    let plan = graph::plan(graph::sqlite_inputs(&transaction, root)?, write);
+    graph::write_sqlite(&transaction, root, &plan)?;
     let coverage = &write.coverage;
     transaction.execute(
         "UPDATE repositories SET lexical = 1, revision = ?2, rules = ?3, rules_sha256 = ?4,
              eligible_files = ?5, indexed_files = (SELECT count(*) FROM files WHERE root = ?1),
-             updated_at = ?6, indexed_at = CASE WHEN ?7 THEN ?6 ELSE indexed_at END
+             updated_at = ?6, indexed_at = CASE WHEN ?7 THEN ?6 ELSE indexed_at END,
+             graph = ?8
          WHERE root = ?1",
         rusqlite::params![
             root,
@@ -866,6 +878,7 @@ pub(super) fn write_sqlite(
             i64::try_from(coverage.eligible_files)?,
             write.written_at,
             write.full,
+            plan.complete,
         ],
     )?;
     validate_root()?;
@@ -991,12 +1004,15 @@ pub(super) fn write_postgres(
             ],
         )?;
     }
+    let plan = graph::plan(graph::postgres_inputs(&mut transaction, root)?, write);
+    graph::write_postgres(&mut transaction, root, &plan)?;
     let coverage = &write.coverage;
     transaction.execute(
         "UPDATE cidx_rust.repositories SET lexical = true, revision = $2, rules = $3,
              rules_sha256 = $4, eligible_files = $5,
              indexed_files = (SELECT count(*) FROM cidx_rust.files WHERE root = $1),
-             updated_at = $6, indexed_at = CASE WHEN $7 THEN $6 ELSE indexed_at END
+             updated_at = $6, indexed_at = CASE WHEN $7 THEN $6 ELSE indexed_at END,
+             graph = $8
          WHERE root = $1",
         &[
             &root,
@@ -1006,6 +1022,7 @@ pub(super) fn write_postgres(
             &i64::try_from(coverage.eligible_files)?,
             &write.written_at,
             &write.full,
+            &plan.complete,
         ],
     )?;
     validate_root()?;
@@ -1039,6 +1056,8 @@ pub(crate) fn full_write(rows: Vec<IndexedEmbedding>) -> WriteSet {
         removed_files: Vec::new(),
         removed_commits: Vec::new(),
         rows,
+        references: Vec::new(),
+        references_complete: true,
         written_at: 1_000,
     }
 }
@@ -1328,6 +1347,7 @@ mod snapshot_tests {
 #[cfg(test)]
 pub(crate) mod shared_checks {
     use super::*;
+    use crate::graph::{EdgeKind, Reference, Resolution};
     use crate::retrieval::SearchFailure;
 
     pub(crate) fn identity(fingerprint: &str) -> IndexIdentity {
@@ -1409,6 +1429,8 @@ pub(crate) mod shared_checks {
             removed_files: removed_files.iter().map(|path| (*path).into()).collect(),
             removed_commits: vec!["c1".into()],
             rows,
+            references: Vec::new(),
+            references_complete: false,
             coverage: Coverage {
                 revision: Some("b".repeat(40)),
                 rules: "{}".into(),
@@ -1522,6 +1544,206 @@ pub(crate) mod shared_checks {
         assert_eq!(rewritten.coverage.unwrap().indexed_at, Some(9_000));
     }
 
+    fn declaring(key: &str, ordinal: usize, symbol: &str) -> IndexedEmbedding {
+        IndexedEmbedding {
+            symbol: Some(symbol.into()),
+            ..chunk(key, ordinal, symbol)
+        }
+    }
+
+    fn reference(
+        kind: EdgeKind,
+        from: Option<&str>,
+        target: &str,
+        qualifier: Option<&str>,
+    ) -> Reference {
+        Reference {
+            kind,
+            from_symbol: from.map(str::to_owned),
+            line: 1,
+            target: target.into(),
+            qualifier: qualifier.map(str::to_owned),
+        }
+    }
+
+    /// `(from, target, to, resolution)` of every stored edge.
+    fn edges(target: Target<'_>, root: &str) -> Vec<(String, String, Option<String>, Resolution)> {
+        read_graph(target, root)
+            .unwrap()
+            .edges
+            .into_iter()
+            .map(|edge| {
+                (
+                    edge.from_path,
+                    edge.reference.target,
+                    edge.to_path,
+                    edge.resolution,
+                )
+            })
+            .collect()
+    }
+
+    /// Rebuilds edges and ranks in the snapshot write, re-resolving kept files' references when
+    /// declarations or files change, and backfills a snapshot written before the graph.
+    pub(crate) fn check_graph_writes(target: Target<'_>) {
+        use EdgeKind::{Call, Import};
+
+        let root = "/graph";
+        let model = identity("one");
+        let mut full = full_write(vec![
+            declaring("src/app.ts", 0, "main"),
+            declaring("src/util.ts", 0, "helper"),
+            declaring("src/other.ts", 0, "other"),
+        ]);
+        full.references = vec![
+            (
+                "src/app.ts".into(),
+                vec![
+                    reference(Import, None, "./util", Some("helper")),
+                    reference(Call, Some("main"), "helper", None),
+                    reference(Call, Some("main"), "other", None),
+                ],
+            ),
+            (
+                "src/other.ts".into(),
+                vec![reference(Import, None, "./util", None)],
+            ),
+        ];
+        assert!(matches!(
+            read_graph(target, root).err().unwrap().downcast_ref(),
+            Some(GraphFailure::MissingSnapshot)
+        ));
+        write(target, root, &model, ModelPolicy::RequireMatch, &full).unwrap();
+        let path = |path: &str| Some(path.to_owned());
+        assert_eq!(
+            edges(target, root),
+            [
+                (
+                    "src/app.ts".into(),
+                    "./util".into(),
+                    path("src/util.ts"),
+                    Resolution::Path
+                ),
+                (
+                    "src/app.ts".into(),
+                    "helper".into(),
+                    path("src/util.ts"),
+                    Resolution::Imported
+                ),
+                (
+                    "src/app.ts".into(),
+                    "other".into(),
+                    path("src/other.ts"),
+                    Resolution::Name
+                ),
+                (
+                    "src/other.ts".into(),
+                    "./util".into(),
+                    path("src/util.ts"),
+                    Resolution::Path
+                ),
+            ]
+        );
+        let graph = read_graph(target, root).unwrap();
+        // util.ts is referenced by every other file, so ubiquity damping leaves other.ts on top.
+        assert_eq!(graph.files["src/other.ts"], 1.0);
+        assert!(graph.files["src/util.ts"] < 1.0);
+        assert_eq!(graph.files["src/app.ts"], 0.0);
+        let state = read_state(target, root).unwrap().unwrap().snapshot.unwrap();
+        assert!(state.graph);
+        assert_eq!(
+            (
+                state.edges.imports,
+                state.edges.calls,
+                state.edges.structural,
+                state.edges.name_only
+            ),
+            (2, 2, 3, 1)
+        );
+
+        // Removing util.ts and the declaration of `other` re-resolves app.ts, which is unchanged.
+        let update = WriteSet {
+            full: false,
+            files: vec![FileState {
+                path: "src/other.ts".into(),
+                sha256: "sha-other-2".into(),
+                chunks: 1,
+            }],
+            removed_files: vec!["src/util.ts".into()],
+            rows: vec![chunk("src/other.ts", 0, "renamed")],
+            references: vec![("src/other.ts".into(), Vec::new())],
+            references_complete: false,
+            ..full_write(Vec::new())
+        };
+        write(target, root, &model, ModelPolicy::RequireMatch, &update).unwrap();
+        assert_eq!(
+            edges(target, root),
+            [
+                (
+                    "src/app.ts".into(),
+                    "./util".into(),
+                    None,
+                    Resolution::Unresolved
+                ),
+                (
+                    "src/app.ts".into(),
+                    "helper".into(),
+                    None,
+                    Resolution::Unresolved
+                ),
+                (
+                    "src/app.ts".into(),
+                    "other".into(),
+                    None,
+                    Resolution::Unresolved
+                ),
+            ]
+        );
+        assert!(
+            read_graph(target, root)
+                .unwrap()
+                .files
+                .values()
+                .all(|rank| *rank == 0.0)
+        );
+
+        // An update without every file's references keeps a snapshot without the graph unread.
+        let legacy = "/graph-legacy";
+        let mut without = full_write(vec![declaring("a.py", 0, "a")]);
+        write(target, legacy, &model, ModelPolicy::RequireMatch, &without).unwrap();
+        match target {
+            Target::Sqlite(path) => {
+                Connection::open(path)
+                    .unwrap()
+                    .execute(
+                        "UPDATE repositories SET graph = 0 WHERE root = ?1",
+                        [legacy],
+                    )
+                    .unwrap();
+            }
+            Target::Postgres(connection) => {
+                connect_postgres(connection)
+                    .unwrap()
+                    .execute(
+                        "UPDATE cidx_rust.repositories SET graph = false WHERE root = $1",
+                        &[&legacy],
+                    )
+                    .unwrap();
+            }
+        }
+        assert!(matches!(
+            read_graph(target, legacy).err().unwrap().downcast_ref(),
+            Some(GraphFailure::GraphRequired)
+        ));
+        without.full = false;
+        without.references_complete = false;
+        write(target, legacy, &model, ModelPolicy::RequireMatch, &without).unwrap();
+        assert!(read_graph(target, legacy).is_err());
+        without.references_complete = true;
+        write(target, legacy, &model, ModelPolicy::RequireMatch, &without).unwrap();
+        assert!(read_graph(target, legacy).unwrap().edges.is_empty());
+    }
+
     /// Prunes a root whose directory is gone and chunks no file state explains.
     pub(crate) fn check_prune(target: Target<'_>, orphan_chunk: impl FnOnce()) {
         let model = identity("one");
@@ -1600,6 +1822,7 @@ mod file_state_tests {
                 .is_none()
         );
         check_incremental_writes(Target::Sqlite(&path));
+        check_graph_writes(Target::Sqlite(&path));
         check_prune(Target::Sqlite(&path), || {
             let connection = Connection::open(&path).unwrap();
             connection
