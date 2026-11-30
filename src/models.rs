@@ -25,6 +25,7 @@ pub(crate) const DEFAULT_VERSION: &str = "1";
 const DEFAULT_BASE_URL: &str = "https://cdn.fugl.dev/models";
 const MANIFEST_FILE: &str = "manifest.json";
 const VERIFIED_MARKER: &str = ".verified";
+const MARKER_TEMP_PREFIX: &str = ".verified.tmp-";
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 /// The marker adds a modification time to each manifest entry.
 const MAX_MARKER_BYTES: u64 = 2 * MAX_MANIFEST_BYTES;
@@ -32,12 +33,12 @@ const STAGING_PREFIX: &str = ".fetch-";
 /// Well above the published model. A larger manifest needs --max-bytes or CIDX_MODEL_MAX_BYTES.
 const DEFAULT_MAX_MODEL_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct Manifest {
     files: Vec<ModelFile>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct ModelFile {
     path: String,
     size: u64,
@@ -189,7 +190,7 @@ impl Cache {
             for version in versions {
                 let result = model
                     .open_dir_nofollow(&version)
-                    .and_then(|dir| verify_dir(&dir, Check::Full));
+                    .and_then(|dir| verify_dir(&dir, Check::Full).map(drop));
                 let path = model_path.join(&version);
                 reports.push(model_status(&name, Some(&version), path, result));
             }
@@ -266,9 +267,18 @@ impl CachedModel {
             .map_err(|err| self.failure(err))
     }
 
+    /// Loads still proceed when the refreshed times cannot be recorded; later loads hash again.
     #[cfg(feature = "inference")]
     pub(crate) fn verify_files(&self) -> Result<(), CacheFailure> {
-        verify_dir(&self.dir, Check::Recorded).map_err(|err| self.failure(err))
+        let refreshed = verify_dir(&self.dir, Check::Recorded).map_err(|err| self.failure(err))?;
+        if let Some(manifest) = refreshed
+            && let Err(err) = replace_marker(&self.dir, &manifest)
+        {
+            eprintln!(
+                "cidx: warning: could not record the cached model's verified modification times ({err}); later loads will hash those files again"
+            );
+        }
+        Ok(())
     }
 
     fn failure(&self, cause: io::Error) -> CacheFailure {
@@ -603,8 +613,11 @@ fn read_marker(root: &Dir) -> io::Result<Manifest> {
     Manifest::parse(&bytes, MAX_MARKER_BYTES)
 }
 
-fn verify_dir(root: &Dir, mode: Check) -> io::Result<()> {
-    let manifest = read_marker(root)?;
+/// Returns the marker with refreshed modification times when a recorded check hashed a
+/// matching file whose time had changed.
+fn verify_dir(root: &Dir, mode: Check) -> io::Result<Option<Manifest>> {
+    let mut manifest = read_marker(root)?;
+    let mut refreshed = BTreeMap::new();
     let mut files: BTreeMap<_, _> = manifest
         .files
         .iter()
@@ -617,17 +630,23 @@ fn verify_dir(root: &Dir, mode: Check) -> io::Result<()> {
         for entry in dir.entries()? {
             let name = entry?.file_name();
             let path = prefix.join(&name);
-            if path == Path::new(VERIFIED_MARKER) {
+            if path == Path::new(VERIFIED_MARKER) || is_marker_temp(&path) {
                 continue;
             }
             if directories.remove(path.as_path()) {
                 pending.push((path, dir.open_dir_nofollow(name)?));
             } else if let Some(file) = files.remove(path.as_path()) {
                 let opened = open_regular(&dir, Path::new(&name))?;
-                if mode == Check::Recorded && file.matches_recorded(&opened.metadata()?) {
+                let metadata = opened.metadata()?;
+                if mode == Check::Recorded && file.matches_recorded(&metadata) {
                     continue;
                 }
                 file.check(opened, io::sink())?;
+                if mode == Check::Recorded
+                    && let Some(modified) = modified_ns(metadata.modified().map(|t| t.into_std()))
+                {
+                    refreshed.insert(file.path.clone(), modified);
+                }
             } else {
                 return Err(invalid("cached model contains an unlisted entry"));
             }
@@ -639,6 +658,61 @@ fn verify_dir(root: &Dir, mode: Check) -> io::Result<()> {
             path.display()
         )));
     }
+    if refreshed.is_empty() {
+        return Ok(None);
+    }
+    for file in &mut manifest.files {
+        if let Some(modified) = refreshed.remove(&file.path) {
+            file.modified_ns = Some(modified);
+        }
+    }
+    Ok(Some(manifest))
+}
+
+/// An interrupted marker rewrite can leave `.verified.tmp-<pid>-<nanos>`. The exact digit
+/// pattern keeps the exception from matching any file name gemlet discovers.
+fn is_marker_temp(path: &Path) -> bool {
+    path.to_str()
+        .and_then(|name| name.strip_prefix(MARKER_TEMP_PREFIX))
+        .and_then(|suffix| suffix.split_once('-'))
+        .is_some_and(|(pid, nanos)| {
+            [pid, nanos]
+                .iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
+/// Writes a complete marker beside the old one and renames it into place.
+#[cfg(any(feature = "inference", test))]
+fn replace_marker(root: &Dir, manifest: &Manifest) -> io::Result<()> {
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let temp = format!("{MARKER_TEMP_PREFIX}{}-{nanos}", std::process::id());
+    let mut options = OpenOptions::new();
+    options
+        .write(true)
+        .create_new(true)
+        .follow(FollowSymlinks::No);
+    let result = root.open_with(&temp, &options).and_then(|mut file| {
+        file.write_all(&serde_json::to_vec(manifest)?)?;
+        file.sync_all()?;
+        root.rename(&temp, root, VERIFIED_MARKER)?;
+        sync_dir_handle(root)
+    });
+    if result.is_err() {
+        let _ = root.remove_file(&temp);
+    }
+    result
+}
+
+#[cfg(all(unix, any(feature = "inference", test)))]
+fn sync_dir_handle(dir: &Dir) -> io::Result<()> {
+    dir.try_clone()?.into_std_file().sync_all()
+}
+
+#[cfg(all(not(unix), any(feature = "inference", test)))]
+fn sync_dir_handle(_: &Dir) -> io::Result<()> {
     Ok(())
 }
 
@@ -851,6 +925,33 @@ mod tests {
             .unwrap();
         let err = verify_dir(&dir, Check::Recorded).unwrap_err();
         assert!(err.to_string().contains("SHA-256 mismatch"), "{err}");
+    }
+
+    #[test]
+    fn recorded_check_refreshes_the_time_of_a_matching_file() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = record(scratch.path(), &[("weights", WEIGHTS)]);
+        let weights = scratch.path().join("weights");
+        let touched = fs::metadata(&weights).unwrap().modified().unwrap() + Duration::from_secs(1);
+        fs::File::options()
+            .write(true)
+            .open(&weights)
+            .unwrap()
+            .set_modified(touched)
+            .unwrap();
+
+        let refreshed = verify_dir(&dir, Check::Recorded).unwrap().unwrap();
+        replace_marker(&dir, &refreshed).unwrap();
+        assert_eq!(
+            read_marker(&dir).unwrap().files[0].modified_ns,
+            modified_ns(Ok(touched))
+        );
+        assert!(verify_dir(&dir, Check::Recorded).unwrap().is_none());
+
+        fs::write(scratch.path().join(".verified.tmp-12-345"), b"partial").unwrap();
+        verify_dir(&dir, Check::Full).unwrap();
+        fs::write(scratch.path().join(".verified.tmp-1-2.safetensors"), []).unwrap();
+        assert!(verify_dir(&dir, Check::Full).is_err());
     }
 
     #[test]
