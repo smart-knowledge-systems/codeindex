@@ -315,8 +315,10 @@ fn shares_search_option_validation_between_the_cli_and_both_mcp_tools() {
         ("batchSearch", json!({"queries": ["parse source"]})),
     ] {
         arguments["includeSummary"] = json!(true);
+        let accepted = call(name, arguments.clone());
         assert!(
-            call(name, arguments.clone()).contains("include_summary option is not supported yet")
+            accepted.contains("could not load the embedding model"),
+            "{accepted}"
         );
         arguments.as_object_mut().unwrap().remove("includeSummary");
         arguments["top"] = json!(5);

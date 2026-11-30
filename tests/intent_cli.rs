@@ -493,6 +493,11 @@ mod mcp {
                 json!({"agents_md_path": "missing.md"}),
                 "missing.md not found",
             ),
+            (
+                "search",
+                json!({"query": "parse", "includeSummary": true}),
+                "could not load the embedding model",
+            ),
         ] {
             let rejected = tool(name, arguments);
             assert_eq!(rejected["isError"], true, "{rejected}");
@@ -500,6 +505,12 @@ mod mcp {
             assert!(text.contains(message), "{name}: {text}");
             assert!(!text.contains(scratch.to_str().unwrap()), "{text}");
         }
+        let listed = tool(
+            "searchChanged",
+            json!({"changed_since": "1970-01-01", "include_summary": true, "limit": 1}),
+        );
+        let summaries = &listed["structuredContent"]["summaries"];
+        assert_eq!(summaries.as_object().unwrap().len(), 1, "{listed}");
         drop(child.0.stdin.take());
         assert!(child.0.wait().unwrap().success());
         reader.join().unwrap();

@@ -655,6 +655,9 @@ pub(crate) struct ChangedReport {
     pub(crate) since: String,
     pub(crate) files: Vec<ChangedFile>,
     pub(crate) truncated: bool,
+    /// The summary of each directory that holds a listed file, when requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) summaries: Option<std::collections::BTreeMap<String, String>>,
 }
 
 #[cfg(any(feature = "inference", test))]
@@ -663,6 +666,9 @@ impl ChangedReport {
         let mut output = String::new();
         for file in &self.files {
             let _ = writeln!(output, "{}  {}", file.path, file.indexed_at);
+        }
+        for (directory, summary) in self.summaries.iter().flatten() {
+            let _ = writeln!(output, "[summary] {directory}: {summary}");
         }
         if self.truncated {
             let _ = writeln!(output, "(more files omitted; raise --top-n)");
@@ -678,6 +684,7 @@ pub(crate) fn changed(
     location: &Location,
     since: i64,
     limit: usize,
+    include_summary: bool,
 ) -> Result<ChangedReport, Box<dyn Error>> {
     use crate::retrieval::SearchFailure;
 
@@ -695,17 +702,38 @@ pub(crate) fn changed(
         .collect();
     files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let truncated = files.len() > limit;
+    files.truncate(limit);
+    let summaries = if include_summary {
+        let stored = storage::read_summaries(location.target(), &location.key)?;
+        // The two reads must describe the same snapshot write.
+        if stored.generation != snapshot.generation {
+            return Err(SearchFailure::SnapshotChanged.into());
+        }
+        let directories: std::collections::BTreeSet<&str> = files
+            .iter()
+            .map(|(path, _)| crate::intent::parent(path))
+            .collect();
+        Some(
+            stored
+                .directories
+                .into_iter()
+                .filter(|(path, _)| directories.contains(path.as_str()))
+                .collect(),
+        )
+    } else {
+        None
+    };
     Ok(ChangedReport {
         since: timestamp::format_iso(since),
         files: files
             .into_iter()
-            .take(limit)
             .map(|(path, at)| ChangedFile {
                 path,
                 indexed_at: timestamp::format_iso(at),
             })
             .collect(),
         truncated,
+        summaries,
     })
 }
 
@@ -1041,7 +1069,7 @@ mod tests {
         let location = Location::open(scratch.path(), None, false).unwrap();
         let rows = vec![
             shared_checks::chunk("old.rs", 0, "fn old() {}"),
-            shared_checks::chunk("new.rs", 0, "fn new() {}"),
+            shared_checks::chunk("src/new.rs", 0, "fn new() {}"),
         ];
         let mut write = crate::storage::full_write(rows);
         write.written_at = 1_000;
@@ -1053,13 +1081,30 @@ mod tests {
             &write,
         )
         .unwrap();
-        let all = changed(&location, 1_000, 10).unwrap();
+        let all = changed(&location, 1_000, 10, false).unwrap();
         assert_eq!(all.files.len(), 2);
+        assert!(all.summaries.is_none());
         assert_eq!(all.since, "1970-01-01T00:00:01.000Z");
-        let limited = changed(&location, 0, 1).unwrap();
+        let limited = changed(&location, 0, 1, true).unwrap();
         assert!(limited.truncated);
-        assert_eq!(limited.files[0].path, "new.rs");
-        assert!(changed(&location, 1_001, 10).unwrap().files.is_empty());
+        assert_eq!(limited.files[0].path, "old.rs");
+        let summaries = limited.summaries.as_ref().unwrap();
+        assert_eq!(
+            summaries.keys().collect::<Vec<_>>(),
+            ["."],
+            "only the listed files' directories"
+        );
+        assert!(
+            changed(&location, 1_001, 10, false)
+                .unwrap()
+                .files
+                .is_empty()
+        );
         assert!(limited.text().contains("raise --top-n"));
+        assert!(
+            limited
+                .text()
+                .contains("[summary] .: 1 file (rs 1); 1 subdirectory (src).")
+        );
     }
 }

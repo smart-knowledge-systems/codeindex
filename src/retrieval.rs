@@ -1,4 +1,4 @@
-use std::{error::Error, fmt::Write};
+use std::{collections::BTreeMap, error::Error, fmt::Write};
 
 use serde::Serialize;
 
@@ -25,10 +25,6 @@ const UNSUPPORTED_OPTIONS: &[(&str, &str)] = &[
         "the scope option is not supported yet. Search covers the configured repository",
     ),
     ("since", "the since option is not supported yet"),
-    (
-        "include_summary",
-        "the include_summary option is not supported yet",
-    ),
     (
         "include_skeleton",
         "the include_skeleton option is not supported yet",
@@ -60,6 +56,10 @@ pub(crate) struct SearchReport {
     pub(crate) truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) explain: Option<QueryPlan>,
+    /// The summary of each directory that holds a file hit, by directory path with `.` for the
+    /// root. Present when the request asks for summaries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) summaries: Option<BTreeMap<String, String>>,
     /// Ranked results that the minimum score removed.
     #[serde(skip)]
     pub(crate) below_min_score: usize,
@@ -136,6 +136,8 @@ pub(crate) struct SearchOptions {
     pub(crate) directories: Vec<String>,
     pub(crate) include_snippet: bool,
     pub(crate) explain: bool,
+    /// Attach the stored summary of each directory that holds a file hit.
+    pub(crate) include_summary: bool,
     /// Keeps only files whose current content was indexed at or after this Unix millisecond.
     pub(crate) changed_since: Option<i64>,
 }
@@ -149,6 +151,7 @@ impl Default for SearchOptions {
             directories: Vec::new(),
             include_snippet: false,
             explain: false,
+            include_summary: false,
             changed_since: None,
         }
     }
@@ -296,10 +299,21 @@ pub(crate) fn run_query(
             explain: options.explain.then_some(entry.components),
         });
     }
+    let summaries = if options.include_summary {
+        let directories: std::collections::BTreeSet<&str> = hits
+            .iter()
+            .filter(|hit| hit.kind == EntryKind::File)
+            .map(|hit| crate::intent::parent(&hit.path))
+            .collect();
+        Some(reader.directory_summaries(&directories.into_iter().collect::<Vec<_>>())?)
+    } else {
+        None
+    };
     Ok(SearchReport {
         hits,
         truncated,
         explain: options.explain.then_some(plan),
+        summaries,
         below_min_score: below.len(),
     })
 }
@@ -387,6 +401,9 @@ impl SearchReport {
                     let _ = writeln!(output, "  ...");
                 }
             }
+        }
+        for (directory, summary) in self.summaries.iter().flatten() {
+            let _ = writeln!(output, "[summary] {directory}: {summary}");
         }
         if self.truncated {
             let _ = writeln!(output, "(more results omitted; raise --top-n)");

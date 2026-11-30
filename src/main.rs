@@ -499,7 +499,8 @@ struct SearchFlags {
     /// an ISO 8601 date or UTC time.
     #[arg(long)]
     changed_since: Option<String>,
-    #[arg(long, hide = true)]
+    /// Attach the stored summary of each directory that holds a file result.
+    #[arg(long)]
     include_summary: bool,
     #[arg(long, hide = true)]
     include_skeleton: bool,
@@ -520,7 +521,6 @@ impl SearchFlags {
         [
             ("scope", self.scope.is_some()),
             ("since", self.since.is_some()),
-            ("include_summary", self.include_summary),
             ("include_skeleton", self.include_skeleton),
         ]
         .into_iter()
@@ -541,6 +541,7 @@ impl SearchFlags {
             directories: self.dir,
             include_snippet: self.include_snippet,
             explain: self.explain,
+            include_summary: self.include_summary,
             changed_since,
         })
     }
@@ -792,7 +793,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                     ))?;
                 options.validate()?;
                 let scope = retrieval::SearchScope::from(scope).resolve()?;
-                let report = health::changed(scope.location(), since, options.limit as usize)?;
+                let report = health::changed(
+                    scope.location(),
+                    since,
+                    options.limit as usize,
+                    options.include_summary,
+                )?;
                 return match format {
                     OutputFormat::Json => write_report(&report),
                     OutputFormat::Pretty | OutputFormat::Compact => write_text(&report.text()),

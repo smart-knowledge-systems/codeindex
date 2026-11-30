@@ -67,6 +67,9 @@ struct OptionParameters {
     include_snippet: Option<bool>,
     /// Attach the query plan and each result's ranking components.
     explain: Option<bool>,
+    /// Attach the stored summary of each directory that holds a file result.
+    #[serde(alias = "includeSummary")]
+    include_summary: Option<bool>,
     /// Keep files whose current content was indexed since a duration such as "7d", "2w" or
     /// "3m", or an ISO 8601 date or UTC time.
     #[serde(alias = "changedSince")]
@@ -103,6 +106,7 @@ impl OptionParameters {
             directories: self.dir.map(Vec::from).unwrap_or_default(),
             include_snippet: self.include_snippet.unwrap_or_default(),
             explain: self.explain.unwrap_or_default(),
+            include_summary: self.include_summary.unwrap_or_default(),
             changed_since,
         };
         options.validate()?;
@@ -634,7 +638,12 @@ fn run(
             .map_err(Into::into)
             .and_then(|()| {
                 let since = options.changed_since.unwrap_or_default();
-                health::changed(location, since, options.limit as usize)
+                health::changed(
+                    location,
+                    since,
+                    options.limit as usize,
+                    options.include_summary,
+                )
             })
             .and_then(json),
         Work::Changed(Some(query), options) => session(active, scope)?

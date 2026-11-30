@@ -47,8 +47,8 @@ impl Error for SummaryFailure {}
 pub(crate) struct StoredSummaries {
     /// The snapshot generation the summaries belong to.
     #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "only tests compare it with another read")
+        not(any(feature = "inference", test)),
+        expect(dead_code, reason = "only search compares it with another read")
     )]
     pub(crate) generation: i64,
     pub(crate) directories: BTreeMap<String, String>,
