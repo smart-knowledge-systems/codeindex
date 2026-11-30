@@ -1,0 +1,56 @@
+#[cfg(feature = "inference")]
+mod inference;
+#[cfg(feature = "inference")]
+pub(super) use inference::{IndexTarget, persist};
+
+use std::{error::Error, io, path::Path};
+
+use gemlet::FullTokenizer;
+use serde::Serialize;
+
+use crate::{chunks, commits, walker};
+
+const RECENT_COMMITS: usize = 20;
+
+#[derive(Serialize)]
+pub(super) struct IndexPreview<'a> {
+    tokenizer_sha256: &'a str,
+    sources: walker::ScanReport,
+    files_with_chunks: usize,
+    files_with_syntax_errors: usize,
+    chunks: usize,
+    document_tokens: usize,
+    commit_subjects: usize,
+}
+
+pub(super) fn preview<'a>(
+    root: &Path,
+    tokenizer: &'a FullTokenizer,
+    max_tokens: usize,
+) -> Result<IndexPreview<'a>, Box<dyn Error>> {
+    let root = walker::ScanRoot::open(root)?;
+    let mut files_with_chunks = 0;
+    let mut files_with_syntax_errors = 0;
+    let mut chunks = 0;
+    let mut document_tokens = 0;
+    let sources = root.visit(|path, source| {
+        let report = chunks::with_tokenizer(source, max_tokens, tokenizer)
+            .map_err(|error| io::Error::other(format!("could not chunk {path}: {error}")))?;
+        let (count, tokens) = report.totals();
+        files_with_chunks += usize::from(count > 0);
+        files_with_syntax_errors += usize::from(report.has_syntax_errors);
+        chunks += count;
+        document_tokens += tokens;
+        Ok(())
+    })?;
+    let commit_subjects = commits::recent_pinned(&root, RECENT_COMMITS)?.len();
+    Ok(IndexPreview {
+        tokenizer_sha256: tokenizer.fingerprint(),
+        sources,
+        files_with_chunks,
+        files_with_syntax_errors,
+        chunks,
+        document_tokens,
+        commit_subjects,
+    })
+}

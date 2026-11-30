@@ -3,7 +3,7 @@ use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
-use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
 use cap_std::{
     ambient_authority,
     fs::{Dir, File, OpenOptions, ReadDir},
@@ -132,6 +132,10 @@ fn is_hard_ignored(name: &OsStr) -> bool {
         ".codeindex.db-wal",
         ".codeindex.db-shm",
         ".codeindex.db-journal",
+        ".cidx-rust.db",
+        ".cidx-rust.db-wal",
+        ".cidx-rust.db-shm",
+        ".cidx-rust.db-journal",
     ]
     .into_iter()
     .any(|excluded| name.eq_ignore_ascii_case(excluded))
@@ -165,10 +169,95 @@ fn read_candidate(dir: &Dir, name: &OsStr) -> io::Result<Result<String, SkipReas
 }
 
 pub(super) fn scan(root: &Path) -> Result<ScanReport, Box<dyn Error>> {
-    let root = root.canonicalize()?;
-    let root_dir = Dir::open_ambient_dir(&root, ambient_authority())?;
-    let index_rules = load_ignore(&root_dir, &root, ".indexignore")?;
-    let mut defaults = GitignoreBuilder::new(&root);
+    let root = ScanRoot::open(root)?;
+    let report = root.visit(|_, _| Ok(()))?;
+    root.ensure_current()?;
+    Ok(report)
+}
+
+pub(super) struct ScanRoot {
+    path: PathBuf,
+    dir: Dir,
+}
+
+impl ScanRoot {
+    pub(super) fn open(path: &Path) -> io::Result<Self> {
+        let path = path.canonicalize()?;
+        if path
+            .components()
+            .any(|part| part.as_os_str().eq_ignore_ascii_case(".git"))
+        {
+            return Err(io::Error::other(
+                "scan root cannot be inside a .git directory",
+            ));
+        }
+        let dir = Dir::open_ambient_dir(&path, ambient_authority())?;
+        let root = Self { path, dir };
+        root.ensure_current()?;
+        Ok(root)
+    }
+
+    #[cfg(any(feature = "inference", not(unix)))]
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    #[cfg(unix)]
+    pub(super) fn dir(&self) -> &Dir {
+        &self.dir
+    }
+
+    pub(super) fn ensure_current(&self) -> io::Result<()> {
+        let current = Dir::open_ambient_dir(&self.path, ambient_authority())?.dir_metadata()?;
+        let pinned = self.dir.dir_metadata()?;
+        if current.dev() != pinned.dev()
+            || current.ino() != pinned.ino()
+            || self.path.canonicalize()? != self.path
+        {
+            return Err(io::Error::other(
+                "repository directory changed during the scan",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn visit(
+        &self,
+        accept: impl FnMut(&str, &str) -> Result<(), Box<dyn Error>>,
+    ) -> Result<ScanReport, Box<dyn Error>> {
+        visit(&self.path, self.dir.try_clone()?, accept)
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn scan_root_rejects_a_replacement_directory() {
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("checkout");
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("original.rs"), "fn original() {}").unwrap();
+    let root = ScanRoot::open(&path).unwrap();
+
+    std::fs::rename(&path, scratch.path().join("moved")).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("replacement.rs"), "fn replacement() {}").unwrap();
+    let mut visited = Vec::new();
+    root.visit(|path, _| {
+        visited.push(path.to_owned());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(visited, ["original.rs"]);
+    assert!(root.ensure_current().is_err());
+}
+
+fn visit(
+    root: &Path,
+    root_dir: Dir,
+    mut accept: impl FnMut(&str, &str) -> Result<(), Box<dyn Error>>,
+) -> Result<ScanReport, Box<dyn Error>> {
+    let index_rules = load_ignore(&root_dir, root, ".indexignore")?;
+    let mut defaults = GitignoreBuilder::new(root);
     for pattern in DEFAULT_IGNORES {
         defaults.add_line(None, pattern)?;
     }
@@ -177,7 +266,7 @@ pub(super) fn scan(root: &Path) -> Result<ScanReport, Box<dyn Error>> {
         files: Vec::new(),
         skipped: Vec::new(),
     };
-    let mut directories = vec![Directory::open(root_dir, root.clone())?];
+    let mut directories = vec![Directory::open(root_dir, root.to_owned())?];
     while let Some(entries) = directories
         .last_mut()
         .map(|directory| &mut directory.entries)
@@ -214,7 +303,7 @@ pub(super) fn scan(root: &Path) -> Result<ScanReport, Box<dyn Error>> {
             continue;
         }
 
-        let relative = path.strip_prefix(&root)?;
+        let relative = path.strip_prefix(root)?;
         if contains_credential_filename(relative) {
             report.skipped.push(SkippedFile {
                 path: report_path(relative)?,
@@ -227,6 +316,7 @@ pub(super) fn scan(root: &Path) -> Result<ScanReport, Box<dyn Error>> {
             match read_candidate(&directory.dir, &name)? {
                 Ok(source) => {
                     let path = report_path(relative)?;
+                    accept(&path, &source)?;
                     report.files.push(ScannedFile {
                         path,
                         bytes: source.len(),

@@ -1,0 +1,511 @@
+use std::{
+    error::Error,
+    fs::OpenOptions,
+    io::{self, Read},
+    path::Path,
+};
+
+#[cfg(unix)]
+use postgres::config::Host;
+use postgres::{Client, Config, NoTls};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use serde::Serialize;
+
+const SCHEMA_VERSION: i32 = 2;
+const SQLITE_APPLICATION_ID: i32 = i32::from_be_bytes(*b"CIRS");
+const POSTGRES_FORMAT_ID: &str = "cidx-rust";
+const POSTGRES_MIGRATION_LOCK: i64 = i64::from_be_bytes(*b"CIDXRUST");
+
+const SQLITE_METADATA_MIGRATION: &str =
+    include_str!("../migrations/0001_index_metadata.sqlite.sql");
+const SQLITE_EMBEDDINGS_MIGRATION: &str = include_str!("../migrations/0002_embeddings.sqlite.sql");
+const POSTGRES_METADATA_MIGRATION: &str = include_str!("../migrations/0001_index_metadata.pg.sql");
+const POSTGRES_EMBEDDINGS_MIGRATION: &str = include_str!("../migrations/0002_embeddings.pg.sql");
+
+#[derive(Serialize)]
+pub(super) struct InitReport {
+    backend: &'static str,
+    schema_version: i32,
+}
+
+#[cfg(any(feature = "inference", test))]
+pub(super) struct IndexIdentity {
+    pub(super) backend: String,
+    pub(super) fingerprint: String,
+    pub(super) dimensions: usize,
+}
+
+#[cfg(any(feature = "inference", test))]
+pub(super) struct IndexedEmbedding {
+    pub(super) kind: &'static str,
+    pub(super) key: String,
+    pub(super) ordinal: usize,
+    pub(super) title: String,
+    pub(super) start_line: Option<usize>,
+    pub(super) end_line: Option<usize>,
+    pub(super) embedding: Vec<f32>,
+}
+
+#[cfg(any(feature = "inference", test))]
+impl IndexIdentity {
+    fn validate(&self, rows: &[IndexedEmbedding]) -> io::Result<i32> {
+        if !(1..=16_000).contains(&self.dimensions) {
+            return Err(io::Error::other(
+                "embedding dimensions must be in 1..=16000",
+            ));
+        }
+        if rows.iter().any(|row| {
+            row.embedding.len() != self.dimensions
+                || row.embedding.iter().any(|value| !value.is_finite())
+        }) {
+            return Err(io::Error::other("invalid embedding width or component"));
+        }
+        i32::try_from(self.dimensions).map_err(io::Error::other)
+    }
+
+    fn require_match(&self, stored: (&str, &str, i32), dimensions: i32) -> io::Result<()> {
+        if stored == (&self.backend, &self.fingerprint, dimensions) {
+            return Ok(());
+        }
+        Err(io::Error::other(
+            "repository already uses a different embedding model or dimensions",
+        ))
+    }
+}
+
+enum SqliteState {
+    Empty,
+    Owned(i32),
+}
+
+fn check_version(backend: &str, version: i32) -> io::Result<()> {
+    if version == SCHEMA_VERSION {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "unsupported cidx {backend} schema version {version} (expected {SCHEMA_VERSION})"
+    )))
+}
+
+fn sqlite_state(connection: &Connection) -> Result<SqliteState, Box<dyn Error>> {
+    let id: i32 = connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
+    let version: i32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if id == SQLITE_APPLICATION_ID {
+        return Ok(SqliteState::Owned(version));
+    }
+    if id == 0 && version == 0 {
+        let pages: i64 = connection.pragma_query_value(None, "page_count", |row| row.get(0))?;
+        let has_schema: bool =
+            connection.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema)", [], |row| {
+                row.get(0)
+            })?;
+        if pages <= 1 && !has_schema {
+            return Ok(SqliteState::Empty);
+        }
+    }
+    Err(io::Error::other("SQLite database does not belong to cidx").into())
+}
+
+fn check_sqlite_header(path: &Path) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("SQLite index path must be a regular file"));
+    }
+    let mut header = Vec::new();
+    file.take(100).read_to_end(&mut header)?;
+    // Inspect the application ID before SQLite can attempt journal recovery.
+    if header.is_empty()
+        || (header.starts_with(b"SQLite format 3\0")
+            && header.get(68..72) == Some(&SQLITE_APPLICATION_ID.to_be_bytes()))
+    {
+        return Ok(());
+    }
+    Err(io::Error::other("SQLite database does not belong to cidx"))
+}
+
+fn open_sqlite(path: &Path) -> Result<Connection, Box<dyn Error>> {
+    let path = std::path::absolute(path)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("SQLite index path must name a file"))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("SQLite index path must have a parent directory"))?;
+    // SQLite's no-follow flag may reject ancestors such as the macOS /var alias.
+    let path = parent.canonicalize()?.join(name);
+    check_sqlite_header(&path)?;
+    let flags = OpenFlags::SQLITE_OPEN_NOFOLLOW | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | flags,
+    )?;
+    connection.pragma_update(None, "foreign_keys", true)?;
+    Ok(connection)
+}
+
+fn migrate_sqlite(transaction: &Connection) -> Result<(), Box<dyn Error>> {
+    match sqlite_state(transaction)? {
+        SqliteState::Empty => {
+            transaction.execute_batch(SQLITE_METADATA_MIGRATION)?;
+            transaction.execute_batch(SQLITE_EMBEDDINGS_MIGRATION)?;
+        }
+        SqliteState::Owned(1) => transaction.execute_batch(SQLITE_EMBEDDINGS_MIGRATION)?,
+        SqliteState::Owned(version) => check_version("SQLite", version)?,
+    }
+    match sqlite_state(transaction)? {
+        SqliteState::Empty => {
+            return Err(io::Error::other("SQLite migration lost index metadata").into());
+        }
+        SqliteState::Owned(version) => check_version("SQLite", version)?,
+    }
+    transaction
+        .prepare(
+            "SELECT r.backend, r.fingerprint, r.dimensions, e.kind, e.key,
+                    e.ordinal, e.title, e.start_line, e.end_line, e.embedding
+             FROM repositories r JOIN embeddings e ON e.root = r.root LIMIT 0",
+        )
+        .map_err(|_| io::Error::other("incomplete SQLite snapshot schema"))?;
+    Ok(())
+}
+
+pub(super) fn init_sqlite(path: &Path) -> Result<InitReport, Box<dyn Error>> {
+    let mut connection = open_sqlite(path)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    migrate_sqlite(&transaction)?;
+    transaction.commit()?;
+    Ok(InitReport {
+        backend: "sqlite",
+        schema_version: SCHEMA_VERSION,
+    })
+}
+
+#[cfg(unix)]
+fn uses_unix_sockets(config: &Config) -> bool {
+    !config.get_hosts().is_empty()
+        && config
+            .get_hosts()
+            .iter()
+            .all(|host| matches!(host, Host::Unix(path) if path.is_absolute()))
+        && config.get_hostaddrs().is_empty()
+}
+
+#[cfg(not(unix))]
+fn uses_unix_sockets(_: &Config) -> bool {
+    false
+}
+
+fn connect_postgres(connection: &str) -> Result<Client, Box<dyn Error>> {
+    let config: Config = connection
+        .parse()
+        .map_err(|_| io::Error::other("invalid PostgreSQL connection settings"))?;
+    if !uses_unix_sockets(&config) {
+        return Err(io::Error::other(
+            "PostgreSQL index requires an explicit Unix socket directory",
+        )
+        .into());
+    }
+    let client = config.connect(NoTls).map_err(|_| {
+        io::Error::other("could not connect to PostgreSQL through the local socket")
+    })?;
+    Ok(client)
+}
+
+fn migrate_postgres(client: &mut Client) -> Result<(), Box<dyn Error>> {
+    let mut transaction = client.transaction()?;
+    transaction.batch_execute("SET LOCAL search_path = pg_catalog")?;
+    transaction.query_one(
+        "SELECT pg_catalog.pg_advisory_xact_lock($1)",
+        &[&POSTGRES_MIGRATION_LOCK],
+    )?;
+
+    let exists: bool = transaction
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'cidx_rust')",
+            &[],
+        )?
+        .try_get(0)?;
+    if !exists {
+        transaction.batch_execute(POSTGRES_METADATA_MIGRATION)?;
+    }
+    let metadata = transaction
+        .query_one(
+            "SELECT format_id, schema_version FROM cidx_rust.index_metadata WHERE singleton",
+            &[],
+        )
+        .map_err(|_| io::Error::other("invalid cidx PostgreSQL index metadata"))?;
+    let format_id: &str = metadata.try_get(0)?;
+    if format_id != POSTGRES_FORMAT_ID {
+        return Err(io::Error::other("PostgreSQL schema does not belong to cidx").into());
+    }
+    let version: i32 = metadata.try_get(1)?;
+    if version == 1 {
+        transaction
+            .batch_execute(POSTGRES_EMBEDDINGS_MIGRATION)
+            .map_err(|error| {
+                let message = error
+                    .as_db_error()
+                    .map_or("migration failed", |db| db.message());
+                io::Error::other(format!(
+                    "could not migrate the PostgreSQL index to embeddings: {message}"
+                ))
+            })?;
+    } else {
+        check_version("PostgreSQL", version)?;
+    }
+    transaction
+        .prepare(
+            "SELECT r.backend, r.fingerprint, r.dimensions, e.kind, e.key,
+                    e.ordinal, e.title, e.start_line, e.end_line, e.embedding
+             FROM cidx_rust.repositories r JOIN cidx_rust.embeddings e ON e.root = r.root LIMIT 0",
+        )
+        .map_err(|_| io::Error::other("incomplete PostgreSQL snapshot schema"))?;
+    transaction.commit()?;
+    Ok(())
+}
+
+pub(super) fn init_postgres(connection: &str) -> Result<InitReport, Box<dyn Error>> {
+    migrate_postgres(&mut connect_postgres(connection)?)?;
+    Ok(InitReport {
+        backend: "postgres",
+        schema_version: SCHEMA_VERSION,
+    })
+}
+
+#[cfg(any(feature = "inference", test))]
+pub(super) fn write_sqlite(
+    path: &Path,
+    root: &str,
+    identity: &IndexIdentity,
+    rows: &[IndexedEmbedding],
+    validate_root: impl FnOnce() -> io::Result<()>,
+) -> Result<(), Box<dyn Error>> {
+    let dimensions = identity.validate(rows)?;
+    let mut connection = open_sqlite(path)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    migrate_sqlite(&transaction)?;
+    transaction.execute(
+        "INSERT INTO repositories (root, backend, fingerprint, dimensions)
+         VALUES (?1, ?2, ?3, ?4) ON CONFLICT (root) DO NOTHING",
+        rusqlite::params![root, identity.backend, identity.fingerprint, dimensions],
+    )?;
+    let (backend, fingerprint, width): (String, String, i32) = transaction.query_row(
+        "SELECT backend, fingerprint, dimensions FROM repositories WHERE root = ?1",
+        [root],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    identity.require_match((&backend, &fingerprint, width), dimensions)?;
+    transaction.execute("DELETE FROM embeddings WHERE root = ?1", [root])?;
+    {
+        let mut insert = transaction.prepare(
+            "INSERT INTO embeddings
+             (root, kind, key, ordinal, title, start_line, end_line, embedding)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )?;
+        for row in rows {
+            let bytes: Vec<u8> = row
+                .embedding
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect();
+            insert.execute(rusqlite::params![
+                root,
+                row.kind,
+                row.key,
+                i64::try_from(row.ordinal)?,
+                row.title,
+                row.start_line.map(i64::try_from).transpose()?,
+                row.end_line.map(i64::try_from).transpose()?,
+                bytes,
+            ])?;
+        }
+    }
+    validate_root()?;
+    transaction.commit()?;
+    Ok(())
+}
+
+#[cfg(feature = "inference")]
+pub(super) fn write_postgres(
+    connection: &str,
+    root: &str,
+    identity: &IndexIdentity,
+    rows: &[IndexedEmbedding],
+    validate_root: impl FnOnce() -> io::Result<()>,
+) -> Result<(), Box<dyn Error>> {
+    let dimensions = identity.validate(rows)?;
+    let mut client = connect_postgres(connection)?;
+    migrate_postgres(&mut client)?;
+    let mut transaction = client.transaction()?;
+    transaction.batch_execute("SET LOCAL search_path = pg_catalog")?;
+    transaction.execute(
+        "INSERT INTO cidx_rust.repositories (root, backend, fingerprint, dimensions)
+         VALUES ($1, $2, $3, $4) ON CONFLICT (root) DO NOTHING",
+        &[&root, &identity.backend, &identity.fingerprint, &dimensions],
+    )?;
+    // Serialize identity checks and snapshot replacement for the same root.
+    let stored = transaction.query_one(
+        "SELECT backend, fingerprint, dimensions FROM cidx_rust.repositories
+         WHERE root = $1 FOR UPDATE",
+        &[&root],
+    )?;
+    identity.require_match(
+        (stored.try_get(0)?, stored.try_get(1)?, stored.try_get(2)?),
+        dimensions,
+    )?;
+    transaction.execute("DELETE FROM cidx_rust.embeddings WHERE root = $1", &[&root])?;
+    let insert = transaction.prepare(
+        "INSERT INTO cidx_rust.embeddings
+         (root, kind, key, ordinal, title, start_line, end_line, embedding)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::text::public.vector)",
+    )?;
+    for row in rows {
+        let components: Vec<_> = row.embedding.iter().map(f32::to_string).collect();
+        let vector = format!("[{}]", components.join(","));
+        transaction.execute(
+            &insert,
+            &[
+                &root,
+                &row.kind,
+                &row.key,
+                &i64::try_from(row.ordinal)?,
+                &row.title,
+                &row.start_line.map(i64::try_from).transpose()?,
+                &row.end_line.map(i64::try_from).transpose()?,
+                &vector,
+            ],
+        )?;
+    }
+    validate_root()?;
+    transaction.commit()?;
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn resolves_parent_aliases_but_refuses_a_final_symlink() {
+        let scratch = tempfile::tempdir().unwrap();
+        let physical = scratch.path().join("physical");
+        let alias = scratch.path().join("alias");
+        fs::create_dir(&physical).unwrap();
+        symlink(&physical, &alias).unwrap();
+
+        init_sqlite(&alias.join("index.db")).unwrap();
+        assert!(physical.join("index.db").is_file());
+
+        symlink("index.db", alias.join("link.db")).unwrap();
+        assert!(init_sqlite(&alias.join("link.db")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn upgrades_metadata_and_preserves_snapshots_after_rejected_updates() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("index.db");
+        let connection = Connection::open(&path).unwrap();
+        connection.execute_batch(SQLITE_METADATA_MIGRATION).unwrap();
+        drop(connection);
+
+        let mut identity = IndexIdentity {
+            backend: "fixture".into(),
+            fingerprint: "first".into(),
+            dimensions: 2,
+        };
+        let row = |title: &str, embedding| IndexedEmbedding {
+            kind: "chunk",
+            key: "src/main.rs".into(),
+            ordinal: 0,
+            title: title.into(),
+            start_line: Some(1),
+            end_line: Some(2),
+            embedding,
+        };
+        let root = "/fixture";
+        write_sqlite(
+            &path,
+            root,
+            &identity,
+            &[row("first", vec![0.5, -1.0])],
+            || Ok(()),
+        )
+        .unwrap();
+        identity.fingerprint = "second".into();
+        assert!(write_sqlite(&path, root, &identity, &[], || Ok(())).is_err());
+        identity.fingerprint = "first".into();
+        assert!(
+            write_sqlite(
+                &path,
+                root,
+                &identity,
+                &[row("bad", vec![f32::NAN, 0.0])],
+                || Ok(())
+            )
+            .is_err()
+        );
+        assert!(
+            write_sqlite(
+                &path,
+                root,
+                &identity,
+                &[row("stale", vec![1.0, 0.0])],
+                || {
+                    Err(io::Error::other(
+                        "repository directory changed during the scan",
+                    ))
+                }
+            )
+            .is_err()
+        );
+        let duplicate_key = [row("second", vec![1.0, 0.0]), row("third", vec![0.0, 1.0])];
+        assert!(write_sqlite(&path, root, &identity, &duplicate_key, || Ok(())).is_err());
+
+        let connection = Connection::open(&path).unwrap();
+        let embedding: (String, Vec<u8>) = connection
+            .query_row("SELECT title, embedding FROM embeddings", [], |result| {
+                Ok((result.get(0)?, result.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(
+            embedding,
+            (
+                "first".into(),
+                [0.5_f32.to_le_bytes(), (-1.0_f32).to_le_bytes()].concat()
+            )
+        );
+        let version: i32 = connection
+            .pragma_query_value(None, "user_version", |result| result.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+
+        write_sqlite(
+            &path,
+            root,
+            &identity,
+            &[row("second", vec![1.0, 0.0])],
+            || Ok(()),
+        )
+        .unwrap();
+        let title: String = connection
+            .query_row("SELECT title FROM embeddings", [], |result| result.get(0))
+            .unwrap();
+        assert_eq!(title, "second");
+    }
+}

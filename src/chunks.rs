@@ -2,26 +2,49 @@ use std::error::Error;
 use std::io;
 use std::ops::Range;
 
+use gemlet::{FullTokenizer, Input};
 use serde::Serialize;
 use tree_sitter::{Node, Parser};
 
 #[derive(Serialize)]
 pub(super) struct ChunkReport {
-    has_syntax_errors: bool,
-    chunks: Vec<Chunk>,
+    pub(super) has_syntax_errors: bool,
+    pub(super) chunks: Vec<Chunk>,
+}
+
+impl ChunkReport {
+    pub(super) fn totals(&self) -> (usize, usize) {
+        (
+            self.chunks.len(),
+            self.chunks.iter().map(|chunk| chunk.tokens).sum(),
+        )
+    }
+}
+
+pub(super) fn with_tokenizer(
+    source: &str,
+    max_tokens: usize,
+    tokenizer: &FullTokenizer,
+) -> Result<ChunkReport, Box<dyn Error>> {
+    extract(source, max_tokens, |title, text| {
+        tokenizer.token_count(Input::Document {
+            text,
+            title: Some(title),
+        })
+    })
 }
 
 #[derive(Serialize)]
-struct Chunk {
+pub(super) struct Chunk {
     name: String,
     kind: Kind,
-    document_title: String,
+    pub(super) document_title: String,
     declaration_has_syntax_errors: bool,
     declaration_start_byte: usize,
-    start_byte: usize,
-    end_byte: usize,
-    start_line: usize,
-    end_line: usize,
+    pub(super) start_byte: usize,
+    pub(super) end_byte: usize,
+    pub(super) start_line: usize,
+    pub(super) end_line: usize,
     tokens: usize,
 }
 

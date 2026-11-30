@@ -1,6 +1,10 @@
 mod chunks;
 mod commits;
+mod index_input;
+#[cfg(feature = "inference")]
+mod model;
 mod secrets;
+mod storage;
 mod walker;
 
 use std::error::Error;
@@ -9,8 +13,8 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
-use gemlet::{FullTokenizer, Input};
+use clap::{Args, Parser, Subcommand};
+use gemlet::FullTokenizer;
 use serde::Serialize;
 
 #[derive(Parser)]
@@ -25,15 +29,33 @@ enum Command {
     /// Split Rust declarations into model-sized document chunks.
     Chunks {
         path: PathBuf,
-        /// Use a standalone EmbeddingGemma 2 tokenizer JSON.
-        #[arg(long, conflicts_with = "model_dir")]
-        tokenizer: Option<PathBuf>,
-        /// Locate the tokenizer in an Ollama store or Hugging Face snapshot.
+        #[command(flatten)]
+        tokenizer: TokenizerOptions,
+    },
+    /// Initialize a Rust index database.
+    Init {
+        /// Local SQLite database path (default: .cidx-rust.db).
+        #[arg(long, conflicts_with = "postgres")]
+        db: Option<PathBuf>,
+        /// Use the local PostgreSQL socket configured in CIDX_DATABASE_URL.
         #[arg(long)]
-        model_dir: Option<PathBuf>,
-        /// Token budget per chunk, including the document prompt.
-        #[arg(long, default_value_t = FullTokenizer::MAX_TOKENS as u16, value_parser = clap::value_parser!(u16).range(1..=FullTokenizer::MAX_TOKENS as i64))]
-        max_tokens: u16,
+        postgres: bool,
+    },
+    /// Embed eligible repository sources and recent commit subjects.
+    Index {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Analyze index inputs locally.
+        #[arg(long)]
+        dry_run: bool,
+        /// Local SQLite index path (default: .cidx-rust.db under the selected directory).
+        #[arg(long, conflicts_with_all = ["postgres", "dry_run"])]
+        db: Option<PathBuf>,
+        /// Use the local PostgreSQL socket configured in CIDX_DATABASE_URL.
+        #[arg(long, conflicts_with = "dry_run")]
+        postgres: bool,
+        #[command(flatten)]
+        tokenizer: TokenizerOptions,
     },
     /// Inspect Rust files eligible for repository indexing.
     Scan {
@@ -49,6 +71,28 @@ enum Command {
     },
 }
 
+#[derive(Args)]
+struct TokenizerOptions {
+    /// Use a standalone EmbeddingGemma 2 tokenizer JSON.
+    #[arg(long, conflicts_with = "model_dir")]
+    tokenizer: Option<PathBuf>,
+    /// Locate the tokenizer in an Ollama store or Hugging Face snapshot.
+    #[arg(long)]
+    model_dir: Option<PathBuf>,
+    /// Token budget per chunk, including the document prompt.
+    #[arg(long, default_value_t = FullTokenizer::MAX_TOKENS as u16, value_parser = clap::value_parser!(u16).range(1..=FullTokenizer::MAX_TOKENS as i64))]
+    max_tokens: u16,
+}
+
+impl TokenizerOptions {
+    fn load(&self) -> gemlet::Result<FullTokenizer> {
+        match &self.tokenizer {
+            Some(path) => FullTokenizer::from_file(path),
+            None => FullTokenizer::load(self.model_dir.as_deref()),
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct ChunkOutput<'a> {
     tokenizer_sha256: &'a str,
@@ -58,12 +102,7 @@ struct ChunkOutput<'a> {
 
 fn run() -> Result<(), Box<dyn Error>> {
     match Cli::parse().command {
-        Command::Chunks {
-            path,
-            tokenizer,
-            model_dir,
-            max_tokens,
-        } => {
+        Command::Chunks { path, tokenizer } => {
             if path.extension() != Some(OsStr::new("rs")) {
                 return Err(io::Error::other("chunks requires a .rs source file").into());
             }
@@ -73,25 +112,88 @@ fn run() -> Result<(), Box<dyn Error>> {
                     format!("could not read {}: {err}", path.display()),
                 )
             })?;
-            let tokenizer = match tokenizer {
-                Some(path) => FullTokenizer::from_file(&path)?,
-                None => FullTokenizer::load(model_dir.as_deref())?,
-            };
-            let report = chunks::extract(&source, usize::from(max_tokens), |title, text| {
-                tokenizer.token_count(Input::Document {
-                    text,
-                    title: Some(title),
-                })
-            })?;
+            let max_tokens = usize::from(tokenizer.max_tokens);
+            let tokenizer = tokenizer.load()?;
+            let report = chunks::with_tokenizer(&source, max_tokens, &tokenizer)?;
             let output = ChunkOutput {
                 tokenizer_sha256: tokenizer.fingerprint(),
                 report,
             };
             write_report(&output)
         }
+        Command::Init { db, postgres } => {
+            let report = if postgres {
+                let connection = std::env::var("CIDX_DATABASE_URL")
+                    .map_err(|_| io::Error::other("--postgres requires CIDX_DATABASE_URL"))?;
+                storage::init_postgres(&connection)?
+            } else {
+                let db = db.unwrap_or_else(|| PathBuf::from(".cidx-rust.db"));
+                storage::init_sqlite(&db)?
+            };
+            write_report(&report)
+        }
+        Command::Index {
+            path,
+            dry_run,
+            db,
+            postgres,
+            tokenizer,
+        } => {
+            let max_tokens = usize::from(tokenizer.max_tokens);
+            if dry_run {
+                let tokenizer = tokenizer.load()?;
+                return write_report(&index_input::preview(&path, &tokenizer, max_tokens)?);
+            }
+            write_index(path, db, postgres, tokenizer)
+        }
         Command::Commits { path, limit } => write_report(&commits::recent(&path, limit as usize)?),
         Command::Scan { path } => write_report(&walker::scan(&path)?),
     }
+}
+
+#[cfg(feature = "inference")]
+fn write_index(
+    path: PathBuf,
+    db: Option<PathBuf>,
+    postgres: bool,
+    tokenizer: TokenizerOptions,
+) -> Result<(), Box<dyn Error>> {
+    if tokenizer.tokenizer.is_some() {
+        return Err(io::Error::other(
+            "--tokenizer is available for --dry-run; indexing uses the model's tokenizer",
+        )
+        .into());
+    }
+    let root = walker::ScanRoot::open(&path)?;
+    let db = db.unwrap_or_else(|| root.path().join(".cidx-rust.db"));
+    let connection;
+    let target = if postgres {
+        connection = std::env::var("CIDX_DATABASE_URL")
+            .map_err(|_| io::Error::other("--postgres requires CIDX_DATABASE_URL"))?;
+        index_input::IndexTarget::Postgres(&connection)
+    } else {
+        index_input::IndexTarget::Sqlite(&db)
+    };
+    let report = index_input::persist(
+        &root,
+        tokenizer.model_dir.as_deref(),
+        usize::from(tokenizer.max_tokens),
+        target,
+    )?;
+    write_report(&report)
+}
+
+#[cfg(not(feature = "inference"))]
+fn write_index(
+    _: PathBuf,
+    _: Option<PathBuf>,
+    _: bool,
+    _: TokenizerOptions,
+) -> Result<(), Box<dyn Error>> {
+    Err(
+        io::Error::other("writing embeddings requires a build with --features mlx or inference")
+            .into(),
+    )
 }
 
 fn write_report(report: &impl Serialize) -> Result<(), Box<dyn Error>> {
