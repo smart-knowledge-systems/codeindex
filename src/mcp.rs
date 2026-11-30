@@ -541,7 +541,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Generate AGENTS.md Markdown with one section per indexed directory, shallowest first, from the deterministic directory summaries the index stores: file counts by extension, subdirectories, declared names and Markdown section titles. Returns {markdown, directories, total, truncated} and writes nothing. Same operation as cidx intent.",
+        description = "Generate AGENTS.md Markdown with one section per indexed directory, shallowest first, from the deterministic directory summaries the index stores: file counts by extension, subdirectories, declared names and Markdown section titles. Returns {markdown, directories, total, truncated} without writing a file. Returns complete sections up to the requested limit and a 128 KiB Markdown JSON budget.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn intent(&self, Parameters(args): Parameters<IntentParameters>) -> CallToolResult {
@@ -733,7 +733,14 @@ fn run(
             .ensure_current()
             .map_err(Into::into)
             .and_then(|()| storage::read_summaries(location.target(), &location.key))
-            .and_then(|stored| json(crate::intent::intent(&stored, limit))),
+            .and_then(|stored| {
+                const MAX_INTENT_MARKDOWN_JSON_BYTES: usize = 128 * 1024;
+                json(crate::intent::render_intent(
+                    &stored,
+                    limit,
+                    Some(MAX_INTENT_MARKDOWN_JSON_BYTES),
+                ))
+            }),
         Work::Drift(path, threshold) => scope
             .ensure_current()
             .map_err(Into::into)

@@ -304,10 +304,16 @@ impl ScanRoot {
             (Some(parent), Some(name)) => (parent, name),
             _ => return Err(io::Error::other("expected a file path")),
         };
-        if parent.as_os_str().is_empty() {
-            return open_regular(&self.dir, name);
-        }
-        open_regular(&self.dir.open_dir(parent)?, name)
+        use std::path::Component;
+
+        let directory =
+            parent
+                .components()
+                .try_fold(self.dir.try_clone()?, |dir, part| match part {
+                    Component::Normal(part) => dir.open_dir_nofollow(part),
+                    _ => Err(io::Error::other("expected a repository-relative file path")),
+                })?;
+        open_regular(&directory, name)
     }
 
     pub(super) fn visit(

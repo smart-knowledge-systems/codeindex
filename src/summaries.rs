@@ -75,18 +75,21 @@ fn names_by_file(chunks: &[NamedChunk]) -> BTreeMap<&str, (Vec<String>, Vec<Stri
     let mut ordered: Vec<&NamedChunk> = chunks.iter().collect();
     ordered.sort_by(|a, b| (&a.path, a.ordinal).cmp(&(&b.path, b.ordinal)));
     let mut files: BTreeMap<&str, (Vec<String>, Vec<String>)> = BTreeMap::new();
+    let mut seen = BTreeSet::new();
     for chunk in ordered {
-        let name = file_name(&chunk.path);
-        let (declarations, sections) = files.entry(chunk.path.as_str()).or_default();
-        let (list, raw) = match &chunk.symbol {
-            Some(symbol) => (declarations, symbol.as_str()),
+        let path = chunk.path.as_str();
+        let name = file_name(path);
+        let (section, raw) = match &chunk.symbol {
+            Some(symbol) => (false, symbol.as_str()),
             None if is_markdown(name) && !chunk.title.is_empty() && chunk.title != name => {
-                (sections, chunk.title.as_str())
+                (true, chunk.title.as_str())
             }
             None => continue,
         };
         let cleaned = clean(raw, MAX_NAME_BYTES);
-        if !cleaned.is_empty() && !list.contains(&cleaned) {
+        if !cleaned.is_empty() && seen.insert((path, section, cleaned.clone())) {
+            let (declarations, sections) = files.entry(path).or_default();
+            let list = if section { sections } else { declarations };
             list.push(cleaned);
         }
     }
@@ -129,7 +132,14 @@ fn bounded_list(label: &str, items: &[String], separator: &str, budget: usize) -
         listed += 1;
     }
     match (listed, items.len() - listed) {
-        (0, total) => format!(" {label}: {total} names."),
+        (0, total) => {
+            let count = format!(" {label}: {total} names.");
+            if count.len() <= budget {
+                count
+            } else {
+                String::new()
+            }
+        }
         (_, 0) => text + ".",
         (_, omitted) => format!("{text} and {omitted} more."),
     }
@@ -303,6 +313,16 @@ mod tests {
         );
         assert_eq!(summaries["src/deep"], "1 file (py 1).");
         assert_eq!(build(&stored, &chunks), summaries, "summaries are stable");
+    }
+
+    #[test]
+    fn bounded_list_omits_count_when_it_cannot_fit() {
+        let names = ["long_name".to_owned()];
+        assert_eq!(bounded_list("Declares", &names, ", ", 0), "");
+        assert_eq!(
+            bounded_list("Declares", &names, ", ", 19),
+            " Declares: 1 names."
+        );
     }
 
     #[test]
