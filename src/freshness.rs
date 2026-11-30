@@ -1,6 +1,5 @@
 //! Compares stored file state with the working tree.
 
-#[cfg(any(feature = "inference", test))]
 use std::path::{Component, Path};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -201,7 +200,6 @@ pub(crate) fn account(
     }
 }
 
-#[cfg(any(feature = "inference", test))]
 /// Normalizes a repository-relative path to the walker's slash-separated form.
 pub(crate) fn normalize_path(path: &str) -> Result<String, String> {
     let invalid = || {

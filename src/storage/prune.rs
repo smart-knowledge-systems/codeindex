@@ -50,13 +50,18 @@ pub(crate) struct PruneReport {
     pub(crate) unreachable: Vec<String>,
     pub(crate) embeddings: u64,
     pub(crate) files: u64,
+    pub(crate) edges: u64,
     /// SQLite keyword rows. PostgreSQL keeps keyword terms on the embedding rows.
     pub(crate) keyword_rows: u64,
 }
 
 impl PruneReport {
     pub(crate) fn is_clean(&self) -> bool {
-        self.roots.is_empty() && self.embeddings == 0 && self.files == 0 && self.keyword_rows == 0
+        self.roots.is_empty()
+            && self.embeddings == 0
+            && self.files == 0
+            && self.edges == 0
+            && self.keyword_rows == 0
     }
 }
 
@@ -87,8 +92,9 @@ fn require_current(backend: &str, version: i32) -> io::Result<()> {
 }
 
 /// Removes the scoped roots whose directory is missing, then the scoped rows that no stored
-/// parent explains: chunks of a covered root without file state, and rows of roots that are gone.
-/// With `dry_run` the same deletions run and roll back, so the counts match a real prune.
+/// parent explains: chunks and graph edges of a root without file state, and rows of roots that
+/// are gone. With `dry_run` the same deletions run and roll back, so the counts match a real
+/// prune.
 pub(crate) fn prune(
     target: Target<'_>,
     scope: PruneScope<'_>,
@@ -163,6 +169,14 @@ fn prune_sqlite(
              AND root NOT IN (SELECT root FROM repositories))",
         [all],
     )?;
+    let edges = transaction.execute(
+        "DELETE FROM edges WHERE root IN (SELECT root FROM temp.dead_roots)
+         OR ((?1 OR root IN (SELECT root FROM temp.scope_roots))
+             AND NOT EXISTS (
+                 SELECT 1 FROM files f WHERE f.root = edges.root AND f.path = edges.from_path
+             ))",
+        [all],
+    )?;
     let files = transaction.execute(
         "DELETE FROM files WHERE root IN (SELECT root FROM temp.dead_roots)
          OR ((?1 OR root IN (SELECT root FROM temp.scope_roots))
@@ -198,6 +212,7 @@ fn prune_sqlite(
         unreachable,
         embeddings: embeddings as u64,
         files: files as u64,
+        edges: edges as u64,
         keyword_rows: keyword_rows as u64,
     })
 }
@@ -253,6 +268,13 @@ fn prune_postgres(
              AND root NOT IN (SELECT root FROM cidx_rust.repositories))",
         &[&all, &scoped, &dead],
     )?;
+    let edges = transaction.execute(
+        "DELETE FROM cidx_rust.edges g WHERE g.root = ANY($3)
+         OR (($1 OR g.root = ANY($2)) AND NOT EXISTS (
+             SELECT 1 FROM cidx_rust.files f WHERE f.root = g.root AND f.path = g.from_path
+         ))",
+        &[&all, &scoped, &dead],
+    )?;
     let files = transaction.execute(
         "DELETE FROM cidx_rust.files WHERE root = ANY($3)
          OR (($1 OR root = ANY($2))
@@ -275,6 +297,7 @@ fn prune_postgres(
         unreachable,
         embeddings,
         files,
+        edges,
         keyword_rows: 0,
     })
 }

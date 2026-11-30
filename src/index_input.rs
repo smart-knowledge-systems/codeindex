@@ -19,7 +19,7 @@ use std::{error::Error, io, path::Path};
 use gemlet::FullTokenizer;
 use serde::Serialize;
 
-use crate::{chunks, commits, walker};
+use crate::{chunks, commits, graph, walker};
 
 const RECENT_COMMITS: usize = 20;
 
@@ -32,6 +32,8 @@ pub(super) struct IndexPreview<'a> {
     chunks: usize,
     document_tokens: usize,
     commit_subjects: usize,
+    /// Edges the index would store, resolved against the scanned files.
+    edges: crate::storage::EdgeCounts,
 }
 
 pub(super) fn preview<'a>(
@@ -44,10 +46,21 @@ pub(super) fn preview<'a>(
     let mut files_with_syntax_errors = 0;
     let mut chunks = 0;
     let mut document_tokens = 0;
+    let mut files = std::collections::BTreeSet::new();
+    let mut declarations = Vec::new();
+    let mut references = Vec::new();
     let sources = root.visit(|path, source| {
         let report = chunks::with_tokenizer(Path::new(path), source, max_tokens, tokenizer)
             .map_err(|error| io::Error::other(format!("could not chunk {path}: {error}")))?;
         let (count, tokens) = report.totals();
+        files.insert(path.to_owned());
+        declarations.extend(
+            report
+                .chunks
+                .iter()
+                .filter_map(|chunk| Some((path.to_owned(), chunk.symbol()?.to_owned()))),
+        );
+        references.push((path.to_owned(), report.references));
         files_with_chunks += usize::from(count > 0);
         files_with_syntax_errors += usize::from(report.has_syntax_errors);
         chunks += count;
@@ -55,6 +68,7 @@ pub(super) fn preview<'a>(
         Ok(())
     })?;
     let commit_subjects = commits::recent_pinned(&root, RECENT_COMMITS)?.len();
+    let edges = graph::resolve(&files, &graph::Declarations::new(declarations), &references);
     Ok(IndexPreview {
         tokenizer_sha256: tokenizer.fingerprint(),
         sources,
@@ -63,5 +77,6 @@ pub(super) fn preview<'a>(
         chunks,
         document_tokens,
         commit_subjects,
+        edges: crate::storage::EdgeCounts::from_edges(&edges),
     })
 }

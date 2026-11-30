@@ -1,4 +1,4 @@
-use std::{error::Error, io, path::Path};
+use std::{collections::HashMap, error::Error, io, path::Path};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, auto_extension::RawAutoExtension, ffi};
 
@@ -150,6 +150,8 @@ pub(crate) trait SnapshotReader {
     /// Files whose current content was first indexed at or after `since`, in Unix milliseconds,
     /// newest first.
     fn changed_files(&mut self, since: i64) -> Result<Vec<(String, i64)>, Box<dyn Error>>;
+    /// Graph ranks of the given files that have one. Empty before schema 5.
+    fn graph_ranks(&mut self, paths: &[&str]) -> Result<HashMap<String, f64>, Box<dyn Error>>;
 }
 
 struct Row {
@@ -188,6 +190,7 @@ impl Row {
             cosine,
             keyword,
             symbol: symbol.map(str::to_owned),
+            graph: 0.0,
         })
     }
 }
@@ -238,6 +241,8 @@ fn validate_query(identity: &IndexIdentity, query: &[f32]) -> Result<i32, Box<dy
 const LEXICAL_SCHEMA_VERSION: i32 = 3;
 /// The first schema that records file state.
 const FILE_STATE_SCHEMA_VERSION: i32 = 4;
+/// The schema that added file graph ranks.
+const GRAPH_SCHEMA_VERSION: i32 = 5;
 
 fn check_search_version(backend: &str, version: i32) -> Result<(), Box<dyn Error>> {
     if (1..LEXICAL_SCHEMA_VERSION).contains(&version) {
@@ -312,6 +317,7 @@ struct SqliteReader<'a> {
     root: &'a str,
     identity: &'a IndexIdentity,
     covered: bool,
+    ranked: bool,
 }
 
 fn sqlite_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
@@ -423,6 +429,25 @@ impl SnapshotReader for SqliteReader<'_> {
             })?
             .collect::<Result<_, _>>()?)
     }
+
+    fn graph_ranks(&mut self, paths: &[&str]) -> Result<HashMap<String, f64>, Box<dyn Error>> {
+        if !self.ranked {
+            return Ok(HashMap::new());
+        }
+        let mut statement = self.transaction.prepare_cached(
+            "SELECT graph_rank FROM files WHERE root = ?1 AND path = ?2 AND graph_rank IS NOT NULL",
+        )?;
+        let mut ranks = HashMap::new();
+        for path in paths {
+            if let Some(rank) = statement
+                .query_row(rusqlite::params![self.root, path], |row| row.get(0))
+                .optional()?
+            {
+                ranks.insert((*path).to_owned(), rank);
+            }
+        }
+        Ok(ranks)
+    }
 }
 
 /// Runs `read` against one consistent SQLite snapshot of `root`.
@@ -473,6 +498,7 @@ pub(crate) fn read_sqlite<T>(
         root,
         identity,
         covered,
+        ranked: version >= GRAPH_SCHEMA_VERSION,
     };
     read(&mut reader)
 }
@@ -483,6 +509,7 @@ struct PostgresReader<'a, 'client> {
     root: &'a str,
     identity: &'a IndexIdentity,
     covered: bool,
+    ranked: bool,
 }
 
 #[cfg(any(feature = "inference", test))]
@@ -603,6 +630,21 @@ impl SnapshotReader for PostgresReader<'_, '_> {
             .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
             .collect()
     }
+
+    fn graph_ranks(&mut self, paths: &[&str]) -> Result<HashMap<String, f64>, Box<dyn Error>> {
+        if !self.ranked {
+            return Ok(HashMap::new());
+        }
+        self.transaction
+            .query(
+                "SELECT path, graph_rank FROM cidx_rust.files
+                 WHERE root = $1 AND path = ANY($2) AND graph_rank IS NOT NULL",
+                &[&self.root, &paths],
+            )?
+            .iter()
+            .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+            .collect()
+    }
 }
 
 /// Runs `read` against one repeatable-read PostgreSQL snapshot of `root`.
@@ -664,6 +706,7 @@ pub(crate) fn read_postgres<T>(
         root,
         identity,
         covered: stored.try_get(4)?,
+        ranked: version >= GRAPH_SCHEMA_VERSION,
     };
     read(&mut reader)
 }
@@ -850,6 +893,76 @@ mod tests {
         );
     }
 
+    const RANKED_ROOT: &str = "/ranked";
+
+    /// A snapshot where `app.ts` imports `store.ts`, so only `store.ts` has a graph rank.
+    fn ranked_write() -> crate::storage::WriteSet {
+        use crate::graph::{EdgeKind, Reference};
+        let mut write = full_write(vec![
+            // A third file keeps store.ts below the share of referrers that ubiquity damping
+            // zeroes.
+            chunk(
+                "src/other.ts",
+                0,
+                (1, 1),
+                Some("other"),
+                "fn other() {}",
+                [0.0, 1.0],
+            ),
+            chunk(
+                "src/app.ts",
+                0,
+                (1, 1),
+                Some("run"),
+                "fn run() {}",
+                [1.0, 0.0],
+            ),
+            chunk(
+                "src/store.ts",
+                0,
+                (1, 1),
+                Some("save"),
+                "fn save() {}",
+                [1.0, 0.0],
+            ),
+        ]);
+        write.references = vec![(
+            "src/app.ts".into(),
+            vec![Reference {
+                kind: EdgeKind::Import,
+                from_symbol: None,
+                line: 1,
+                target: "./store".into(),
+                qualifier: Some("store".into()),
+            }],
+        )];
+        write
+    }
+
+    /// The stored graph rank reaches the fused score and its explanation as a small bonus.
+    fn check_graph_component(
+        search: impl Fn(&str, &SearchOptions) -> Result<SearchReport, Box<dyn Error>>,
+    ) {
+        let options = SearchOptions {
+            explain: true,
+            ..SearchOptions::default()
+        };
+        let report = search("persist records", &options).unwrap();
+        assert_eq!(paths(&report)[..2], ["src/store.ts", "src/app.ts"]);
+        let components: Vec<_> = report
+            .hits
+            .iter()
+            .map(|hit| hit.explain.as_ref().unwrap())
+            .collect();
+        assert_eq!(components[0].graph, Some(1.0));
+        assert_eq!(components[1].graph, Some(0.0));
+        let bonus = report.hits[0].score - report.hits[1].score;
+        assert!(
+            (bonus - crate::ranking::GRAPH_WEIGHT).abs() < 1e-6,
+            "{bonus}"
+        );
+    }
+
     /// `full_write` indexes every file at 1000 ms.
     fn check_changed_since(
         search: impl Fn(&str, &SearchOptions) -> Result<SearchReport, Box<dyn Error>>,
@@ -995,6 +1108,21 @@ mod tests {
         let files = read_sqlite(&path, ROOT, &model, |reader| reader.indexed_files());
         assert_eq!(sorted(files.unwrap()), INDEXED_FILES);
         check_ranking(|query, options| sqlite_search(&path, &model, query, options));
+        write_sqlite(
+            &path,
+            RANKED_ROOT,
+            &model,
+            ModelPolicy::RequireMatch,
+            &ranked_write(),
+            || Ok(()),
+        )
+        .unwrap();
+        check_graph_component(|query, options| {
+            let filter = options.validate()?;
+            read_sqlite(&path, RANKED_ROOT, &model, |reader| {
+                run_query(reader, query, &QUERY, options, &filter)
+            })
+        });
         write_sqlite(
             &path,
             SAME_NAME_ROOT,
@@ -1220,6 +1348,21 @@ mod tests {
         check_ranking(search);
         write_postgres(
             &connection,
+            RANKED_ROOT,
+            &model,
+            ModelPolicy::RequireMatch,
+            &ranked_write(),
+            || Ok(()),
+        )
+        .unwrap();
+        check_graph_component(|query, options| {
+            let filter = options.validate()?;
+            read_postgres(&connection, RANKED_ROOT, &model, |reader| {
+                run_query(reader, query, &QUERY, options, &filter)
+            })
+        });
+        write_postgres(
+            &connection,
             SAME_NAME_ROOT,
             &model,
             ModelPolicy::RequireMatch,
@@ -1303,6 +1446,7 @@ mod tests {
                     .collect()
             },
         );
+        crate::storage::shared_checks::check_graph_writes(target);
         crate::storage::shared_checks::check_prune(target, || {
             let mut client = super::super::connect_postgres(&connection).unwrap();
             client

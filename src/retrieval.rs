@@ -248,15 +248,30 @@ pub(crate) fn run_query(
         None => filter,
     };
     let plan = lexical::plan(query);
-    let candidates = reader.candidates(&CandidateQuery {
+    let mut candidates = reader.candidates(&CandidateQuery {
         vector,
         plan: &plan,
         filter,
     })?;
-    let (ranked, below): (Vec<_>, Vec<_>) =
-        ranking::rank(candidates, plan.keyword_weight, &plan.symbols)
-            .into_iter()
-            .partition(|entry| entry.score >= options.min_score);
+    let files: std::collections::BTreeSet<&str> = candidates
+        .iter()
+        .filter(|candidate| candidate.kind == EntryKind::File)
+        .map(|candidate| candidate.key.as_str())
+        .collect();
+    let ranks = reader.graph_ranks(&files.into_iter().collect::<Vec<_>>())?;
+    for candidate in &mut candidates {
+        if candidate.kind == EntryKind::File {
+            candidate.graph = ranks.get(&candidate.key).copied().unwrap_or_default();
+        }
+    }
+    let (ranked, below): (Vec<_>, Vec<_>) = ranking::rank(
+        candidates,
+        plan.keyword_weight,
+        &plan.symbols,
+        ranking::GRAPH_WEIGHT,
+    )
+    .into_iter()
+    .partition(|entry| entry.score >= options.min_score);
     let limit = options.limit as usize;
     let truncated = ranked.len() > limit;
     let mut hits = Vec::with_capacity(limit.min(ranked.len()));
@@ -346,11 +361,18 @@ impl SearchReport {
             if let Some(components) = &hit.explain {
                 let _ = writeln!(
                     output,
-                    "  [explain] semantic={:.3} keyword={:.3} keyword_weight={:.3} exact_symbol={}{}",
+                    "  [explain] semantic={:.3} keyword={:.3} keyword_weight={:.3} exact_symbol={}{}{}",
                     components.semantic,
                     components.keyword,
                     components.keyword_weight,
                     components.exact_symbol,
+                    components
+                        .graph
+                        .zip(components.graph_weight)
+                        .map(|(graph, weight)| format!(
+                            " graph={graph:.3} graph_weight={weight:.3}"
+                        ))
+                        .unwrap_or_default(),
                     components
                         .commit_weight
                         .map(|weight| format!(" commit_weight={weight:.3}"))

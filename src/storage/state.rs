@@ -48,6 +48,9 @@ pub(crate) struct StoredFile {
 pub(crate) struct SnapshotState {
     pub(crate) identity: StoredIdentity,
     pub(crate) lexical: bool,
+    /// Every file's references are stored as edges.
+    pub(crate) graph: bool,
+    pub(crate) edges: super::EdgeCounts,
     pub(crate) coverage: Option<StoredCoverage>,
     pub(crate) chunks: u64,
     /// Distinct files with at least one stored chunk.
@@ -205,6 +208,23 @@ fn read_sqlite_state(
         .prepare("SELECT key FROM embeddings WHERE root = ?1 AND kind = 'commit' ORDER BY key")?
         .query_map([root], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
+    let (graph, edges) = if version >= 5 {
+        let graph = transaction.query_row(
+            "SELECT graph FROM repositories WHERE root = ?1",
+            [root],
+            |row| row.get(0),
+        )?;
+        let rows: Vec<(String, String, i64)> = transaction
+            .prepare(
+                "SELECT kind, resolution, count(*) FROM edges WHERE root = ?1
+                 GROUP BY kind, resolution",
+            )?
+            .query_map([root], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        (graph, super::EdgeCounts::from_rows(rows)?)
+    } else {
+        (false, super::EdgeCounts::default())
+    };
     let file_chunks: i64 = if version >= 4 {
         transaction.query_row(
             "SELECT coalesce(sum(chunks), 0) FROM files WHERE root = ?1",
@@ -238,6 +258,8 @@ fn read_sqlite_state(
             generation: repository.generation,
             identity: repository.identity,
             lexical: repository.lexical,
+            graph,
+            edges,
             chunks: u64::try_from(chunks)?,
             chunk_files: u64::try_from(chunk_files)?,
             file_chunks: u64::try_from(file_chunks)?,
@@ -335,6 +357,26 @@ fn read_postgres_state(connection: &str, root: &str) -> Result<Option<IndexState
         .iter()
         .map(|row| row.try_get(0))
         .collect::<Result<_, _>>()?;
+    let (graph, edges) = if version >= 5 {
+        let graph = transaction
+            .query_one(
+                "SELECT graph FROM cidx_rust.repositories WHERE root = $1",
+                &[&root],
+            )?
+            .try_get(0)?;
+        let rows: Vec<(String, String, i64)> = transaction
+            .query(
+                "SELECT kind, resolution, count(*) FROM cidx_rust.edges WHERE root = $1
+                 GROUP BY kind, resolution",
+                &[&root],
+            )?
+            .iter()
+            .map(|row| Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?)))
+            .collect::<Result<_, postgres::Error>>()?;
+        (graph, super::EdgeCounts::from_rows(rows)?)
+    } else {
+        (false, super::EdgeCounts::default())
+    };
     let file_chunks: i64 = if version >= 4 {
         transaction
             .query_one(
@@ -373,6 +415,8 @@ fn read_postgres_state(connection: &str, root: &str) -> Result<Option<IndexState
             generation: repository.generation,
             identity: repository.identity,
             lexical: repository.lexical,
+            graph,
+            edges,
             chunks: u64::try_from(counts.try_get::<_, i64>(0)?)?,
             chunk_files: u64::try_from(counts.try_get::<_, i64>(1)?)?,
             file_chunks: u64::try_from(file_chunks)?,

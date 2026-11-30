@@ -262,11 +262,17 @@ fn shares_search_option_validation_between_the_cli_and_both_mcp_tools() {
         [
             "batchSearch",
             "check",
+            "findCallers",
+            "findImplementors",
+            "getDependencies",
+            "getImporters",
             "health",
+            "impact",
             "reindexFiles",
             "search",
             "searchChanged",
-            "status"
+            "status",
+            "traceImportChain"
         ]
     );
     let search_tools = tools["tools"].as_array().unwrap().iter().filter(|tool| {
