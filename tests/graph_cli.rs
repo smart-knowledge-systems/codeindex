@@ -1,0 +1,455 @@
+use std::{
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+use serde_json::Value;
+
+/// Git variables that would point a command at another repository, such as a caller's hook.
+const GIT_LOCATION_VARIABLES: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+];
+
+fn command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    for name in GIT_LOCATION_VARIABLES {
+        command.env_remove(name);
+    }
+    command
+}
+
+fn git(root: &Path, args: &[&str]) {
+    let output = command("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn cidx(args: &[&str]) -> Output {
+    command(env!("CARGO_BIN_EXE_cidx"))
+        .env("CIDX_DATA_DIR", "/nonexistent/cidx-test-data")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn json(output: &Output) -> Value {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn repository(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    git(&root, &["init", "--quiet", "--template="]);
+    for (path, content) in files {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "--quiet", "-m", "fixture"]);
+    (scratch, root)
+}
+
+#[test]
+fn dry_run_reports_the_edges_the_index_would_store() {
+    let (_scratch, root) = repository(&[
+        (
+            "src/app.ts",
+            "import { save } from './store';\nimport express from 'express';\nexport function run() { save(); other(); }\n",
+        ),
+        (
+            "src/store.ts",
+            "export class Store extends Base {}\nexport function save() {}\n",
+        ),
+        ("lib/other.py", "def other():\n    pass\n"),
+    ]);
+    let tokenizer =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/word-level-tokenizer.json");
+    let report = json(&cidx(&[
+        "index",
+        "--dry-run",
+        "--tokenizer",
+        tokenizer.to_str().unwrap(),
+        root.to_str().unwrap(),
+    ]));
+    let edges = &report["edges"];
+    assert_eq!(edges["imports"], 2, "{report}");
+    assert_eq!(edges["calls"], 2);
+    assert_eq!(edges["inherits"], 1);
+    // The relative import and the imported call resolve, `other` matches only a Python
+    // declaration of the same name, and `express` and `Base` reach no file.
+    assert_eq!(edges["structural"], 2);
+    assert_eq!(edges["name_only"], 1);
+    assert_eq!(edges["unresolved"], 2);
+}
+
+/// An index whose snapshot holds the given edges, written the way `cidx index` stores them.
+struct Fixture {
+    _scratch: tempfile::TempDir,
+    root: PathBuf,
+    db: PathBuf,
+}
+
+type EdgeRow<'a> = (
+    &'a str,
+    Option<&'a str>,
+    &'a str,
+    &'a str,
+    Option<&'a str>,
+    Option<&'a str>,
+    &'a str,
+);
+
+impl Fixture {
+    fn new(graph: bool) -> Self {
+        let (scratch, root) = repository(&[("a.rs", "fn a() {}\n")]);
+        let db = scratch.path().join("index.db");
+        assert!(
+            cidx(&["init", "--db", db.to_str().unwrap()])
+                .status
+                .success()
+        );
+        let connection = rusqlite::Connection::open(&db).unwrap();
+        let key = root.to_str().unwrap();
+        connection
+            .execute(
+                "INSERT INTO repositories (root, backend, fingerprint, dimensions, lexical,
+                     rules, rules_sha256, eligible_files, indexed_files, graph)
+                 VALUES (?1, 'fixture', 'one', 2, 1, '{}', 'rules', 4, 4, ?2)",
+                rusqlite::params![key, graph],
+            )
+            .unwrap();
+        for (path, rank) in [
+            ("src/app.rs", 0.1),
+            ("src/store.rs", 1.0),
+            ("src/db.rs", 0.6),
+            ("src/cli.rs", 0.0),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO files (root, path, sha256, chunks, indexed_at, graph_rank)
+                     VALUES (?1, ?2, 'sha', 1, 1000, ?3)",
+                    rusqlite::params![key, path, rank],
+                )
+                .unwrap();
+        }
+        let edges: [EdgeRow<'_>; 7] = [
+            (
+                "src/app.rs",
+                None,
+                "import",
+                "crate::store",
+                None,
+                Some("src/store.rs"),
+                "module",
+            ),
+            (
+                "src/app.rs",
+                Some("run"),
+                "call",
+                "save",
+                Some("store"),
+                Some("src/store.rs"),
+                "imported",
+            ),
+            (
+                "src/app.rs",
+                None,
+                "import",
+                "serde",
+                None,
+                None,
+                "unresolved",
+            ),
+            (
+                "src/store.rs",
+                None,
+                "import",
+                "crate::db",
+                None,
+                Some("src/db.rs"),
+                "module",
+            ),
+            (
+                "src/store.rs",
+                Some("save"),
+                "call",
+                "write",
+                Some("db"),
+                Some("src/db.rs"),
+                "imported",
+            ),
+            (
+                "src/cli.rs",
+                Some("main"),
+                "call",
+                "save",
+                None,
+                Some("src/store.rs"),
+                "name",
+            ),
+            (
+                "src/db.rs",
+                Some("Pool"),
+                "inherits",
+                "Store",
+                None,
+                Some("src/store.rs"),
+                "imported",
+            ),
+        ];
+        for (ordinal, (from, symbol, kind, target, qualifier, to, resolution)) in
+            edges.into_iter().enumerate()
+        {
+            connection
+                .execute(
+                    "INSERT INTO edges (root, from_path, ordinal, kind, from_symbol, line, target,
+                         qualifier, to_path, resolution, candidates)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 3, ?6, ?7, ?8, ?9, 1)",
+                    rusqlite::params![
+                        key,
+                        from,
+                        ordinal as i64,
+                        kind,
+                        symbol,
+                        target,
+                        qualifier,
+                        to,
+                        resolution
+                    ],
+                )
+                .unwrap();
+        }
+        Self {
+            _scratch: scratch,
+            root,
+            db,
+        }
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        let mut all = args.to_vec();
+        all.extend([
+            "--path",
+            self.root.to_str().unwrap(),
+            "--db",
+            self.db.to_str().unwrap(),
+        ]);
+        cidx(&all)
+    }
+}
+
+fn hits(report: &Value) -> Vec<(String, String)> {
+    report["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|edge| {
+            (
+                edge["from_path"].as_str().unwrap().to_owned(),
+                edge["resolution"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
+    items
+        .iter()
+        .map(|(left, right)| ((*left).to_owned(), (*right).to_owned()))
+        .collect()
+}
+
+#[test]
+fn answers_graph_questions_within_a_budget() {
+    let fixture = Fixture::new(true);
+
+    let callers = json(&fixture.run(&["callers", "save"]));
+    assert_eq!(callers["subject"], "save");
+    assert_eq!(
+        hits(&callers),
+        pairs(&[("src/app.rs", "imported"), ("src/cli.rs", "name")])
+    );
+    assert_eq!(callers["edges"][0]["from_symbol"], "run");
+    assert_eq!(callers["edges"][0]["line"], 3);
+    assert_eq!(callers["truncated"], false);
+    let limited = json(&fixture.run(&["callers", "store::save", "--limit", "1"]));
+    assert_eq!(
+        (&limited["total"], &limited["truncated"]),
+        (&Value::from(2), &Value::from(true))
+    );
+
+    let dependents =
+        json(&fixture.run(&["dependents", "src/store.rs", "--kind", "import,inherits"]));
+    assert_eq!(
+        hits(&dependents),
+        pairs(&[("src/app.rs", "module"), ("src/db.rs", "imported")])
+    );
+    let dependencies = json(&fixture.run(&["dependencies", "src/app.rs"]));
+    let targets: Vec<&Value> = dependencies["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|edge| &edge["to_path"])
+        .collect();
+    assert_eq!(
+        targets,
+        [
+            &Value::from("src/store.rs"),
+            &Value::from("src/store.rs"),
+            &Value::Null
+        ]
+    );
+
+    let implementors = json(&fixture.run(&["implementors", "Store"]));
+    assert_eq!(implementors["edges"][0]["from_symbol"], "Pool");
+
+    let impact = json(&fixture.run(&["impact", "src/db.rs", "--depth", "2"]));
+    assert_eq!(impact["subject_kind"], "file");
+    let reached: Vec<(String, u64, String)> = impact["affected"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            (
+                entry["path"].as_str().unwrap().to_owned(),
+                entry["depth"].as_u64().unwrap(),
+                entry["provenance"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        reached,
+        [
+            ("src/store.rs".into(), 1, "structural".into()),
+            ("src/app.rs".into(), 2, "structural".into()),
+            ("src/cli.rs".into(), 2, "name_only".into()),
+        ]
+    );
+    let symbol = json(&fixture.run(&["impact", "write"]));
+    assert_eq!(symbol["subject_kind"], "symbol");
+    assert_eq!(symbol["affected"][0]["symbol"], "save");
+
+    let chain = json(&fixture.run(&["trace", "src/db.rs", "--direction", "importers"]));
+    let files: Vec<&str> = chain["chain"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(files, ["src/db.rs", "src/store.rs", "src/app.rs"]);
+
+    let mermaid = fixture.run(&["graph"]);
+    let mermaid = String::from_utf8(json_free(&mermaid)).unwrap();
+    assert!(mermaid.starts_with("graph TD\n"), "{mermaid}");
+    assert!(mermaid.contains("[\"src/app.rs\"]"));
+    let dot = String::from_utf8(json_free(
+        &fixture.run(&["graph", "--format", "dot", "--limit", "1"]),
+    ))
+    .unwrap();
+    assert!(
+        dot.contains("// truncated: showing 1 of 2 import links"),
+        "{dot}"
+    );
+    let graph = json(&fixture.run(&["graph", "--format", "json"]));
+    assert_eq!(graph["total_edges"], 2);
+    assert_eq!(graph["nodes"].as_array().unwrap().len(), 3);
+}
+
+fn json_free(output: &Output) -> Vec<u8> {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout.clone()
+}
+
+#[test]
+fn rejects_bad_requests_and_snapshots_without_a_graph() {
+    let fixture = Fixture::new(true);
+    for (args, message) in [
+        (
+            &["callers", "save", "--limit", "0"][..],
+            "limit must be from 1 to 500",
+        ),
+        (
+            &["impact", "save", "--depth", "11"],
+            "depth must be from 1 to 10",
+        ),
+        (
+            &["dependents", "src/missing.rs"],
+            "src/missing.rs is not an indexed file",
+        ),
+        (&["dependents", "../outside.rs"], "invalid path"),
+        (
+            &["dependents", "src/app.rs", "--kind", "calls"],
+            "unknown edge kind",
+        ),
+        (
+            &["trace", "src/app.rs", "--direction", "sideways"],
+            "direction must be",
+        ),
+    ] {
+        let output = fixture.run(args);
+        assert!(!output.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message), "{args:?}: {stderr}");
+    }
+
+    let legacy = Fixture::new(false);
+    let output = legacy.run(&["callers", "save"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("predates the import and call graph"));
+    let status = json(&cidx(&[
+        "status",
+        legacy.root.to_str().unwrap(),
+        "--db",
+        legacy.db.to_str().unwrap(),
+        "--json",
+    ]));
+    assert_eq!(status["graph"], false);
+    assert_eq!(status["counts"]["edges"]["calls"], 3);
+
+    let empty = tempfile::tempdir().unwrap();
+    let missing = empty.path().join("absent.db");
+    let output = cidx(&[
+        "callers",
+        "save",
+        "--path",
+        fixture.root.to_str().unwrap(),
+        "--db",
+        missing.to_str().unwrap(),
+    ]);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Run cidx index first"));
+    assert!(!missing.exists(), "graph commands must not create an index");
+}

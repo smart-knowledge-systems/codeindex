@@ -210,6 +210,108 @@ enum Command {
         #[command(flatten)]
         scope: SearchArgs,
     },
+    /// Draw the repository's file import graph from the index.
+    Graph {
+        /// Output format.
+        #[arg(long, value_enum, default_value = "mermaid")]
+        format: GraphFormat,
+        /// Most import links to draw, heaviest first, from 1 to 5000.
+        #[arg(long, default_value_t = graph::query::DEFAULT_GRAPH_LIMIT)]
+        limit: usize,
+        #[command(flatten)]
+        scope: GraphScope,
+    },
+    /// List the call sites of a symbol, such as save, Store::save or store.save.
+    Callers {
+        symbol: String,
+        /// Keep only calls resolved to this repository-relative file.
+        #[arg(long)]
+        file: Option<String>,
+        #[command(flatten)]
+        list: ListArgs,
+    },
+    /// List types that extend, implement or mix in a name.
+    Implementors {
+        name: String,
+        /// Keep only references resolved to this repository-relative file.
+        #[arg(long)]
+        file: Option<String>,
+        #[command(flatten)]
+        list: ListArgs,
+    },
+    /// List the edges from other files into a file.
+    Dependents {
+        file: String,
+        /// Edge kinds to include: import, call, inherits. Defaults to all.
+        #[arg(long, value_delimiter = ',')]
+        kind: Vec<String>,
+        #[command(flatten)]
+        list: ListArgs,
+    },
+    /// List a file's edges to other files and the references that reached none.
+    Dependencies {
+        file: String,
+        /// Edge kinds to include: import, call, inherits. Defaults to all.
+        #[arg(long, value_delimiter = ',')]
+        kind: Vec<String>,
+        #[command(flatten)]
+        list: ListArgs,
+    },
+    /// List what reaches a file or symbol through at most --depth edges.
+    Impact {
+        /// A repository-relative indexed file, or a symbol.
+        subject: String,
+        /// Edges to follow, from 1 to 10.
+        #[arg(long, default_value_t = graph::query::DEFAULT_DEPTH)]
+        depth: usize,
+        #[command(flatten)]
+        list: ListArgs,
+    },
+    /// Follow a file's resolved imports, or its importers, breadth first.
+    Trace {
+        file: String,
+        /// dependencies or importers.
+        #[arg(long, default_value = "dependencies")]
+        direction: String,
+        /// Import levels to follow, from 1 to 10.
+        #[arg(long, default_value_t = graph::query::MAX_DEPTH)]
+        depth: usize,
+        #[command(flatten)]
+        list: ListArgs,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum GraphFormat {
+    Mermaid,
+    Dot,
+    Json,
+}
+
+/// The indexed directory and store a graph command reads.
+#[derive(Args)]
+struct GraphScope {
+    /// Scan root used when indexing.
+    #[arg(long, default_value = ".")]
+    path: PathBuf,
+    #[command(flatten)]
+    store: StoreArgs,
+}
+
+impl GraphScope {
+    fn read(&self) -> Result<storage::StoredGraph, Box<dyn Error>> {
+        let location = self.store.locate(&self.path)?;
+        storage::read_graph(location.target(), &location.key)
+    }
+}
+
+#[derive(Args)]
+struct ListArgs {
+    /// Most results to return, from 1 to 500.
+    #[arg(long, default_value_t = graph::query::DEFAULT_LIMIT)]
+    limit: usize,
+    #[command(flatten)]
+    scope: GraphScope,
 }
 
 #[derive(Subcommand)]
@@ -618,6 +720,79 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         #[cfg(feature = "inference")]
         Command::Mcp { scope } => mcp::serve(scope.into()),
+        Command::Graph {
+            format,
+            limit,
+            scope,
+        } => {
+            let limit = graph::query::graph_limit(limit)?;
+            let imports = graph::query::import_graph(&scope.read()?, limit);
+            match format {
+                GraphFormat::Json => write_report(&imports),
+                GraphFormat::Mermaid => write_text(&imports.mermaid()),
+                GraphFormat::Dot => write_text(&imports.dot()),
+            }
+        }
+        Command::Callers { symbol, file, list } => {
+            let limit = graph::query::limit(list.limit)?;
+            let graph = list.scope.read()?;
+            write_report(&graph::query::callers(
+                &graph,
+                &symbol,
+                file.as_deref(),
+                limit,
+            )?)
+        }
+        Command::Implementors { name, file, list } => {
+            let limit = graph::query::limit(list.limit)?;
+            let graph = list.scope.read()?;
+            write_report(&graph::query::implementors(
+                &graph,
+                &name,
+                file.as_deref(),
+                limit,
+            )?)
+        }
+        Command::Dependents { file, kind, list } => {
+            let limit = graph::query::limit(list.limit)?;
+            let kinds = graph::query::KindFilter::parse(&kind)?;
+            let graph = list.scope.read()?;
+            write_report(&graph::query::dependents(&graph, &file, &kinds, limit)?)
+        }
+        Command::Dependencies { file, kind, list } => {
+            let limit = graph::query::limit(list.limit)?;
+            let kinds = graph::query::KindFilter::parse(&kind)?;
+            let graph = list.scope.read()?;
+            write_report(&graph::query::dependencies(&graph, &file, &kinds, limit)?)
+        }
+        Command::Impact {
+            subject,
+            depth,
+            list,
+        } => {
+            let (depth, limit) = (
+                graph::query::depth(depth)?,
+                graph::query::limit(list.limit)?,
+            );
+            let graph = list.scope.read()?;
+            write_report(&graph::query::impact(&graph, &subject, depth, limit)?)
+        }
+        Command::Trace {
+            file,
+            direction,
+            depth,
+            list,
+        } => {
+            let direction = graph::query::Direction::parse(&direction)?;
+            let (depth, limit) = (
+                graph::query::depth(depth)?,
+                graph::query::limit(list.limit)?,
+            );
+            let graph = list.scope.read()?;
+            write_report(&graph::query::trace(
+                &graph, &file, direction, depth, limit,
+            )?)
+        }
     }
 }
 

@@ -1,11 +1,13 @@
 //! Import, call and inheritance edges between repository files.
 
 pub(crate) mod query;
+#[cfg(any(feature = "inference", test))]
 mod rank;
 mod resolve;
 
 use serde::Serialize;
 
+#[cfg(any(feature = "inference", test))]
 pub(crate) use rank::rank_files;
 pub(crate) use resolve::{Declarations, resolve};
 
@@ -119,6 +121,7 @@ pub(crate) struct Edge {
 }
 
 /// Recovers the distinct references of stored edges, for re-resolving files an update keeps.
+#[cfg(any(feature = "inference", test))]
 pub(crate) fn references_of(edges: &[Edge]) -> Vec<(String, Vec<Reference>)> {
     let mut grouped: std::collections::BTreeMap<&str, std::collections::BTreeSet<&Reference>> =
         std::collections::BTreeMap::new();

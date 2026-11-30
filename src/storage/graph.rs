@@ -1,10 +1,8 @@
 //! Stored edges and file ranks: rebuilt inside each snapshot write and read without a model.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    error::Error,
-    io,
-};
+#[cfg(any(feature = "inference", test))]
+use std::collections::BTreeSet;
+use std::{collections::BTreeMap, error::Error, io};
 
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
@@ -48,6 +46,14 @@ impl EdgeCounts {
             Resolution::Unresolved => self.unresolved += count,
             _ => self.structural += count,
         }
+    }
+
+    pub(crate) fn from_edges(edges: &[Edge]) -> Self {
+        let mut counts = Self::default();
+        for edge in edges {
+            counts.add(edge.reference.kind, edge.resolution, 1);
+        }
+        counts
     }
 
     pub(crate) fn from_rows(

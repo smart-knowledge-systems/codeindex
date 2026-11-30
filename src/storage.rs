@@ -11,7 +11,9 @@ pub(crate) use state::{
 mod prune;
 pub(crate) use prune::{PruneReport, prune};
 mod graph;
-pub(crate) use graph::{EdgeCounts, GraphFailure, StoredGraph, read_graph};
+#[cfg(any(feature = "inference", test))]
+pub(crate) use graph::GraphFailure;
+pub(crate) use graph::{EdgeCounts, StoredGraph, read_graph};
 
 #[cfg(any(feature = "inference", test))]
 use std::collections::HashMap;
