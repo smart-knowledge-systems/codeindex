@@ -627,4 +627,43 @@ mod tests {
         let leftovers = std::fs::read_dir(scratch.path()).unwrap().count();
         assert_eq!(leftovers, 2, "no staged files remain");
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_reports_an_unreadable_existing_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join(AGENTS_MD);
+        std::fs::write(&path, "unreadable").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let error = write_output(&path, "replacement", Output::Intent, false).unwrap_err();
+        let error = error.downcast_ref::<io::Error>().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("could not inspect {}", path.display()))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_refuses_a_symlink_to_a_generated_file() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join(AGENTS_MD);
+        let target = scratch.path().join("generated.md");
+        let markdown = intent(&stored(&[(".", "1 file (rs 1).")], &["a.rs"]), 10).markdown;
+        std::fs::write(&target, &markdown).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        let error = write_output(&path, "replacement", Output::Intent, false).unwrap_err();
+        assert!(error.to_string().contains("--force"), "{error}");
+        assert_eq!(std::fs::read_link(&path).unwrap(), target);
+        assert_eq!(std::fs::read_to_string(target).unwrap(), markdown);
+    }
 }
