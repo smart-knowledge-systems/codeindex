@@ -256,7 +256,16 @@ fn run_model(command: ModelCommand) -> Result<(), Box<dyn Error>> {
         ModelCommand::Verify => {
             let reports = cache.status()?;
             write_report(&reports)?;
-            if reports.iter().any(|report| !report.verified) {
+            if reports.iter().all(|report| report.staging) {
+                return Err(io::Error::other(
+                    "no cached model versions to verify. Run cidx model fetch first",
+                )
+                .into());
+            }
+            if reports
+                .iter()
+                .any(|report| !report.verified && !report.staging)
+            {
                 return Err(io::Error::other("cached model verification failed").into());
             }
             Ok(())

@@ -26,6 +26,7 @@ const DEFAULT_BASE_URL: &str = "https://cdn.fugl.dev/models";
 const MANIFEST_FILE: &str = "manifest.json";
 const VERIFIED_MARKER: &str = ".verified";
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+const STAGING_PREFIX: &str = ".fetch-";
 
 #[derive(Deserialize)]
 struct Manifest {
@@ -46,6 +47,8 @@ pub(crate) struct ModelStatus {
     version: Option<String>,
     path: PathBuf,
     pub(crate) verified: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) staging: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -94,7 +97,9 @@ impl Cache {
             .read_to_end(&mut manifest_bytes)?;
         let manifest = Manifest::parse(&manifest_bytes)?;
 
-        let stage = Builder::new().prefix(".fetch-").tempdir_in(&model_path)?;
+        let stage = Builder::new()
+            .prefix(STAGING_PREFIX)
+            .tempdir_in(&model_path)?;
         for file in &manifest.files {
             let destination = stage.path().join(&file.path);
             let parent = destination.parent().expect("file path has a parent");
@@ -146,6 +151,19 @@ impl Cache {
                     .and_then(|dir| verify_dir(&dir));
                 let path = model_path.join(&version);
                 reports.push(model_status(&name, Some(&version), path, result));
+            }
+            for stage in names(&model, |name| name.starts_with(STAGING_PREFIX))? {
+                reports.push(ModelStatus {
+                    staging: true,
+                    ..model_status(
+                        &name,
+                        None,
+                        model_path.join(stage),
+                        Err(invalid(
+                            "incomplete fetch; remove it once no fetch is running",
+                        )),
+                    )
+                });
             }
         }
         Ok(reports)
@@ -236,16 +254,20 @@ fn valid_path_component(component: &str) -> bool {
 }
 
 fn ids(dir: &Dir) -> io::Result<Vec<String>> {
-    let mut ids = Vec::new();
+    names(dir, valid_id)
+}
+
+fn names(dir: &Dir, keep: impl Fn(&str) -> bool) -> io::Result<Vec<String>> {
+    let mut names = Vec::new();
     for entry in dir.entries()? {
         if let Ok(name) = entry?.file_name().into_string()
-            && valid_id(&name)
+            && keep(&name)
         {
-            ids.push(name);
+            names.push(name);
         }
     }
-    ids.sort_unstable();
-    Ok(ids)
+    names.sort_unstable();
+    Ok(names)
 }
 
 fn open_optional_dir(dir: &Dir, path: &str) -> io::Result<Option<Dir>> {
@@ -292,6 +314,7 @@ fn model_status(
         version: version.map(str::to_owned),
         path,
         verified: result.is_ok(),
+        staging: false,
         error: result.err().map(|err| err.to_string()),
     }
 }

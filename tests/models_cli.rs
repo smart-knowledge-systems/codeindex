@@ -308,3 +308,23 @@ fn status_reports_a_stray_model_entry_and_continues() {
     assert!(!verify.status.success());
     assert_eq!(report(&verify), reports);
 }
+
+#[test]
+fn status_lists_leftover_staging_and_verify_needs_a_cached_version() {
+    let data = tempfile::tempdir().unwrap();
+    let empty = model(&data, "verify");
+    assert!(!empty.status.success());
+    assert!(String::from_utf8_lossy(&empty.stderr).contains("no cached model versions"));
+
+    let stage = version_path(&data).with_file_name(".fetch-left");
+    fs::create_dir_all(&stage).unwrap();
+    let status = model(&data, "status");
+    assert!(status.status.success(), "{status:?}");
+    let reports = report(&status);
+    assert_eq!(reports.as_array().unwrap().len(), 1);
+    assert_eq!(reports[0]["staging"], true);
+    assert_eq!(Path::new(reports[0]["path"].as_str().unwrap()), stage);
+    let verify = model(&data, "verify");
+    assert!(!verify.status.success());
+    assert!(String::from_utf8_lossy(&verify.stderr).contains("no cached model versions"));
+}
