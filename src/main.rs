@@ -1,5 +1,6 @@
 mod chunks;
 mod commits;
+mod evaluation;
 mod index_input;
 #[cfg(feature = "inference")]
 mod mcp;
@@ -77,6 +78,8 @@ enum Command {
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=1000))]
         limit: u32,
     },
+    /// Measure file-level retrieval on a labeled corpus.
+    Eval(evaluation::EvalArgs),
     /// Fetch and inspect locally cached embedding models.
     Model {
         #[command(subcommand)]
@@ -242,6 +245,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         Command::Commits { path, limit } => write_report(&commits::recent(&path, limit as usize)?),
         Command::Scan { path } => write_report(&walker::scan(&path)?),
+        Command::Eval(args) => evaluation::run(args),
         Command::Model { command } => run_model(command),
         #[cfg(feature = "inference")]
         Command::Search {

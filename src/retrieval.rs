@@ -70,7 +70,7 @@ mod infer {
 
     #[derive(Serialize)]
     pub(crate) struct SearchReport {
-        hits: Vec<SearchHit>,
+        pub(crate) hits: Vec<SearchHit>,
         truncated: bool,
     }
 
@@ -161,6 +161,23 @@ mod infer {
             scope.ensure_current()?;
             let (model, identity) = model::load(scope.model_dir())?;
             Ok(Self { model, identity })
+        }
+
+        pub(crate) fn indexed_files(
+            &self,
+            scope: &ResolvedScope,
+        ) -> Result<Vec<String>, Box<dyn Error>> {
+            scope.ensure_current()?;
+            let files = match &scope.target {
+                SearchTarget::Sqlite(path) => {
+                    storage::indexed_sqlite(path, &scope.key, &self.identity)?
+                }
+                SearchTarget::Postgres(connection) => {
+                    storage::indexed_postgres(connection, &scope.key, &self.identity)?
+                }
+            };
+            scope.ensure_current()?;
+            Ok(files)
         }
 
         pub(crate) fn search(

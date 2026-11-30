@@ -1,0 +1,854 @@
+{
+  "corpus": {
+    "repo": "https://github.com/smart-knowledge-systems/codeindex.git",
+    "revision": "0732641983aad6ee98d2b364e823ac2a86e4a6df"
+  },
+  "queries": [
+    {
+      "id": "embedding-vector-search",
+      "query": "embedding and vector similarity search",
+      "kind": "nl",
+      "expected_files": [
+        "src/search/query.ts",
+        "src/search/search-pg.ts",
+        "src/search/search-sqlite.ts"
+      ],
+      "rationale": "Search embeds the query and delegates cosine retrieval to these backend implementations."
+    },
+    {
+      "id": "tree-sitter-skeleton",
+      "query": "tree-sitter AST skeleton extraction",
+      "kind": "nl",
+      "expected_files": [
+        "src/index/skeleton/extract.ts",
+        "src/index/skeleton/entries.ts"
+      ],
+      "rationale": "The extractor dispatches Tree-sitter parsers and the entry collector traverses syntax nodes."
+    },
+    {
+      "id": "git-commit-recency",
+      "query": "git commit history and recency",
+      "kind": "nl",
+      "expected_files": [
+        "src/index/commits.ts",
+        "src/pipeline/commits.ts",
+        "src/search/scoring.ts"
+      ],
+      "rationale": "Git history supplies dated commits, the pipeline indexes them, and scoring weights them by age."
+    },
+    {
+      "id": "database-schema",
+      "query": "database schema creation",
+      "kind": "nl",
+      "expected_files": [
+        "src/db/schema.ts",
+        "src/db/migrate.ts",
+        "SPEC.md"
+      ],
+      "rationale": "Schema setup delegates to the backend-specific numbered migration runner, and the spec's Schema section gives the table definitions."
+    },
+    {
+      "id": "file-walking-gitignore",
+      "query": "file walking and gitignore",
+      "kind": "nl",
+      "expected_files": [
+        "src/index/walker.ts",
+        "README.md"
+      ],
+      "rationale": "The walker reads ignore files before yielding eligible paths, and the README's ignore section documents the layers it applies."
+    },
+    {
+      "id": "directory-summary",
+      "query": "directory summary generation",
+      "kind": "nl",
+      "expected_files": [
+        "src/index/directories.ts",
+        "src/pipeline/summarize.ts",
+        "SPEC.md"
+      ],
+      "rationale": "The directory indexer builds and embeds summaries, the pipeline's summarize stage invokes it, and the spec's Directory Summary Generation section describes the prompt and bottom-up order."
+    },
+    {
+      "id": "config-loading",
+      "query": "configuration loading",
+      "kind": "nl",
+      "expected_files": [
+        "src/config.ts"
+      ],
+      "rationale": "loadConfig reads configuration and applies defaults."
+    },
+    {
+      "id": "cli-args",
+      "query": "CLI argument parsing",
+      "kind": "nl",
+      "expected_files": [
+        "src/cli.ts"
+      ],
+      "rationale": "parseArgs separates commands, positionals, and options."
+    },
+    {
+      "id": "secret-detection",
+      "query": "secret detection in files",
+      "kind": "nl",
+      "expected_files": [
+        "src/index/secrets.ts",
+        "src/pipeline/collect.ts"
+      ],
+      "rationale": "Secret rules scan content, and the collector applies the scan before preparing files."
+    },
+    {
+      "id": "postgres-vector",
+      "query": "PostgreSQL vector search",
+      "kind": "nl",
+      "expected_files": [
+        "src/search/search-pg.ts"
+      ],
+      "rationale": "The PostgreSQL search implementation uses pgvector cosine distance in SQL."
+    },
+    {
+      "id": "sqlite-vec0",
+      "query": "SQLite connection and vec0",
+      "kind": "nl",
+      "expected_files": [
+        "src/db/sqlite.ts",
+        "src/db/migrate.ts",
+        "src/search/search-sqlite.ts"
+      ],
+      "rationale": "src/db/sqlite.ts opens the cached SQLite connection, the migration runner creates the vec0 tables, and the SQLite search queries them."
+    },
+    {
+      "id": "content-formatting",
+      "query": "content formatting and hashing",
+      "kind": "nl",
+      "expected_files": [
+        "src/index/formatter.ts"
+      ],
+      "rationale": "formatAndHash normalizes inputs through the configured formatter and hashes the result."
+    },
+    {
+      "id": "post-commit-hook",
+      "query": "post-commit hook installation",
+      "kind": "nl",
+      "expected_files": [
+        "src/hooks/post-commit.ts",
+        "SPEC.md"
+      ],
+      "rationale": "The hook installer writes the incremental indexing hook and preserves existing hook behavior, and the spec's Post-commit Hook section describes the installed script."
+    },
+    {
+      "id": "export-snapshot",
+      "query": "export database snapshot",
+      "kind": "nl",
+      "expected_files": [
+        "src/db/export.ts",
+        "src/commands/export.ts"
+      ],
+      "rationale": "The export command delegates to the SQLite snapshot writer."
+    },
+    {
+      "id": "scoring-commit-boost",
+      "query": "scoring formula with commit boost",
+      "kind": "nl",
+      "expected_files": [
+        "src/search/scoring.ts"
+      ],
+      "rationale": "computeFileScore adds the recency-weighted commit boost."
+    },
+    {
+      "id": "parent-dir-boost",
+      "query": "parent directory boost propagation",
+      "kind": "nl",
+      "expected_files": [
+        "src/search/scoring.ts",
+        "src/search/search-pg.ts",
+        "src/search/search-sqlite.ts"
+      ],
+      "rationale": "Both backends look up parent directory similarity and pass it to the file scorer."
+    },
+    {
+      "id": "indexignore-override",
+      "query": "indexignore override patterns",
+      "kind": "nl",
+      "expected_files": [
+        "src/index/walker.ts",
+        "README.md"
+      ],
+      "rationale": "The walker applies .indexignore last so its ! patterns override soft excludes and .gitignore, and the README's ignore section documents that override."
+    },
+    {
+      "id": "cross-file-embedding-pipeline",
+      "query": "how files get embedded end to end",
+      "kind": "nl",
+      "expected_files": [
+        "src/index/reindex.ts",
+        "src/pipeline/collect.ts",
+        "src/pipeline/embed.ts",
+        "src/pipeline/store.ts"
+      ],
+      "rationale": "Reindex connects input collection, embedding, and storage."
+    },
+    {
+      "id": "prose-roadmap-milestones",
+      "query": "project roadmap and milestones",
+      "kind": "nl",
+      "expected_files": [
+        "ROADMAP.md"
+      ],
+      "rationale": "The roadmap lists phased objectives and exit criteria."
+    },
+    {
+      "id": "prose-schema-versioning-plan",
+      "query": "schema versioning and migration plan",
+      "kind": "nl",
+      "expected_files": [
+        "ROADMAP.md",
+        "src/db/migrate.ts"
+      ],
+      "rationale": "The roadmap describes the migration plan and the runner applies versioned migrations."
+    },
+    {
+      "id": "prose-design-principles",
+      "query": "design principles and steering decisions",
+      "kind": "nl",
+      "expected_files": [
+        "ROADMAP.md"
+      ],
+      "rationale": "The roadmap's Design Principles section lists the principles and the steering decisions they come from. SPEC.md does not state principles."
+    },
+    {
+      "id": "prose-mcp-server-plan",
+      "query": "MCP server mode for agent integration",
+      "kind": "nl",
+      "expected_files": [
+        "ROADMAP.md",
+        "src/mcp/server.ts"
+      ],
+      "rationale": "The roadmap describes MCP as an agent surface and the server registers the implemented tools."
+    },
+    {
+      "id": "prose-cost-tracking",
+      "query": "embedding cost tracking and budget controls",
+      "kind": "nl",
+      "expected_files": [
+        "src/cost.ts",
+        "src/pipeline/embed.ts",
+        "src/commands/reindex.ts"
+      ],
+      "rationale": "Cost accounting, embedding-time budget enforcement, and the reindex budget option live here."
+    },
+    {
+      "id": "prose-local-embeddings",
+      "query": "local embedding models and Ollama support",
+      "kind": "nl",
+      "expected_files": [
+        "ROADMAP.md",
+        "src/embedding-provider.ts",
+        "src/commands/auth.ts",
+        "README.md"
+      ],
+      "rationale": "The roadmap motivates local embeddings, the provider and setup code wire up Ollama, and the README lists Ollama as the local embedding provider with its setup. The doctor command only probes a configured Ollama server, so it is not labeled."
+    },
+    {
+      "id": "prose-intent-layer",
+      "query": "intent nodes and AGENTS.md generation",
+      "kind": "nl",
+      "expected_files": [
+        "src/intent.ts",
+        "src/drift.ts"
+      ],
+      "rationale": "The intent generator writes AGENTS.md and the drift checker compares those sections with indexed summaries."
+    },
+    {
+      "id": "kotlin-data-class",
+      "query": "Kotlin data class with properties",
+      "kind": "nl",
+      "expected_files": [
+        "test/fixtures/sample.kt"
+      ],
+      "rationale": "Config is a data class with constructor properties."
+    },
+    {
+      "id": "kotlin-companion-object",
+      "query": "Kotlin companion object with factory method",
+      "kind": "nl",
+      "expected_files": [
+        "test/fixtures/sample.kt"
+      ],
+      "rationale": "UserRepository has a companion object with create and default factories."
+    },
+    {
+      "id": "swift-protocol-conformance",
+      "query": "Swift protocol conformance and extension",
+      "kind": "nl",
+      "expected_files": [
+        "test/fixtures/sample.swift"
+      ],
+      "rationale": "Shape conforms to Drawable and has its own extension."
+    },
+    {
+      "id": "swift-struct-memberwise-init",
+      "query": "Swift struct with memberwise initializer",
+      "kind": "nl",
+      "expected_files": [
+        "test/fixtures/sample.swift"
+      ],
+      "rationale": "Point has stored x and y properties that synthesize a memberwise initializer."
+    },
+    {
+      "id": "ruby-class-inheritance",
+      "query": "Ruby class with inheritance",
+      "kind": "nl",
+      "expected_files": [
+        "test/fixtures/sample.rb"
+      ],
+      "rationale": "Dog and Cat inherit from Animal. The fixture includes no mixin, so the query names inheritance only."
+    },
+    {
+      "id": "ruby-module-mixin",
+      "query": "Ruby module with instance methods",
+      "kind": "nl",
+      "expected_files": [
+        "test/fixtures/sample.rb"
+      ],
+      "rationale": "Serializable is a module that defines a to_json instance method. No class includes it, so the query does not ask for a mixin."
+    },
+    {
+      "id": "ruby-attr-accessor",
+      "query": "Ruby attr_reader declarations",
+      "kind": "nl",
+      "expected_files": [
+        "test/fixtures/sample.rb"
+      ],
+      "rationale": "Animal declares attr_reader fields. The fixture has no attr_accessor, so the query names attr_reader only."
+    },
+    {
+      "id": "php-class-interface",
+      "query": "PHP class implementing interface",
+      "kind": "nl",
+      "expected_files": [
+        "test/fixtures/sample.php"
+      ],
+      "rationale": "User implements the Renderable interface."
+    },
+    {
+      "id": "php-trait-usage",
+      "query": "PHP trait definition and usage",
+      "kind": "nl",
+      "expected_files": [
+        "test/fixtures/sample.php"
+      ],
+      "rationale": "User incorporates the HasTimestamps trait defined in the same fixture."
+    },
+    {
+      "id": "php-namespace-use",
+      "query": "PHP namespace declaration and use statement",
+      "kind": "nl",
+      "expected_files": [
+        "test/fixtures/sample.php"
+      ],
+      "rationale": "The fixture declares App Models and imports names with use statements."
+    },
+    {
+      "id": "php-enum-backed",
+      "query": "PHP backed enum with string values",
+      "kind": "nl",
+      "expected_files": [
+        "test/fixtures/sample.php"
+      ],
+      "rationale": "Status is a string-backed enum with three cases."
+    },
+    {
+      "id": "php-constructor-promotion",
+      "query": "PHP constructor property promotion",
+      "kind": "nl",
+      "expected_files": [
+        "test/fixtures/sample.php"
+      ],
+      "rationale": "Route promotes readonly constructor parameters to properties."
+    },
+    {
+      "id": "lua-table-constructor",
+      "query": "Lua table constructor and metatables",
+      "kind": "nl",
+      "expected_files": [
+        "test/fixtures/sample.lua"
+      ],
+      "rationale": "M.new constructs the player table and attaches a metatable."
+    },
+    {
+      "id": "lua-module-require",
+      "query": "Lua module pattern with require",
+      "kind": "nl",
+      "expected_files": [
+        "test/fixtures/sample.lua"
+      ],
+      "rationale": "The fixture imports modules with require and exports its own module table."
+    },
+    {
+      "id": "lua-metamethod-index",
+      "query": "Lua __index metamethod for inheritance",
+      "kind": "nl",
+      "expected_files": [
+        "test/fixtures/sample.lua"
+      ],
+      "rationale": "M.new uses __index to delegate player method lookup to M."
+    },
+    {
+      "id": "scala-object-singleton",
+      "query": "Scala object singleton pattern",
+      "kind": "nl",
+      "expected_files": [
+        "test/fixtures/sample.scala"
+      ],
+      "rationale": "AppConfig is defined as a Scala object."
+    },
+    {
+      "id": "scala-trait-definition",
+      "query": "Scala trait with abstract methods",
+      "kind": "nl",
+      "expected_files": [
+        "test/fixtures/sample.scala"
+      ],
+      "rationale": "Repository declares abstract findById, save, and delete methods."
+    },
+    {
+      "id": "scala-case-class",
+      "query": "Scala case class value type",
+      "kind": "nl",
+      "expected_files": [
+        "test/fixtures/sample.scala"
+      ],
+      "rationale": "User is an immutable case class."
+    },
+    {
+      "id": "scala-class-trait-impl",
+      "query": "Scala class extending trait implementation",
+      "kind": "nl",
+      "expected_files": [
+        "test/fixtures/sample.scala"
+      ],
+      "rationale": "UserRepository extends Repository and overrides its methods."
+    },
+    {
+      "id": "scala-type-alias",
+      "query": "Scala type alias definition",
+      "kind": "nl",
+      "expected_files": [
+        "test/fixtures/sample.scala"
+      ],
+      "rationale": "UserId aliases Long."
+    },
+    {
+      "id": "prose-claude-instructions",
+      "query": "project instructions and required behavior for contributors",
+      "kind": "nl",
+      "expected_files": [
+        "AGENTS.md"
+      ],
+      "rationale": "The contributor instructions specify package, testing, storage, and workflow requirements."
+    },
+    {
+      "id": "prose-readme-overview",
+      "query": "project overview and getting started guide",
+      "kind": "nl",
+      "expected_files": [
+        "README.md"
+      ],
+      "rationale": "The README introduces the project and gives installation and quick-start instructions."
+    },
+    {
+      "id": "prose-spec-architecture",
+      "query": "codeindex specification and architecture design",
+      "kind": "nl",
+      "expected_files": [
+        "SPEC.md"
+      ],
+      "rationale": "The spec describes architecture, storage, and retrieval."
+    },
+    {
+      "id": "prose-plan-milestones",
+      "query": "development plan with milestone phases",
+      "kind": "nl",
+      "expected_files": [
+        "PLAN.md",
+        "ROADMAP.md"
+      ],
+      "rationale": "The plan and roadmap organize development into phases."
+    },
+    {
+      "id": "prose-ci-guide",
+      "query": "continuous integration setup and CI pipeline",
+      "kind": "nl",
+      "expected_files": [
+        "docs/ci-guide.md"
+      ],
+      "rationale": "The CI guide describes indexing and exporting as part of CI."
+    },
+    {
+      "id": "prose-tree-sitter-upgrade",
+      "query": "tree-sitter WASM upgrade and parser migration",
+      "kind": "nl",
+      "expected_files": [
+        "docs/tree-sitter-grammars.md"
+      ],
+      "rationale": "The grammar guide records the WASM format migration and runtime upgrade procedure."
+    },
+    {
+      "id": "prose-skill-definition",
+      "query": "codeindex skill definition for AI agent tools",
+      "kind": "nl",
+      "expected_files": [
+        "codeindex.skill.md",
+        ".claude/skills/codeindex/SKILL.md"
+      ],
+      "rationale": "The skill definition describes agent use of the codeindex tools. The copy under .claude/skills is byte-identical, so either file answers."
+    },
+    {
+      "id": "prose-package-manager-bun",
+      "query": "bun package manager and never use npm",
+      "kind": "nl",
+      "expected_files": [
+        "AGENTS.md"
+      ],
+      "rationale": "The contributor instructions explicitly require Bun and forbid npm."
+    },
+    {
+      "id": "xrepo-import-resolution",
+      "query": "import resolution across repositories",
+      "kind": "nl",
+      "expected_files": [
+        "src/index/imports.ts",
+        "src/index/cross-repo.ts"
+      ],
+      "rationale": "The import resolver supplies normalized edges and cross-repo discovery maps unresolved imports to other repositories."
+    },
+    {
+      "id": "xrepo-edge-discovery",
+      "query": "discover cross-repo dependency edges between repos",
+      "kind": "nl",
+      "expected_files": [
+        "src/index/cross-repo.ts"
+      ],
+      "rationale": "discoverCrossRepoEdges resolves and persists cross-repository dependency edges."
+    },
+    {
+      "id": "xrepo-token-scoping",
+      "query": "token-based access control for cross-repo queries",
+      "kind": "nl",
+      "expected_files": [
+        "src/auth/tokens.ts",
+        "src/mcp/auth.ts",
+        "src/search/query.ts"
+      ],
+      "rationale": "Token lookup supplies allowed repository IDs, the MCP session authenticator scopes a session to them, and search intersects them with explicit caller scope."
+    },
+    {
+      "id": "xrepo-graph-visualization",
+      "query": "visualize repository dependency graph mermaid",
+      "kind": "nl",
+      "expected_files": [
+        "src/commands/graph.ts"
+      ],
+      "rationale": "cmdGraph renders cross-repository edges in Mermaid format."
+    },
+    {
+      "id": "xrepo-multi-repo-search",
+      "query": "search across all registered repositories",
+      "kind": "nl",
+      "expected_files": [
+        "src/search/query.ts",
+        "src/search/resolve.ts"
+      ],
+      "rationale": "Search resolves scope to repository IDs before querying either backend."
+    },
+    {
+      "id": "xrepo-repo-registration",
+      "query": "register and manage multiple repositories",
+      "kind": "nl",
+      "expected_files": [
+        "src/repo.ts"
+      ],
+      "rationale": "The repository commands register, list, inspect, and remove repository records."
+    },
+    {
+      "id": "xrepo-parallel-reindex",
+      "query": "parallel reindex across multiple repos with workers",
+      "kind": "nl",
+      "expected_files": [
+        "src/index/parallel.ts"
+      ],
+      "rationale": "The worker queue indexes multiple registered repositories concurrently."
+    },
+    {
+      "id": "xrepo-shared-types",
+      "query": "shared type definitions used across search and index",
+      "kind": "nl",
+      "expected_files": [
+        "src/search/types.ts"
+      ],
+      "rationale": "Search results, skeleton entries, and shared configuration types are defined here."
+    },
+    {
+      "id": "xrepo-embedding-pipeline",
+      "query": "embedding generation pipeline for cross-repo files",
+      "kind": "nl",
+      "expected_files": [
+        "src/index/parallel.ts",
+        "src/pipeline/embed.ts"
+      ],
+      "rationale": "The multi-repository runner delegates per-repository indexing to the common embedding pipeline."
+    },
+    {
+      "id": "xrepo-database-schema",
+      "query": "database schema for multi-repo storage",
+      "kind": "nl",
+      "expected_files": [
+        "src/db/schema.ts",
+        "src/db/migrate.ts",
+        "SPEC.md"
+      ],
+      "rationale": "Schema setup and the migration runner install the tables shared by indexed repositories, and the spec's Schema section defines the repo-scoped tables."
+    },
+    {
+      "id": "xrepo-mcp-server-auth",
+      "query": "MCP server authentication for multi-repo access",
+      "kind": "nl",
+      "expected_files": [
+        "src/mcp/server.ts",
+        "src/mcp/auth.ts"
+      ],
+      "rationale": "The MCP server authenticates sessions and applies repository scope."
+    },
+    {
+      "id": "xrepo-go-module-resolve",
+      "query": "Go module import path resolution",
+      "kind": "nl",
+      "expected_files": [
+        "src/index/imports.ts"
+      ],
+      "rationale": "The Go resolver extracts the module path from go.mod and maps imports to source paths."
+    },
+    {
+      "id": "xrepo-ruby-require-resolve",
+      "query": "Ruby require and require_relative file resolution",
+      "kind": "nl",
+      "expected_files": [
+        "src/index/imports.ts"
+      ],
+      "rationale": "The Ruby resolver handles require and require_relative with different path bases."
+    },
+    {
+      "id": "xrepo-kotlin-package-resolve",
+      "query": "Kotlin Java package import to file resolution",
+      "kind": "nl",
+      "expected_files": [
+        "src/index/imports.ts"
+      ],
+      "rationale": "The JVM resolver maps dotted Java and Kotlin imports to conventional source paths."
+    },
+    {
+      "id": "xrepo-scoring-cross-boundary",
+      "query": "scoring and ranking results from different repos",
+      "kind": "nl",
+      "expected_files": [
+        "src/search/query.ts",
+        "src/search/search-pg.ts",
+        "src/search/search-sqlite.ts"
+      ],
+      "rationale": "Both backends score candidates across the selected repository IDs and search sorts their final scores."
+    },
+    {
+      "id": "xrepo-cross-repo-edges-table",
+      "query": "cross_repo_edges database table structure",
+      "kind": "nl",
+      "expected_files": [
+        "src/index/cross-repo.ts"
+      ],
+      "rationale": "The cross-repo edge writer enumerates the stored columns in its INSERT statements."
+    },
+    {
+      "id": "xrepo-file-imports-table",
+      "query": "file_imports table for intra-repo import tracking",
+      "kind": "nl",
+      "expected_files": [
+        "src/pipeline/store.ts",
+        "src/index/imports.ts"
+      ],
+      "rationale": "Import extraction produces edges and the storage stage writes their file_imports rows."
+    },
+    {
+      "id": "xrepo-repo-purge",
+      "query": "purge repository and remove all associated data",
+      "kind": "nl",
+      "expected_files": [
+        "src/repo.ts"
+      ],
+      "rationale": "repoPurge removes a repository and its associated data."
+    },
+    {
+      "id": "xrepo-config-multi-repo",
+      "query": "configuration for multi-repository codeindex setup",
+      "kind": "nl",
+      "expected_files": [
+        "src/config.ts",
+        "src/search/resolve.ts"
+      ],
+      "rationale": "The config loader supplies store and scope defaults used when resolving repository IDs."
+    },
+    {
+      "id": "xrepo-health-check-policy",
+      "query": "health check policies for indexed repositories",
+      "kind": "nl",
+      "expected_files": [
+        "src/check/runner.ts",
+        "src/check/policies/index-freshness.ts",
+        "src/check/policies/reindex-completed.ts",
+        "src/check/policies/skeleton-failures.ts",
+        "src/check/policies/summary-completeness.ts"
+      ],
+      "rationale": "The runner evaluates the four repository health policies. The quality policies under src/check/quality-policies assert eval scores rather than repository health, so they are not labeled."
+    },
+    {
+      "id": "xrepo-commit-cross-reference",
+      "query": "git commit indexing with cross-file references",
+      "kind": "nl",
+      "expected_files": [
+        "src/pipeline/commits.ts",
+        "src/index/commits.ts"
+      ],
+      "rationale": "Git commit helpers identify changed files and the commit stage stores file-to-commit links."
+    },
+    {
+      "id": "xrepo-directory-summary-cross",
+      "query": "directory summaries spanning shared components",
+      "kind": "nl",
+      "expected_files": [
+        "src/index/directories.ts",
+        "src/pipeline/summarize.ts",
+        "src/index/parallel.ts"
+      ],
+      "rationale": "Directory summaries are generated per repository by the summarize stage of the shared pipeline that the worker queue runs."
+    },
+    {
+      "id": "xrepo-bm25-hybrid-search",
+      "query": "BM25 hybrid search across repository boundaries",
+      "kind": "nl",
+      "expected_files": [
+        "src/search/bm25-helpers.ts",
+        "src/search/search-pg.ts",
+        "src/search/search-sqlite.ts",
+        "src/search/scoring.ts"
+      ],
+      "rationale": "The BM25 helpers replace the deleted bm25 module, both backends build keyword statistics across scoped candidates, and the scorer combines keyword and semantic scores."
+    },
+    {
+      "id": "xrepo-secret-scan-cross-repo",
+      "query": "secret scanning across multiple repositories",
+      "kind": "nl",
+      "expected_files": [
+        "src/index/secrets.ts",
+        "src/pipeline/collect.ts"
+      ],
+      "rationale": "The file collection stage applies the common content scanner on each repository it processes."
+    },
+    {
+      "id": "xrepo-export-multi-repo",
+      "query": "export database with multi-repo data",
+      "kind": "nl",
+      "expected_files": [
+        "src/db/export.ts"
+      ],
+      "rationale": "The export writer creates the repos table and copies repo-scoped file, directory, and commit rows."
+    },
+    {
+      "id": "ident-extractSkeletonWithEntries",
+      "query": "extractSkeletonWithEntries",
+      "kind": "ident",
+      "expected_files": [
+        "src/index/skeleton/extract.ts"
+      ],
+      "rationale": "This entry point returns the skeleton and source entry metadata."
+    },
+    {
+      "id": "ident-computeFileScore",
+      "query": "computeFileScore",
+      "kind": "ident",
+      "expected_files": [
+        "src/search/scoring.ts"
+      ],
+      "rationale": "This function combines similarity and scoring boosts."
+    },
+    {
+      "id": "ident-discoverCrossRepoEdges",
+      "query": "discoverCrossRepoEdges",
+      "kind": "ident",
+      "expected_files": [
+        "src/index/cross-repo.ts"
+      ],
+      "rationale": "This function dispatches edge discovery for the configured store."
+    },
+    {
+      "id": "ident-exportToSqlite",
+      "query": "exportToSqlite",
+      "kind": "ident",
+      "expected_files": [
+        "src/db/export.ts"
+      ],
+      "rationale": "This function writes the portable SQLite export."
+    },
+    {
+      "id": "ident-formatAndHash",
+      "query": "formatAndHash",
+      "kind": "ident",
+      "expected_files": [
+        "src/index/formatter.ts"
+      ],
+      "rationale": "This function formats and hashes input text."
+    },
+    {
+      "id": "ident-resolveAllowedRepoIds",
+      "query": "resolveAllowedRepoIds",
+      "kind": "ident",
+      "expected_files": [
+        "src/search/query.ts"
+      ],
+      "rationale": "This helper intersects token and caller scopes."
+    },
+    {
+      "id": "ident-buildDirectoryIndex",
+      "query": "buildDirectoryIndex",
+      "kind": "ident",
+      "expected_files": [
+        "src/index/directories.ts"
+      ],
+      "rationale": "This function builds the directory index."
+    },
+    {
+      "id": "ident-applyMigrations",
+      "query": "applyMigrations",
+      "kind": "ident",
+      "expected_files": [
+        "src/db/migrate.ts"
+      ],
+      "rationale": "This function runs migrations for the selected database engine."
+    },
+    {
+      "id": "ident-scanForSecrets",
+      "query": "scanForSecrets",
+      "kind": "ident",
+      "expected_files": [
+        "src/index/secrets.ts"
+      ],
+      "rationale": "This function returns the content scan result."
+    },
+    {
+      "id": "ident-runHealthCheck",
+      "query": "runHealthCheck",
+      "kind": "ident",
+      "expected_files": [
+        "src/check/runner.ts"
+      ],
+      "rationale": "This function evaluates configured health checks for a repository."
+    }
+  ]
+}

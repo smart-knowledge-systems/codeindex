@@ -129,18 +129,13 @@ fn enable_sqlite_vec(connection: &Connection) -> io::Result<()> {
     }
 }
 
-pub(crate) fn search_sqlite(
-    path: &Path,
+fn check_sqlite_snapshot(
+    transaction: &Connection,
     root: &str,
     identity: &IndexIdentity,
-    query: &[f32],
-    limit: usize,
-) -> Result<Vec<SearchHit>, Box<dyn Error>> {
-    let (dimensions, limit) = validate_query(identity, query, limit)?;
-    let mut connection = open_sqlite_reader(path)?;
-    enable_sqlite_vec(&connection)?;
-    let transaction = connection.transaction()?;
-    match sqlite_state(&transaction)? {
+    dimensions: i32,
+) -> Result<(), Box<dyn Error>> {
+    match sqlite_state(transaction)? {
         SqliteState::Owned(version) => check_version("SQLite", version)?,
         SqliteState::Empty => return Err(SearchFailure::MissingSnapshot.into()),
     }
@@ -153,6 +148,36 @@ pub(crate) fn search_sqlite(
         .optional()?
         .ok_or(SearchFailure::MissingSnapshot)?;
     identity.require_match((&backend, &fingerprint, width), dimensions)?;
+    Ok(())
+}
+
+pub(crate) fn indexed_sqlite(
+    path: &Path,
+    root: &str,
+    identity: &IndexIdentity,
+) -> Result<Vec<String>, Box<dyn Error>> {
+    let mut connection = open_sqlite_reader(path)?;
+    let transaction = connection.transaction()?;
+    check_sqlite_snapshot(&transaction, root, identity, identity.validate(&[])?)?;
+    let mut statement = transaction
+        .prepare("SELECT DISTINCT key FROM embeddings WHERE root = ?1 AND kind = 'chunk'")?;
+    Ok(statement
+        .query_map([root], |row| row.get(0))?
+        .collect::<Result<_, _>>()?)
+}
+
+pub(crate) fn search_sqlite(
+    path: &Path,
+    root: &str,
+    identity: &IndexIdentity,
+    query: &[f32],
+    limit: usize,
+) -> Result<Vec<SearchHit>, Box<dyn Error>> {
+    let (dimensions, limit) = validate_query(identity, query, limit)?;
+    let mut connection = open_sqlite_reader(path)?;
+    enable_sqlite_vec(&connection)?;
+    let transaction = connection.transaction()?;
+    check_sqlite_snapshot(&transaction, root, identity, dimensions)?;
     let query: Vec<u8> = query.iter().flat_map(|value| value.to_le_bytes()).collect();
     let mut statement = transaction.prepare(SQLITE_SEARCH)?;
     let mut rows = statement.query(rusqlite::params![root, query, limit])?;
@@ -170,19 +195,21 @@ pub(crate) fn search_sqlite(
 }
 
 #[cfg(feature = "inference")]
-pub(crate) fn search_postgres(
-    connection: &str,
-    root: &str,
-    identity: &IndexIdentity,
-    query: &[f32],
-    limit: usize,
-) -> Result<Vec<SearchHit>, Box<dyn Error>> {
-    let (dimensions, limit) = validate_query(identity, query, limit)?;
+fn open_postgres_reader(connection: &str) -> Result<postgres::Client, Box<dyn Error>> {
     let mut config = super::postgres_config(connection)?;
     config.connect_timeout(std::time::Duration::from_secs(5));
-    let mut client = config
+    Ok(config
         .connect(postgres::NoTls)
-        .map_err(|_| SearchFailure::IndexUnavailable)?;
+        .map_err(|_| SearchFailure::IndexUnavailable)?)
+}
+
+#[cfg(feature = "inference")]
+fn postgres_snapshot<'a>(
+    client: &'a mut postgres::Client,
+    root: &str,
+    identity: &IndexIdentity,
+    dimensions: i32,
+) -> Result<postgres::Transaction<'a>, Box<dyn Error>> {
     let mut transaction = client
         .build_transaction()
         .isolation_level(postgres::IsolationLevel::RepeatableRead)
@@ -214,6 +241,38 @@ pub(crate) fn search_postgres(
         (stored.try_get(0)?, stored.try_get(1)?, stored.try_get(2)?),
         dimensions,
     )?;
+    Ok(transaction)
+}
+
+#[cfg(feature = "inference")]
+pub(crate) fn indexed_postgres(
+    connection: &str,
+    root: &str,
+    identity: &IndexIdentity,
+) -> Result<Vec<String>, Box<dyn Error>> {
+    let mut client = open_postgres_reader(connection)?;
+    let mut transaction = postgres_snapshot(&mut client, root, identity, identity.validate(&[])?)?;
+    Ok(transaction
+        .query(
+            "SELECT DISTINCT key FROM cidx_rust.embeddings WHERE root = $1 AND kind = 'chunk'",
+            &[&root],
+        )?
+        .iter()
+        .map(|row| row.try_get(0))
+        .collect::<Result<_, _>>()?)
+}
+
+#[cfg(feature = "inference")]
+pub(crate) fn search_postgres(
+    connection: &str,
+    root: &str,
+    identity: &IndexIdentity,
+    query: &[f32],
+    limit: usize,
+) -> Result<Vec<SearchHit>, Box<dyn Error>> {
+    let (dimensions, limit) = validate_query(identity, query, limit)?;
+    let mut client = open_postgres_reader(connection)?;
+    let mut transaction = postgres_snapshot(&mut client, root, identity, dimensions)?;
     let components: Vec<_> = query.iter().map(f32::to_string).collect();
     let query = format!("[{}]", components.join(","));
     transaction
@@ -296,6 +355,9 @@ mod tests {
             || Ok(()),
         )
         .unwrap();
+        let mut indexed = indexed_sqlite(&path, root, &model).unwrap();
+        indexed.sort();
+        assert_eq!(indexed, ["a.rs", "b.rs", "d.rs"]);
         let hits = search_sqlite(&path, root, &model, &query, 1).unwrap();
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].path, "a.rs");

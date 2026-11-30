@@ -1,7 +1,9 @@
 #[cfg(any(feature = "inference", test))]
 mod search;
 #[cfg(feature = "inference")]
-pub(crate) use search::{resolve_sqlite_search_path, search_postgres, search_sqlite};
+pub(crate) use search::{
+    indexed_postgres, indexed_sqlite, resolve_sqlite_search_path, search_postgres, search_sqlite,
+};
 
 use std::{
     error::Error,

@@ -102,6 +102,15 @@ The CLI and the MCP stdio `search` tool use the same ranker. The tool accepts `q
 
 PostgreSQL search reconnects to the configured Unix-socket endpoint for each request. If the endpoint is redirected, each connection still has to match the repository and model. Search sets a five-second connection and lock timeout and a 30-second server statement timeout.
 
+## Retrieval evaluation
+
+```sh
+cargo run --locked --features mlx -- eval --dataset eval/codeindex-0732641.json --path /path/to/corpus --db /path/to/cidx-rust.db
+cargo run --locked -- eval --dataset eval/codeindex-0732641.json --results ranked.json
+```
+
+`eval` scores deduplicated ranked file paths against a labeled dataset and prints hit and recall at each `--k` cutoff, MRR at 10, index coverage of the labeled files and, in live mode, of the checkout's eligible files, and cold and warm latency as JSON, overall and per query kind. Live mode searches through the same operation as `search`. `--results` scores ranked paths that any tool wrote. Partial or unknown coverage, or a live index missing eligible checkout files, exits non-zero after the report unless `--allow-partial` is passed. See [eval/README.md](eval/README.md) for the dataset, the results format, and the benchmark procedure.
+
 ## Development
 
 The minimum Rust version is 1.91.
