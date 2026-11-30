@@ -4,8 +4,8 @@ use rusqlite::TransactionBehavior;
 use serde::Serialize;
 
 use super::{
-    POSTGRES_FORMAT_ID, SCHEMA_VERSION, SqliteState, Target, check_version, checkpoint,
-    connect_postgres, open_sqlite, resolve_sqlite_search_path, sqlite_state,
+    POSTGRES_FORMAT_ID, SqliteState, Target, checkpoint, connect_postgres, open_sqlite,
+    require_current_version, resolve_sqlite_search_path, sqlite_state,
 };
 
 /// Whether an indexed root's directory is still on this machine.
@@ -71,15 +71,6 @@ fn classify(
     (dead, unreachable)
 }
 
-fn require_current(backend: &str, version: i32) -> io::Result<()> {
-    if version < SCHEMA_VERSION {
-        return Err(io::Error::other(format!(
-            "the {backend} index uses schema {version}. Run cidx init to upgrade it before pruning"
-        )));
-    }
-    check_version(backend, version)
-}
-
 /// Removes the scoped roots whose directory is missing, then the scoped rows that no stored
 /// parent explains: chunks and graph edges of a root without file state, and rows of roots that
 /// are gone. With `dry_run` the same deletions run and roll back, so the counts match a real
@@ -114,7 +105,7 @@ fn prune_sqlite(
                 io::Error::other(format!("no cidx index at {}", resolved.display())).into(),
             );
         }
-        SqliteState::Owned(version) => require_current("SQLite", version)?,
+        SqliteState::Owned(version) => require_current_version("SQLite", version)?,
     }
     let all = scope.root.is_none();
     transaction.execute_batch(
@@ -245,7 +236,7 @@ fn prune_postgres(
     if metadata.try_get::<_, &str>(0)? != POSTGRES_FORMAT_ID {
         return Err(io::Error::other("PostgreSQL schema does not belong to cidx").into());
     }
-    require_current("PostgreSQL", metadata.try_get(1)?)?;
+    require_current_version("PostgreSQL", metadata.try_get(1)?)?;
     let all = scope.root.is_none();
     transaction.batch_execute("LOCK TABLE cidx_rust.repository_registry IN SHARE MODE")?;
     let scoped: Vec<String> = transaction

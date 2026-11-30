@@ -8,8 +8,8 @@ use crate::{
 };
 
 use super::{
-    SCHEMA_VERSION, SqliteState, Target, check_version, connect_postgres, open_existing_sqlite,
-    registry, sqlite_state,
+    SqliteState, Target, connect_postgres, open_existing_sqlite, registry, require_current_version,
+    sqlite_state,
 };
 
 fn declaration_sql(schema: &str, symbol: &str) -> String {
@@ -49,10 +49,7 @@ pub(crate) fn inventory(
                         std::io::Error::other("no cidx index in the SQLite database").into(),
                     );
                 }
-                SqliteState::Owned(version) if version < SCHEMA_VERSION => {
-                    return Ok(Default::default());
-                }
-                SqliteState::Owned(version) => check_version("SQLite", version)?,
+                SqliteState::Owned(version) => require_current_version("SQLite", version)?,
             }
             let mut declarations = tx.prepare(&declaration_sql("", "?1"))?;
             let declarations = declarations
@@ -92,10 +89,7 @@ pub(crate) fn inventory(
             tx.batch_execute("SET LOCAL search_path = pg_catalog")?;
             let version = registry::pg_version(&mut tx)?
                 .ok_or_else(|| std::io::Error::other("no cidx index in the PostgreSQL database"))?;
-            if version < SCHEMA_VERSION {
-                return Ok(Default::default());
-            }
-            check_version("PostgreSQL", version)?;
+            require_current_version("PostgreSQL", version)?;
             let declarations = tx
                 .query(&declaration_sql("cidx_rust.", "$1::text"), &[&symbol])?
                 .iter()

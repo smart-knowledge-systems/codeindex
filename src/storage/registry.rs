@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use super::{
     POSTGRES_FORMAT_ID, SCHEMA_VERSION, SqliteState, Target, check_version, checkpoint,
-    connect_postgres, migrate_sqlite, open_existing_sqlite, open_sqlite,
+    connect_postgres, migrate_sqlite, open_existing_sqlite, open_sqlite, require_current_version,
     resolve_sqlite_search_path, sqlite_state,
 };
 
@@ -150,8 +150,10 @@ fn read_repositories(
                         std::io::Error::other("no cidx index in the SQLite database").into(),
                     );
                 }
-                SqliteState::Owned(version) if version < SCHEMA_VERSION => return Ok(Vec::new()),
-                SqliteState::Owned(version) => check_version("SQLite", version)?,
+                SqliteState::Owned(version) if allow_absent && version < SCHEMA_VERSION => {
+                    return Ok(Vec::new());
+                }
+                SqliteState::Owned(version) => require_current_version("SQLite", version)?,
             }
             let mut query = tx.prepare(
                 "SELECT rr.name, rr.root, rr.host, rr.added_at, r.root IS NOT NULL,
@@ -190,10 +192,10 @@ fn read_repositories(
                     return Err(io::Error::other("no cidx index in the PostgreSQL database").into());
                 }
             };
-            if version < SCHEMA_VERSION {
+            if allow_absent && version < SCHEMA_VERSION {
                 return Ok(Vec::new());
             }
-            check_version("PostgreSQL", version)?;
+            require_current_version("PostgreSQL", version)?;
             Ok(tx.query(
                 "SELECT rr.name, rr.root, rr.host, rr.added_at, r.root IS NOT NULL,
                         r.revision, r.indexed_files

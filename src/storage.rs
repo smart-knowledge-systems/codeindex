@@ -391,6 +391,15 @@ fn check_version(backend: &str, version: i32) -> io::Result<()> {
     )))
 }
 
+fn require_current_version(backend: &str, version: i32) -> io::Result<()> {
+    if version < SCHEMA_VERSION {
+        return Err(io::Error::other(format!(
+            "the {backend} index uses schema {version} and needs an upgrade to {SCHEMA_VERSION}. Run cidx init"
+        )));
+    }
+    check_version(backend, version)
+}
+
 fn sqlite_state(connection: &Connection) -> Result<SqliteState, Box<dyn Error>> {
     let id: i32 = connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
     let version: i32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
