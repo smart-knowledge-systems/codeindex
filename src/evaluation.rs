@@ -43,6 +43,7 @@ pub(crate) struct EvalArgs {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 struct Corpus {
     repo: String,
     revision: String,
@@ -56,6 +57,7 @@ enum Kind {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Query {
     id: String,
     query: String,
@@ -65,12 +67,14 @@ struct Query {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Dataset {
     corpus: Corpus,
     queries: Vec<Query>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct QueryRun {
     id: String,
     ranked_paths: Vec<String>,
@@ -78,6 +82,7 @@ struct QueryRun {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Run {
     corpus: Corpus,
     indexed_files: Option<BTreeSet<String>>,
@@ -509,6 +514,54 @@ mod tests {
             id: id.into(),
             ranked_paths: paths.iter().map(|path| (*path).into()).collect(),
             latency_ms: Some(latency_ms),
+        }
+    }
+
+    fn fixture() -> (serde_json::Value, serde_json::Value) {
+        let corpus = serde_json::json!({"repo": "fixture", "revision": "1234567"});
+        (
+            serde_json::json!({
+                "corpus": corpus,
+                "queries": [
+                    {"id": "a", "query": "edit a file", "kind": "nl", "expected_files": ["a.rs"], "rationale": "fixture"},
+                    {"id": "b", "query": "EditFile", "kind": "ident", "expected_files": ["b.rs"], "rationale": "fixture"}
+                ]
+            }),
+            serde_json::json!({
+                "corpus": corpus,
+                "indexed_files": ["a.rs", "b.rs"],
+                "queries": [
+                    {"id": "a", "ranked_paths": ["a.rs"], "latency_ms": 1.5},
+                    {"id": "b", "ranked_paths": ["b.rs"]}
+                ]
+            }),
+        )
+    }
+
+    #[test]
+    fn rejects_fields_outside_the_documented_formats() {
+        let (dataset, run) = fixture();
+        let cases: [(&str, &str, bool); 5] = [
+            ("/extra", "dataset", true),
+            ("/corpus/extra", "dataset corpus", true),
+            ("/queries/0/extra", "dataset query", true),
+            ("/extra", "results", false),
+            ("/queries/0/extra", "results query", false),
+        ];
+        for (pointer, case, in_dataset) in cases {
+            let (mut dataset, mut run) = (dataset.clone(), run.clone());
+            let target = if in_dataset { &mut dataset } else { &mut run };
+            let (parent, field) = pointer.rsplit_once('/').unwrap();
+            target.pointer_mut(parent).unwrap()[field] = true.into();
+            let error = if in_dataset {
+                serde_json::from_value::<Dataset>(dataset).err()
+            } else {
+                serde_json::from_value::<Run>(run).err()
+            };
+            assert!(
+                error.is_some_and(|e| e.to_string().contains("unknown field `extra`")),
+                "{case}"
+            );
         }
     }
 
