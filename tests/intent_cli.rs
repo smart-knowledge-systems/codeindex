@@ -291,6 +291,82 @@ fn explicit_outputs_keep_files_that_cidx_did_not_write() {
     assert_eq!(leftovers, ["AGENTS.md"]);
 }
 
+#[cfg(feature = "inference")]
+#[test]
+fn postgres_cli_reads_intent_drift_and_changed_file_summaries() {
+    let Ok(connection) = std::env::var("CIDX_TEST_SCRATCH_DATABASE_URL") else {
+        eprintln!("skipping: CIDX_TEST_SCRATCH_DATABASE_URL is not set");
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    let key = root.to_str().unwrap();
+    let run = |args: &[&str]| {
+        let mut command = command(env!("CARGO_BIN_EXE_cidx"));
+        command
+            .env("CIDX_DATABASE_URL", &connection)
+            .env("CIDX_DATA_DIR", scratch.path())
+            .args(args)
+            .arg("--postgres");
+        if args[0] != "init" {
+            command.args(["--path", key]);
+        }
+        command.output().unwrap()
+    };
+
+    stdout(&run(&["init"]));
+    let mut client = postgres::Client::connect(&connection, postgres::NoTls).unwrap();
+    client
+        .execute(
+            "INSERT INTO cidx_rust.repositories
+                 (root, backend, fingerprint, dimensions, lexical, rules, rules_sha256,
+                  eligible_files, indexed_files, graph, summaries)
+             VALUES ($1, 'fixture', 'one', 2, true, '{}', 'rules', 1, 1, true, true)",
+            &[&key],
+        )
+        .unwrap();
+    client
+        .execute(
+            "INSERT INTO cidx_rust.files (root, path, sha256, chunks, indexed_at)
+             VALUES ($1, 'src/app.rs', 'sha', 1, 1000)",
+            &[&key],
+        )
+        .unwrap();
+    for (path, summary) in SUMMARIES.iter().take(2) {
+        client
+            .execute(
+                "INSERT INTO cidx_rust.directories (root, path, summary) VALUES ($1, $2, $3)",
+                &[&key, path, summary],
+            )
+            .unwrap();
+    }
+
+    let report = json(&run(&["intent", "--json"]));
+    assert_eq!(report["directories"], 2);
+    assert!(
+        report["markdown"]
+            .as_str()
+            .unwrap()
+            .contains(SUMMARIES[1].1)
+    );
+    let agents_md = root.join("AGENTS.md");
+    stdout(&run(&["intent", "--out", agents_md.to_str().unwrap()]));
+    let drift = json(&run(&["drift", "--json"]));
+    assert_eq!(statuses(&drift), pairs(&[(".", "fresh"), ("src", "fresh")]));
+    let changed = json(&run(&[
+        "search",
+        "--changed-since",
+        "1970-01-01",
+        "--include-summary",
+        "--json",
+    ]));
+    assert_eq!(changed["files"][0]["path"], "src/app.rs");
+    assert_eq!(
+        changed["summaries"],
+        serde_json::json!({"src": SUMMARIES[1].1})
+    );
+}
+
 #[test]
 fn rejects_bad_requests_and_snapshots_without_summaries() {
     let fixture = Fixture::new(true);
