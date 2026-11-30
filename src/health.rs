@@ -731,6 +731,8 @@ pub(crate) struct ChangedReport {
     pub(crate) since: String,
     pub(crate) files: Vec<ChangedFile>,
     pub(crate) truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) scope_note: Option<&'static str>,
     /// The summary of each directory that holds a listed file, when requested.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) summaries: Option<std::collections::BTreeMap<String, String>>,
@@ -822,6 +824,7 @@ pub(crate) fn changed(
             })
             .collect(),
         truncated,
+        scope_note: None,
         summaries,
     })
 }

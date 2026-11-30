@@ -54,6 +54,8 @@ pub(crate) struct SearchReport {
     pub(crate) hits: Vec<SearchHit>,
     pub(crate) truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) scope_note: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) explain: Option<QueryPlan>,
     /// The summary of each directory that holds a file hit, by directory path with `.` for the
     /// root. Present when the request asks for summaries.
@@ -319,6 +321,7 @@ pub(crate) fn run_query(
     Ok(SearchReport {
         hits,
         truncated,
+        scope_note: None,
         explain: options.explain.then_some(plan),
         summaries,
         below_min_score: below.len(),
@@ -569,6 +572,7 @@ mod infer {
                 since: timestamp::format_iso(since),
                 files: Vec::new(),
                 truncated: false,
+                scope_note: SearchRoot::scope_note(&options.scope, roots),
                 summaries: options.include_summary.then(Default::default),
             };
             for root in roots {
@@ -729,12 +733,14 @@ mod infer {
         ) -> Result<Vec<SearchReport>, Box<dyn Error>> {
             let filter = options.validate()?;
             scope.ensure_current()?;
+            let scope_note = SearchRoot::scope_note(&options.scope, roots);
             if roots.is_empty() {
                 return Ok(queries
                     .iter()
                     .map(|query| SearchReport {
                         hits: Vec::new(),
                         truncated: false,
+                        scope_note,
                         explain: options.explain.then(|| crate::lexical::plan(query)),
                         summaries: options.include_summary.then(Default::default),
                         below_min_score: 0,
@@ -792,6 +798,7 @@ mod infer {
             }
             if options.scope != Scope::Project {
                 for report in &mut combined {
+                    report.scope_note = scope_note;
                     report.hits.sort_by(|a, b| {
                         b.score
                             .total_cmp(&a.score)

@@ -422,6 +422,24 @@ fn changed_search_merges_registered_roots_with_a_global_result_limit() {
         stderr.contains("repository 'second' uses a different embedding model"),
         "{stderr}"
     );
+    conn.execute("DELETE FROM repository_registry WHERE name = 'first'", [])
+        .unwrap();
+    conn.execute(
+        "UPDATE repository_registry SET name = 'REPO' WHERE name = 'second'",
+        [],
+    )
+    .unwrap();
+    let all = json(&changed("all", "10"));
+    assert!(
+        all["scope_note"]
+            .as_str()
+            .unwrap()
+            .contains("skips the current project")
+    );
+    assert_eq!(all["files"][0]["repo"], "REPO");
+    let project = json(&changed("project", "10"));
+    assert_eq!(project["files"][0]["repo"], "project");
+    assert!(project.get("scope_note").is_none());
 }
 
 #[test]

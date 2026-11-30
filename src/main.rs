@@ -1338,7 +1338,12 @@ fn run_search(
         let report = scope.changed(&roots, &options)?;
         return match format {
             OutputFormat::Json => write_report(&report),
-            OutputFormat::Pretty | OutputFormat::Compact => write_text(&report.text()),
+            OutputFormat::Pretty | OutputFormat::Compact => {
+                if let Some(note) = report.scope_note {
+                    eprintln!("cidx: {note}");
+                }
+                write_text(&report.text())
+            }
         };
     };
     let session = retrieval::SearchSession::open(&scope)?;
@@ -1354,6 +1359,11 @@ fn write_search_text(
     format: OutputFormat,
     report: &retrieval::SearchReport,
 ) -> Result<(), Box<dyn Error>> {
+    if !matches!(format, OutputFormat::Json)
+        && let Some(note) = report.scope_note
+    {
+        eprintln!("cidx: {note}");
+    }
     match format {
         OutputFormat::Json => write_report(report),
         OutputFormat::Pretty => write_text(&report.pretty()),

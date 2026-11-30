@@ -93,24 +93,37 @@ impl SearchRoot {
         }
     }
 
+    pub(crate) fn scope_note(scope: &Scope, roots: &[Self]) -> Option<&'static str> {
+        (*scope == Scope::All && !roots.iter().any(|root| root.in_project))
+            .then_some("Scope all skips the current project because it has no registered snapshot")
+    }
+
     pub(crate) fn for_scope(
         location: &crate::location::Location,
         scope: &Scope,
     ) -> Result<Vec<Self>, Box<dyn std::error::Error>> {
         let project = &location.key;
         if *scope == Scope::Project {
-            let name = crate::storage::registry::project_repositories(location.target())?
+            let registry = crate::storage::registry::project_repositories(location.target())?;
+            let basename = location
+                .root
+                .path()
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .unwrap_or("project");
+            let name = registry
                 .iter()
                 .find(|entry| entry.repository.root == *project)
                 .map(|entry| entry.repository.name.clone())
                 .unwrap_or_else(|| {
-                    location
-                        .root
-                        .path()
-                        .file_name()
-                        .and_then(std::ffi::OsStr::to_str)
-                        .unwrap_or("project")
-                        .to_owned()
+                    if registry
+                        .iter()
+                        .any(|entry| entry.repository.name.eq_ignore_ascii_case(basename))
+                    {
+                        "project".to_owned()
+                    } else {
+                        basename.to_owned()
+                    }
                 });
             return Ok(vec![Self {
                 key: project.clone(),
