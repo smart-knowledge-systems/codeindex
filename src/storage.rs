@@ -288,6 +288,7 @@ pub(super) fn write_sqlite(
     root: &str,
     identity: &IndexIdentity,
     rows: &[IndexedEmbedding],
+    validate_root: impl FnOnce() -> io::Result<()>,
 ) -> Result<(), Box<dyn Error>> {
     let dimensions = identity.validate(rows)?;
     let mut connection = open_sqlite(path)?;
@@ -329,6 +330,7 @@ pub(super) fn write_sqlite(
             ])?;
         }
     }
+    validate_root()?;
     transaction.commit()?;
     Ok(())
 }
@@ -339,6 +341,7 @@ pub(super) fn write_postgres(
     root: &str,
     identity: &IndexIdentity,
     rows: &[IndexedEmbedding],
+    validate_root: impl FnOnce() -> io::Result<()>,
 ) -> Result<(), Box<dyn Error>> {
     let dimensions = identity.validate(rows)?;
     let mut client = connect_postgres(connection)?;
@@ -383,6 +386,7 @@ pub(super) fn write_postgres(
             ],
         )?;
     }
+    validate_root()?;
     transaction.commit()?;
     Ok(())
 }
@@ -435,13 +439,43 @@ mod snapshot_tests {
             embedding,
         };
         let root = "/fixture";
-        write_sqlite(&path, root, &identity, &[row("first", vec![0.5, -1.0])]).unwrap();
+        write_sqlite(
+            &path,
+            root,
+            &identity,
+            &[row("first", vec![0.5, -1.0])],
+            || Ok(()),
+        )
+        .unwrap();
         identity.fingerprint = "second".into();
-        assert!(write_sqlite(&path, root, &identity, &[]).is_err());
+        assert!(write_sqlite(&path, root, &identity, &[], || Ok(())).is_err());
         identity.fingerprint = "first".into();
-        assert!(write_sqlite(&path, root, &identity, &[row("bad", vec![f32::NAN, 0.0])]).is_err());
+        assert!(
+            write_sqlite(
+                &path,
+                root,
+                &identity,
+                &[row("bad", vec![f32::NAN, 0.0])],
+                || Ok(())
+            )
+            .is_err()
+        );
+        assert!(
+            write_sqlite(
+                &path,
+                root,
+                &identity,
+                &[row("stale", vec![1.0, 0.0])],
+                || {
+                    Err(io::Error::other(
+                        "repository directory changed during the scan",
+                    ))
+                }
+            )
+            .is_err()
+        );
         let duplicate_key = [row("second", vec![1.0, 0.0]), row("third", vec![0.0, 1.0])];
-        assert!(write_sqlite(&path, root, &identity, &duplicate_key).is_err());
+        assert!(write_sqlite(&path, root, &identity, &duplicate_key, || Ok(())).is_err());
 
         let connection = Connection::open(&path).unwrap();
         let embedding: (String, Vec<u8>) = connection
@@ -461,7 +495,14 @@ mod snapshot_tests {
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
 
-        write_sqlite(&path, root, &identity, &[row("second", vec![1.0, 0.0])]).unwrap();
+        write_sqlite(
+            &path,
+            root,
+            &identity,
+            &[row("second", vec![1.0, 0.0])],
+            || Ok(()),
+        )
+        .unwrap();
         let title: String = connection
             .query_row("SELECT title FROM embeddings", [], |result| result.get(0))
             .unwrap();

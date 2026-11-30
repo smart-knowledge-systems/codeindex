@@ -108,10 +108,13 @@ pub(crate) fn persist(
     }
 
     root.ensure_current()?;
+    let validate_root = || root.ensure_current();
     match target {
-        IndexTarget::Sqlite(path) => storage::write_sqlite(path, key, &identity, &rows)?,
+        IndexTarget::Sqlite(path) => {
+            storage::write_sqlite(path, key, &identity, &rows, validate_root)?
+        }
         IndexTarget::Postgres(connection) => {
-            storage::write_postgres(connection, key, &identity, &rows)?
+            storage::write_postgres(connection, key, &identity, &rows, validate_root)?
         }
     }
     Ok(IndexReport {

@@ -128,8 +128,14 @@ pub(super) fn recent_pinned(
         use std::os::{fd::AsRawFd, unix::process::CommandExt};
 
         let fd = root.dir().as_raw_fd();
+        let path = std::env::var_os("PATH")
+            .map(|path| normalize_search_path(&path, &std::env::current_dir()?))
+            .transpose()?;
         read_recent(limit, |args| {
             git(args, |command| {
+                if let Some(path) = &path {
+                    command.env("PATH", path);
+                }
                 // The root owns the fd through spawn. fchdir is async-signal-safe after fork.
                 unsafe {
                     command.pre_exec(move || {
@@ -147,6 +153,13 @@ pub(super) fn recent_pinned(
     let history = recent(root.path(), limit)?;
     root.ensure_current()?;
     Ok(history)
+}
+
+#[cfg(unix)]
+fn normalize_search_path(path: &std::ffi::OsStr, cwd: &Path) -> io::Result<std::ffi::OsString> {
+    // Resolve relative program search paths before the child changes directory.
+    std::env::join_paths(std::env::split_paths(path).map(|entry| cwd.join(entry)))
+        .map_err(io::Error::other)
 }
 
 fn read_recent(
@@ -213,6 +226,21 @@ fn parse_subjects(output: &[u8]) -> io::Result<Vec<CommitSubject>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_git_resolves_relative_program_paths_from_the_caller() {
+        let path = normalize_search_path("bin::/usr/bin".as_ref(), Path::new("/caller")).unwrap();
+        let entries: Vec<_> = std::env::split_paths(&path).collect();
+        assert_eq!(
+            entries,
+            [
+                Path::new("/caller/bin"),
+                Path::new("/caller"),
+                Path::new("/usr/bin")
+            ]
+        );
+    }
 
     #[test]
     fn parses_in_order_and_keeps_empty_subjects() {
