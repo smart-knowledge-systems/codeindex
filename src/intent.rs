@@ -17,7 +17,7 @@ pub(crate) const ROOT: &str = ".";
 
 pub(crate) const DEFAULT_LIMIT: usize = 500;
 pub(crate) const MAX_LIMIT: usize = 5_000;
-/// Matches the legacy drift default: a section is stale below 0.7 similarity.
+/// The legacy cutoff with Jaccard word similarity.
 pub(crate) const DEFAULT_THRESHOLD: f64 = 0.3;
 pub(crate) const AGENTS_MD: &str = "AGENTS.md";
 /// AGENTS.md files larger than this are refused rather than read.
@@ -193,15 +193,15 @@ fn words(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// Jaccard similarity of the two texts' lowercase words, rounded to three places.
-fn similarity(section: &str, summary: &str) -> f64 {
+/// Jaccard similarity of the two texts' lowercase words, in thousandths.
+fn similarity_thousandths(section: &str, summary: &str) -> f64 {
     let (section, summary) = (words(section), words(summary));
     let union = section.union(&summary).count();
     if union == 0 {
-        return 1.0;
+        return 1000.0;
     }
     let shared = section.intersection(&summary).count();
-    (shared as f64 / union as f64 * 1000.0).round() / 1000.0
+    (shared as f64 / union as f64 * 1000.0).round()
 }
 
 /// Compares each section of `agents_md` with the stored summary of its directory.
@@ -217,13 +217,14 @@ pub(crate) fn drift(
             let current = stored.directories.get(&path);
             let (status, similarity) = match current {
                 Some(summary) if !content.is_empty() => {
-                    let similarity = similarity(&content, summary);
-                    let status = if 1.0 - similarity > threshold {
+                    let similarity = similarity_thousandths(&content, summary);
+                    let drift = (1000.0 - similarity) / 1000.0;
+                    let status = if drift > threshold {
                         DriftStatus::Stale
                     } else {
                         DriftStatus::Fresh
                     };
-                    (status, Some(similarity))
+                    (status, Some(similarity / 1000.0))
                 }
                 _ => (DriftStatus::Missing, None),
             };
@@ -414,6 +415,20 @@ mod tests {
         let partial = drift(&index, &truncated.markdown, "AGENTS.md".into(), 0.3);
         assert_eq!(partial.fresh, 2, "the omission note is not section text");
         assert_eq!(partial.undocumented, ["src/deep"]);
+    }
+
+    #[test]
+    fn drift_at_threshold_is_fresh() {
+        let index = stored(
+            &[(".", "one two three four five six seven eight nine ten")],
+            &[],
+        );
+        let markdown = "## ./\n\none two three four five six seven\n";
+        let report = drift(&index, markdown, "AGENTS.md".into(), DEFAULT_THRESHOLD);
+        assert_eq!(report.sections[0].similarity, Some(0.7));
+        assert_eq!(report.sections[0].status, DriftStatus::Fresh);
+        let strict = drift(&index, markdown, "AGENTS.md".into(), 0.2999);
+        assert_eq!(strict.sections[0].status, DriftStatus::Stale);
     }
 
     #[test]
