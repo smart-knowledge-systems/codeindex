@@ -250,7 +250,7 @@ impl CachedModel {
     }
 
     /// Checks the bytes gemlet loaded, identified by their SHA-256, against the marker.
-    pub(crate) fn verify_tokenizer(&self, sha256: &str) -> io::Result<()> {
+    pub(crate) fn verify_tokenizer(&self, sha256: &str) -> Result<(), CacheFailure> {
         read_marker(&self.dir)
             .and_then(|manifest| {
                 if manifest
@@ -267,15 +267,50 @@ impl CachedModel {
     }
 
     #[cfg(feature = "inference")]
-    pub(crate) fn verify_files(&self) -> io::Result<()> {
+    pub(crate) fn verify_files(&self) -> Result<(), CacheFailure> {
         verify_dir(&self.dir, Check::Recorded).map_err(|err| self.failure(err))
     }
 
-    fn failure(&self, err: io::Error) -> io::Error {
-        invalid(format!(
-            "cached model {DEFAULT_NAME}/{DEFAULT_VERSION} failed verification: {err}. Remove {} and run cidx model fetch",
+    fn failure(&self, cause: io::Error) -> CacheFailure {
+        CacheFailure {
+            path: self.path.clone(),
+            cause,
+        }
+    }
+}
+
+/// The default cached model failed verification, so loading stops instead of falling back.
+#[derive(Debug)]
+pub(crate) struct CacheFailure {
+    path: PathBuf,
+    cause: io::Error,
+}
+
+impl CacheFailure {
+    /// The diagnostic without the cache's absolute path, for clients other than the local CLI.
+    #[cfg(feature = "inference")]
+    pub(crate) fn without_path(&self) -> String {
+        format!(
+            "cached model {DEFAULT_NAME}/{DEFAULT_VERSION} failed verification: {}. Run cidx model status to find the version directory, remove it, and run cidx model fetch",
+            self.cause
+        )
+    }
+}
+
+impl std::fmt::Display for CacheFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "cached model {DEFAULT_NAME}/{DEFAULT_VERSION} failed verification: {}. Remove {} and run cidx model fetch",
+            self.cause,
             self.path.display()
-        ))
+        )
+    }
+}
+
+impl std::error::Error for CacheFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
     }
 }
 

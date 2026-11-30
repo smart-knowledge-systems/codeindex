@@ -9,8 +9,11 @@ use rmcp::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-use crate::retrieval::{
-    DEFAULT_LIMIT, SearchFailure, SearchReport, SearchRequest, SearchScope, SearchSession,
+use crate::{
+    models::CacheFailure,
+    retrieval::{
+        DEFAULT_LIMIT, SearchFailure, SearchReport, SearchRequest, SearchScope, SearchSession,
+    },
 };
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -79,6 +82,9 @@ fn search_diagnostic(error: &(dyn Error + 'static), fallback: &str) -> String {
         }
         Some(error) => return error.to_string(),
         None => {}
+    }
+    if let Some(failure) = error.downcast_ref::<CacheFailure>() {
+        return failure.without_path();
     }
     fallback.to_owned()
 }
