@@ -492,6 +492,10 @@ fn rejects_bad_requests_and_snapshots_without_summaries() {
             &["intent", "--json", "--out", "x.md"],
             "cannot be used with",
         ),
+        (
+            &["drift", "--json", "--out", "x.json"],
+            "cannot be used with",
+        ),
     ] {
         let stderr = failure(&fixture.run(args));
         assert!(stderr.contains(message), "{args:?}: {stderr}");

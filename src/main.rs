@@ -301,7 +301,7 @@ enum Command {
         #[arg(long, default_value_t = intent::DEFAULT_THRESHOLD)]
         threshold: f64,
         /// Print JSON instead of a table.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "out")]
         json: bool,
         /// Write the JSON report to this file instead of stdout.
         #[arg(long)]
