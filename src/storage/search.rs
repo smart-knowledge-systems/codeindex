@@ -50,6 +50,9 @@ const SQLITE_SYMBOL: &str = "
     ORDER BY score DESC NULLS FIRST, key COLLATE BINARY, ordinal
 ";
 
+const SQLITE_INDEXED_FILES: &str =
+    "SELECT DISTINCT key FROM embeddings WHERE root = ?1 AND kind = 'chunk'";
+
 const SQLITE_CONTENT: &str = "SELECT content FROM embeddings WHERE root = ?1 AND kind = 'chunk' AND key = ?2 AND ordinal = ?3";
 
 #[cfg(any(feature = "inference", test))]
@@ -81,6 +84,10 @@ const POSTGRES_SYMBOL: &str = "
     FROM cidx_rust.embeddings WHERE root = $1 AND kind = 'chunk' AND symbol = $3
     ORDER BY score DESC NULLS FIRST, key COLLATE \"C\", ordinal
 ";
+
+#[cfg(any(feature = "inference", test))]
+const POSTGRES_INDEXED_FILES: &str =
+    "SELECT DISTINCT key FROM cidx_rust.embeddings WHERE root = $1 AND kind = 'chunk'";
 
 #[cfg(any(feature = "inference", test))]
 const POSTGRES_CONTENT: &str = "SELECT content FROM cidx_rust.embeddings
@@ -131,6 +138,8 @@ impl CandidateQuery<'_> {
 pub(crate) trait SnapshotReader {
     fn candidates(&mut self, query: &CandidateQuery<'_>) -> Result<Vec<Candidate>, Box<dyn Error>>;
     fn chunk_content(&mut self, key: &str, ordinal: i64) -> Result<String, Box<dyn Error>>;
+    /// Repository-relative paths of every file with at least one stored chunk.
+    fn indexed_files(&mut self) -> Result<Vec<String>, Box<dyn Error>>;
 }
 
 struct Row {
@@ -383,6 +392,13 @@ impl SnapshotReader for SqliteReader<'_> {
             |row| row.get(0),
         )?)
     }
+
+    fn indexed_files(&mut self) -> Result<Vec<String>, Box<dyn Error>> {
+        let mut statement = self.transaction.prepare(SQLITE_INDEXED_FILES)?;
+        Ok(statement
+            .query_map([self.root], |row| row.get(0))?
+            .collect::<Result<_, _>>()?)
+    }
 }
 
 /// Runs `read` against one consistent SQLite snapshot of `root`.
@@ -523,6 +539,14 @@ impl SnapshotReader for PostgresReader<'_, '_> {
             .transaction
             .query_one(POSTGRES_CONTENT, &[&self.root, &key, &ordinal])?
             .try_get(0)?)
+    }
+
+    fn indexed_files(&mut self) -> Result<Vec<String>, Box<dyn Error>> {
+        self.transaction
+            .query(POSTGRES_INDEXED_FILES, &[&self.root])?
+            .iter()
+            .map(|row| Ok(row.try_get(0)?))
+            .collect()
     }
 }
 
@@ -812,6 +836,13 @@ mod tests {
         assert!(qualified.hits[1..].iter().all(|hit| hit.score < 1.0));
     }
 
+    const INDEXED_FILES: [&str; 3] = ["docs/guide.md", "src/rank.rs", "src/search.rs"];
+
+    fn sorted(mut files: Vec<String>) -> Vec<String> {
+        files.sort();
+        files
+    }
+
     fn sqlite_search(
         path: &Path,
         model: &IndexIdentity,
@@ -834,7 +865,7 @@ mod tests {
         })
     }
 
-    fn failure(result: Result<SearchReport, Box<dyn Error>>) -> SearchFailure {
+    fn failure<T>(result: Result<T, Box<dyn Error>>) -> SearchFailure {
         let error = result.err().expect("search should fail");
         match error.downcast::<SearchFailure>() {
             Ok(failure) => *failure,
@@ -874,6 +905,8 @@ mod tests {
             || Ok(()),
         )
         .unwrap();
+        let files = read_sqlite(&path, ROOT, &model, |reader| reader.indexed_files());
+        assert_eq!(sorted(files.unwrap()), INDEXED_FILES);
         check_ranking(|query, options| sqlite_search(&path, &model, query, options));
         write_sqlite(
             &path,
@@ -973,6 +1006,10 @@ mod tests {
             failure(sqlite_search(&path, &model, "a", &options)),
             SearchFailure::ReindexRequired
         ));
+        assert!(matches!(
+            failure(read_sqlite(&path, ROOT, &model, |reader| reader.indexed_files())),
+            SearchFailure::ReindexRequired
+        ));
         write_sqlite(
             &path,
             ROOT,
@@ -1049,6 +1086,12 @@ mod tests {
             failure(search("a", &SearchOptions::default())),
             SearchFailure::ReindexRequired
         ));
+        let indexed_files =
+            || read_postgres(&connection, ROOT, &model, |reader| reader.indexed_files());
+        assert!(matches!(
+            failure(indexed_files()),
+            SearchFailure::ReindexRequired
+        ));
         write_postgres(
             &connection,
             ROOT,
@@ -1068,6 +1111,7 @@ mod tests {
             || Ok(()),
         )
         .unwrap();
+        assert_eq!(sorted(indexed_files().unwrap()), INDEXED_FILES);
         check_ranking(search);
         write_postgres(
             &connection,

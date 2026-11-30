@@ -497,6 +497,25 @@ mod infer {
             Ok(Self { model, identity })
         }
 
+        /// Lists the snapshot's files under the same model and reindex checks as search.
+        pub(crate) fn indexed_files(
+            &self,
+            scope: &ResolvedScope,
+        ) -> Result<Vec<String>, Box<dyn Error>> {
+            scope.ensure_current()?;
+            let read = |reader: &mut dyn storage::SnapshotReader| reader.indexed_files();
+            let files = match &scope.target {
+                SearchTarget::Sqlite(path) => {
+                    storage::read_sqlite(path, &scope.key, &self.identity, read)?
+                }
+                SearchTarget::Postgres(connection) => {
+                    storage::read_postgres(connection, &scope.key, &self.identity, read)?
+                }
+            };
+            scope.ensure_current()?;
+            Ok(files)
+        }
+
         pub(crate) fn search(
             &self,
             scope: &ResolvedScope,
