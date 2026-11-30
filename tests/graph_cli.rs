@@ -429,7 +429,7 @@ fn rejects_bad_requests_and_snapshots_without_a_graph() {
     let legacy = Fixture::new(false);
     let output = legacy.run(&["callers", "save"]);
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("predates the import and call graph"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no complete import and call graph"));
     let status = json(&cidx(&[
         "status",
         legacy.root.to_str().unwrap(),

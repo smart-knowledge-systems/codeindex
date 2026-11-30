@@ -1864,6 +1864,25 @@ pub(crate) mod shared_checks {
         without.references_complete = false;
         write(target, legacy, &model, ModelPolicy::RequireMatch, &without).unwrap();
         assert!(read_graph(target, legacy).is_err());
+        let ranked: i64 = match target {
+            Target::Sqlite(path) => Connection::open(path)
+                .unwrap()
+                .query_row(
+                    "SELECT count(graph_rank) FROM files WHERE root = ?1",
+                    [legacy],
+                    |row| row.get(0),
+                )
+                .unwrap(),
+            Target::Postgres(connection) => connect_postgres(connection)
+                .unwrap()
+                .query_one(
+                    "SELECT count(graph_rank) FROM cidx_rust.files WHERE root = $1",
+                    &[&legacy],
+                )
+                .unwrap()
+                .get(0),
+        };
+        assert_eq!(ranked, 0, "an incomplete graph clears every file's rank");
         without.references_complete = true;
         write(target, legacy, &model, ModelPolicy::RequireMatch, &without).unwrap();
         assert!(read_graph(target, legacy).unwrap().edges.is_empty());

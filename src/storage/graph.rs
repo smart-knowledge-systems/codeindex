@@ -151,7 +151,8 @@ pub(super) struct GraphInputs {
     pub(super) complete: bool,
 }
 
-/// The edges and ranks of a snapshot after a write, and whether every file has its edges.
+/// The edges and ranks of a snapshot after a write, and whether every file has its edges. An
+/// incomplete graph has no ranks.
 #[cfg(any(feature = "inference", test))]
 pub(super) struct GraphPlan {
     pub(super) edges: Vec<Edge>,
@@ -190,11 +191,17 @@ pub(super) fn plan(inputs: GraphInputs, write: &super::WriteSet) -> GraphPlan {
     references.retain(|(path, _)| inputs.files.contains(path));
     let declarations = crate::graph::Declarations::new(inputs.declarations);
     let edges = crate::graph::resolve(&inputs.files, &declarations, &references);
-    let ranks = crate::graph::rank_files(&inputs.files, &edges);
+    let complete = inputs.complete || write.references_complete;
+    // Ranks over a partial graph would favor whichever files happen to have edges.
+    let ranks = if complete {
+        crate::graph::rank_files(&inputs.files, &edges)
+    } else {
+        BTreeMap::new()
+    };
     GraphPlan {
         edges,
         ranks,
-        complete: inputs.complete || write.references_complete,
+        complete,
     }
 }
 
@@ -271,6 +278,7 @@ pub(super) fn write_sqlite(
             i64::from(edge.candidates),
         ])?;
     }
+    transaction.execute("UPDATE files SET graph_rank = NULL WHERE root = ?1", [root])?;
     let mut rank =
         transaction.prepare("UPDATE files SET graph_rank = ?3 WHERE root = ?1 AND path = ?2")?;
     for (path, score) in &plan.ranks {
@@ -367,6 +375,10 @@ pub(super) fn write_postgres(
             ],
         )?;
     }
+    transaction.execute(
+        "UPDATE cidx_rust.files SET graph_rank = NULL WHERE root = $1",
+        &[&root],
+    )?;
     let ranks: Vec<(&String, &f64)> = plan.ranks.iter().collect();
     for batch in ranks.chunks(POSTGRES_BATCH) {
         let paths: Vec<&str> = batch.iter().map(|(path, _)| path.as_str()).collect();
@@ -385,7 +397,8 @@ pub(super) fn write_postgres(
 #[derive(Debug)]
 pub(crate) enum GraphFailure {
     MissingSnapshot,
-    /// The snapshot was written before the graph or by a write that could not extract it.
+    /// The snapshot was written before the graph, or an update since could not read every stored
+    /// file's references from its stored content.
     GraphRequired,
 }
 
@@ -394,7 +407,7 @@ impl std::fmt::Display for GraphFailure {
         f.write_str(match self {
             Self::MissingSnapshot => "no snapshot for the selected directory. Run cidx index first",
             Self::GraphRequired => {
-                "the index predates the import and call graph. Run cidx index or cidx update to record it"
+                "the index has no complete import and call graph. Run cidx update, which reads the references of unchanged files and re-embeds changed ones, or cidx index"
             }
         })
     }

@@ -272,8 +272,15 @@ pub(crate) struct UpdateReport {
     files_embedded: Vec<String>,
     files_removed: Vec<String>,
     files_unchanged: usize,
-    /// The snapshot predated the graph, so the update read every file's references.
+    /// The snapshot had no complete graph, so the update read the references of every stored
+    /// file whose content still matches its stored hash.
     graph_backfilled: bool,
+    /// Every stored file's references are recorded, so the graph commands can read the snapshot.
+    graph_complete: bool,
+    /// Stored files the backfill skipped because their content changed and the update did not
+    /// re-embed them. `status` lists them among the changed files, and an update that re-embeds
+    /// them completes the graph.
+    graph_pending_files: usize,
     /// Named paths that are neither eligible nor stored, such as a typo or an excluded file.
     unknown: Vec<String>,
     /// The walker rules differ from the snapshot's, so the update considered every file.
@@ -401,7 +408,9 @@ pub(crate) fn update(
     let plan = freshness::plan_update(&state.files, &live.files, &candidates);
 
     let wanted: BTreeSet<&str> = plan.embed.iter().map(String::as_str).collect();
-    // A snapshot written before the graph needs every file's references, not only changed ones.
+    // A snapshot without a complete graph needs every file's references, not only changed ones.
+    // An unselected file's references must come from the content its stored hash and
+    // declarations describe, so a file that changed since is left for a later update.
     let backfill = !state.graph;
     let mut rows = Vec::new();
     let mut files = Vec::new();
@@ -417,7 +426,12 @@ pub(crate) fn update(
                 });
                 rows.extend(chunks);
                 references.push((path.to_owned(), found));
-            } else if backfill {
+            } else if backfill
+                && state
+                    .files
+                    .get(path)
+                    .is_some_and(|stored| stored.sha256 == sha256_hex(source.as_bytes()))
+            {
                 references.push((
                     path.to_owned(),
                     chunks::references_for(Path::new(path), source),
@@ -433,6 +447,18 @@ pub(crate) fn update(
         .filter(|path| !embedded.contains(*path) && state.files.contains_key(**path))
         .map(|path| (*path).to_owned());
     let removed_files: Vec<String> = plan.remove.iter().cloned().chain(vanished).collect();
+    let graph_pending = if backfill {
+        let read: BTreeSet<&str> = references.iter().map(|(path, _)| path.as_str()).collect();
+        let removed: BTreeSet<&str> = removed_files.iter().map(String::as_str).collect();
+        state
+            .files
+            .keys()
+            .filter(|path| !read.contains(path.as_str()) && !removed.contains(path.as_str()))
+            .count()
+    } else {
+        0
+    };
+    let references_complete = backfill && graph_pending == 0;
     let chunks_embedded = rows.len();
 
     let recent = commits::recent_pinned(root, super::RECENT_COMMITS)?;
@@ -460,6 +486,8 @@ pub(crate) fn update(
         files_removed: removed_files.clone(),
         files_unchanged: plan.unchanged,
         graph_backfilled: backfill,
+        graph_complete: !backfill || references_complete,
+        graph_pending_files: graph_pending,
         unknown: plan.unknown,
         rules_changed,
         commit_too_large,
@@ -478,7 +506,7 @@ pub(crate) fn update(
         removed_commits,
         rows,
         references,
-        references_complete: backfill,
+        references_complete,
         coverage: coverage(revision, &live.report, max_tokens),
         written_at,
         base_generation: Some(state.generation),
@@ -620,6 +648,142 @@ mod tests {
         let coverage = state.coverage.unwrap();
         assert_eq!(coverage.revision.as_deref(), Some(head.as_str()));
         assert_eq!(coverage.max_tokens, Some(64));
+    }
+
+    /// Rewrites a schema 5 SQLite index to the schema 4 shape, as before the graph migration.
+    fn downgrade_to_schema_4(db: &Path) {
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE edges;
+                 ALTER TABLE files DROP COLUMN graph_rank;
+                 ALTER TABLE repositories DROP COLUMN graph;
+                 PRAGMA user_version = 4;",
+            )
+            .unwrap();
+    }
+
+    fn calls(location: &Location) -> Vec<(String, String)> {
+        storage::read_graph(location.target(), &location.key)
+            .unwrap()
+            .edges
+            .into_iter()
+            .filter(|edge| edge.reference.kind == crate::graph::EdgeKind::Call)
+            .map(|edge| (edge.from_path, edge.reference.target))
+            .collect()
+    }
+
+    /// After the schema 5 upgrade, an update limited to `b.py` must not read `c.py`'s new call
+    /// from disk, because `c.py`'s stored hash and declarations describe its older content. The
+    /// graph stays incomplete, unranked and unreadable while search keeps working, until an
+    /// update re-embeds `c.py`.
+    #[test]
+    fn backfills_the_graph_only_from_content_matching_the_stored_hashes() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repository = scratch.path().join("repo");
+        std::fs::create_dir(&repository).unwrap();
+        git(&repository, &["init", "-q"]);
+        std::fs::write(repository.join("a.py"), "def a():\n    pass\n").unwrap();
+        std::fs::write(repository.join("b.py"), "def b():\n    a()\n").unwrap();
+        std::fs::write(repository.join("c.py"), "def c():\n    pass\n").unwrap();
+        git(&repository, &["add", "."]);
+        git(&repository, &["commit", "-qm", "initial"]);
+        let db = scratch.path().join("index.db");
+        let location = Location::open(&repository, Some(&db), false).unwrap();
+        let tokenizer = FullTokenizer::from_file(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/word-level-tokenizer.json"
+        )))
+        .unwrap();
+        let model = FixtureModel(tokenizer);
+        let identity = shared_checks::identity("one");
+        persist_with(
+            &location,
+            &model,
+            &identity,
+            64,
+            ModelPolicy::RequireMatch,
+            1_000,
+        )
+        .unwrap();
+        downgrade_to_schema_4(&db);
+        let state = |location: &Location| {
+            storage::read_state(location.target(), &location.key)
+                .unwrap()
+                .unwrap()
+                .snapshot
+                .unwrap()
+        };
+        assert!(!state(&location).graph);
+
+        std::fs::write(repository.join("b.py"), "def b():\n    a()\n    c()\n").unwrap();
+        std::fs::write(repository.join("c.py"), "def c():\n    b()\n").unwrap();
+        let limited = UpdateRequest {
+            files: vec!["b.py".into()],
+            ..UpdateRequest::default()
+        };
+        let report =
+            serde_json::to_value(update(&location, &model, &identity, &limited, 2_000).unwrap())
+                .unwrap();
+        assert_eq!(report["files_embedded"], serde_json::json!(["b.py"]));
+        assert_eq!(
+            (
+                &report["graph_backfilled"],
+                &report["graph_complete"],
+                &report["graph_pending_files"]
+            ),
+            (
+                &serde_json::json!(true),
+                &serde_json::json!(false),
+                &serde_json::json!(1)
+            )
+        );
+        let partial = state(&location);
+        assert!(!partial.graph);
+        assert_eq!(partial.edges.calls, 2, "only b.py's calls are stored");
+        assert!(matches!(
+            storage::read_graph(location.target(), &location.key)
+                .err()
+                .unwrap()
+                .downcast_ref(),
+            Some(storage::GraphFailure::GraphRequired)
+        ));
+        let storage::Target::Sqlite(path) = location.target() else {
+            unreachable!("the fixture uses SQLite")
+        };
+        let options = crate::retrieval::SearchOptions::default();
+        let filter = options.validate().unwrap();
+        let search = storage::read_sqlite(path, &location.key, &identity, |reader| {
+            crate::retrieval::run_query(reader, "def", &[1.0, 0.0], &options, &filter)
+        })
+        .unwrap();
+        let search = serde_json::to_value(search).unwrap();
+        let files: Vec<&str> = search["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|hit| hit["type"] == "file")
+            .map(|hit| hit["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(files.len(), 3, "search ignores the incomplete graph");
+
+        let all = UpdateRequest::default();
+        let report =
+            serde_json::to_value(update(&location, &model, &identity, &all, 3_000).unwrap())
+                .unwrap();
+        assert_eq!(report["files_embedded"], serde_json::json!(["c.py"]));
+        assert_eq!(report["graph_complete"], true);
+        assert!(state(&location).graph);
+        let mut found = calls(&location);
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                ("b.py".to_owned(), "a".to_owned()),
+                ("b.py".to_owned(), "c".to_owned()),
+                ("c.py".to_owned(), "b".to_owned()),
+            ]
+        );
     }
 
     #[test]

@@ -286,7 +286,8 @@ impl StatusReport {
             } else {
                 let _ = writeln!(
                     output,
-                    "Graph: not recorded. Run cidx update or cidx index to record it"
+                    "Graph: incomplete, {} edges stored. Search runs without graph ranks; run cidx update or cidx index to record every file's references",
+                    edges.total()
                 );
             }
         }
