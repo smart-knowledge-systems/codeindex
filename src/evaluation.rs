@@ -10,6 +10,9 @@ use clap::Args;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 const RECIPROCAL_RANK_LIMIT: u32 = 10;
+const LIVE_RESULT_LIMIT: u32 = 50;
+#[cfg(feature = "inference")]
+const _: () = assert!(LIVE_RESULT_LIMIT == crate::retrieval::MAX_LIMIT);
 
 #[derive(Args)]
 pub(crate) struct EvalArgs {
@@ -147,6 +150,16 @@ fn is_revision_prefix(revision: &str) -> bool {
         && revision
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn live_limit(k: &BTreeSet<u32>) -> io::Result<u32> {
+    let deepest = k.last().copied().unwrap_or_default();
+    if deepest > LIVE_RESULT_LIMIT {
+        return Err(io::Error::other(format!(
+            "live eval ranks at most {LIVE_RESULT_LIMIT} files per query, so --k cutoffs must be {LIVE_RESULT_LIMIT} or less"
+        )));
+    }
+    Ok(deepest.max(RECIPROCAL_RANK_LIMIT))
 }
 
 /// Fails unless the checkout containing `path` is at the dataset's revision,
@@ -434,11 +447,7 @@ pub(crate) fn run(args: EvalArgs) -> Result<(), Box<dyn Error>> {
     let (run, observed_revision): (Run, _) = match args.results.clone() {
         Some(path) => (read_json(&path)?, None),
         None => {
-            let limit = k
-                .last()
-                .copied()
-                .unwrap_or_default()
-                .max(RECIPROCAL_RANK_LIMIT);
+            let limit = live_limit(&k)?;
             let checkout = args.path.clone().unwrap_or_else(|| PathBuf::from("."));
             let revision = checkout_revision(&checkout, &dataset.corpus.revision)?;
             (search(&dataset, args, limit)?, Some(revision))
@@ -548,6 +557,14 @@ mod tests {
         assert_eq!(summary.at_k[&10].recall, 0.0);
         assert_eq!(summary.at_k[&11].recall, 1.0);
         assert_eq!(summary.mrr_at_10, Some(0.0));
+    }
+
+    #[test]
+    fn live_search_depth_covers_mrr_and_stops_at_the_search_limit() {
+        assert_eq!(live_limit(&BTreeSet::from([1, 5])).unwrap(), 10);
+        assert_eq!(live_limit(&BTreeSet::from([1, 50])).unwrap(), 50);
+        let error = live_limit(&BTreeSet::from([1, 51])).unwrap_err();
+        assert!(error.to_string().contains("--k cutoffs must be 50 or less"));
     }
 
     #[test]
