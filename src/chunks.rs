@@ -46,6 +46,8 @@ pub(super) fn with_tokenizer(
 pub(super) struct Chunk {
     name: String,
     kind: Kind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    heading_level: Option<u8>,
     pub(super) document_title: String,
     declaration_has_syntax_errors: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -185,6 +187,7 @@ struct Chunker<'a, F> {
 struct ChunkContext<'a> {
     kind: Kind,
     name: &'a str,
+    heading_level: Option<u8>,
     declaration_start_byte: Option<usize>,
     declaration_has_syntax_errors: bool,
 }
@@ -200,6 +203,7 @@ impl<F: Fn(&str, &str) -> gemlet::Result<usize>> Chunker<'_, F> {
         self.chunks.push(Chunk {
             name: context.name.to_owned(),
             kind: context.kind,
+            heading_level: context.heading_level,
             document_title: title.to_owned(),
             declaration_has_syntax_errors: context.declaration_has_syntax_errors,
             declaration_start_byte: context.declaration_start_byte,
@@ -253,6 +257,9 @@ impl<F: Fn(&str, &str) -> gemlet::Result<usize>> Chunker<'_, F> {
         let context = ChunkContext {
             kind,
             name,
+            heading_level: section
+                .and_then(markdown_heading)
+                .and_then(markdown_heading_level),
             declaration_start_byte: Some(declaration.start_byte()),
             declaration_has_syntax_errors: declaration.has_error(),
         };
@@ -344,6 +351,7 @@ impl<F: Fn(&str, &str) -> gemlet::Result<usize>> Chunker<'_, F> {
         let context = ChunkContext {
             kind: Kind::Text,
             name: title,
+            heading_level: None,
             declaration_start_byte: None,
             declaration_has_syntax_errors: false,
         };
@@ -473,10 +481,28 @@ fn markdown_declaration<'tree, 'src>(
 }
 
 fn markdown_heading(section: Node<'_>) -> Option<Node<'_>> {
-    (section.kind() == "section")
-        .then(|| section.named_child(0))
-        .flatten()
+    if section.kind() != "section" {
+        return None;
+    }
+    section
+        .named_child(0)
         .filter(|heading| matches!(heading.kind(), "atx_heading" | "setext_heading"))
+}
+
+fn markdown_heading_level(heading: Node<'_>) -> Option<u8> {
+    heading
+        .named_children(&mut heading.walk())
+        .find_map(|child| {
+            Some(match child.kind() {
+                "atx_h1_marker" | "setext_h1_underline" => 1,
+                "atx_h2_marker" | "setext_h2_underline" => 2,
+                "atx_h3_marker" => 3,
+                "atx_h4_marker" => 4,
+                "atx_h5_marker" => 5,
+                "atx_h6_marker" => 6,
+                _ => return None,
+            })
+        })
 }
 
 fn markdown_heading_path(section: Node<'_>, source: &str, name: &str) -> Option<String> {
@@ -801,6 +827,21 @@ mod tests {
                 .iter()
                 .any(|chunk| chunk.document_title == "Leaf")
         );
+    }
+
+    #[test]
+    fn serializes_atx_and_setext_heading_levels() {
+        for (source, level) in [
+            ("Introduction\n============\n", 1),
+            ("Overview\n--------\n", 2),
+            ("###### Detail\n", 6),
+        ] {
+            let report =
+                extract_file(Path::new("guide.md"), source, 2048, count_characters).unwrap();
+            let json = serde_json::to_value(report).unwrap();
+            assert_eq!(json["chunks"][0]["kind"], "heading");
+            assert_eq!(json["chunks"][0]["heading_level"], level);
+        }
     }
 
     #[test]

@@ -46,6 +46,7 @@ fn chunk_report_identifies_tokenizer_and_counts_continuation_context() {
         let end = window["end_byte"].as_u64().unwrap() as usize;
         assert_eq!(window["start_byte"], next);
         assert_eq!(window["declaration_start_byte"], 0);
+        assert!(window.get("heading_level").is_none());
         let title = if index == 0 {
             "work"
         } else {
