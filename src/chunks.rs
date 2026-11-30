@@ -1,10 +1,13 @@
 use std::error::Error;
 use std::io;
 use std::ops::Range;
+use std::path::Path;
 
 use gemlet::{FullTokenizer, Input};
 use serde::Serialize;
 use tree_sitter::{Node, Parser};
+
+use crate::source::SourceKind;
 
 #[derive(Serialize)]
 pub(super) struct ChunkReport {
@@ -22,11 +25,12 @@ impl ChunkReport {
 }
 
 pub(super) fn with_tokenizer(
+    path: &Path,
     source: &str,
     max_tokens: usize,
     tokenizer: &FullTokenizer,
 ) -> Result<ChunkReport, Box<dyn Error>> {
-    extract(source, max_tokens, |title, text| {
+    extract_file(path, source, max_tokens, |title, text| {
         tokenizer.token_count(Input::Document {
             text,
             title: Some(title),
@@ -57,6 +61,7 @@ enum Kind {
     Trait,
     Union,
     TypeAlias,
+    Text,
 }
 
 impl Kind {
@@ -135,7 +140,37 @@ struct Chunker<'a, F> {
     chunks: Vec<Chunk>,
 }
 
+struct ChunkContext<'a> {
+    kind: Kind,
+    name: &'a str,
+    declaration_start_byte: usize,
+    declaration_has_syntax_errors: bool,
+}
+
 impl<F: Fn(&str, &str) -> gemlet::Result<usize>> Chunker<'_, F> {
+    fn push_chunk(
+        &mut self,
+        range: Range<usize>,
+        context: &ChunkContext<'_>,
+        title: &str,
+        tokens: usize,
+    ) {
+        self.chunks.push(Chunk {
+            name: context.name.to_owned(),
+            kind: context.kind,
+            document_title: title.to_owned(),
+            declaration_has_syntax_errors: context.declaration_has_syntax_errors,
+            declaration_start_byte: context.declaration_start_byte,
+            start_byte: range.start,
+            end_byte: range.end,
+            start_line: self
+                .line_starts
+                .partition_point(|&start| start <= range.start),
+            end_line: self.line_starts.partition_point(|&start| start < range.end),
+            tokens,
+        });
+    }
+
     fn declaration(&mut self, declaration: Node<'_>) -> Result<(), Box<dyn Error>> {
         let (Some(kind), Some(name)) = (
             Kind::of(declaration),
@@ -150,7 +185,12 @@ impl<F: Fn(&str, &str) -> gemlet::Result<usize>> Chunker<'_, F> {
         let mut pending = vec![declaration.byte_range()];
         let mut boundaries = None;
         let mut continuation_title = None;
-        let declaration_has_syntax_errors = declaration.has_error();
+        let context = ChunkContext {
+            kind,
+            name,
+            declaration_start_byte: declaration.start_byte(),
+            declaration_has_syntax_errors: declaration.has_error(),
+        };
         while let Some(range) = pending.pop() {
             let text = &self.source[range.clone()];
             let mut title = if range.start == declaration.start_byte() {
@@ -164,20 +204,7 @@ impl<F: Fn(&str, &str) -> gemlet::Result<usize>> Chunker<'_, F> {
                 tokens = (self.count_tokens)(title, text)?;
             }
             if tokens <= self.max_tokens {
-                self.chunks.push(Chunk {
-                    name: name.to_owned(),
-                    kind,
-                    document_title: title.to_owned(),
-                    declaration_has_syntax_errors,
-                    declaration_start_byte: declaration.start_byte(),
-                    start_byte: range.start,
-                    end_byte: range.end,
-                    start_line: self
-                        .line_starts
-                        .partition_point(|&start| start <= range.start),
-                    end_line: self.line_starts.partition_point(|&start| start < range.end),
-                    tokens,
-                });
+                self.push_chunk(range, &context, title, tokens);
                 continue;
             }
             if boundaries.is_none() {
@@ -232,7 +259,76 @@ impl<F: Fn(&str, &str) -> gemlet::Result<usize>> Chunker<'_, F> {
     }
 }
 
-pub(super) fn extract(
+pub(super) fn extract_file(
+    path: &Path,
+    source: &str,
+    max_tokens: usize,
+    count_tokens: impl Fn(&str, &str) -> gemlet::Result<usize>,
+) -> Result<ChunkReport, Box<dyn Error>> {
+    match SourceKind::for_path(path) {
+        Some(SourceKind::Rust) => extract(source, max_tokens, count_tokens),
+        Some(SourceKind::Text) => {
+            let title = path.file_name().unwrap_or_default().to_string_lossy();
+            extract_text(source, &title, max_tokens, count_tokens)
+        }
+        None => {
+            Err(io::Error::other("chunks requires a supported source or documentation file").into())
+        }
+    }
+}
+
+fn line_starts(source: &str) -> Vec<usize> {
+    std::iter::once(0)
+        .chain(source.match_indices('\n').map(|(index, _)| index + 1))
+        .collect()
+}
+
+fn extract_text(
+    source: &str,
+    title: &str,
+    max_tokens: usize,
+    count_tokens: impl Fn(&str, &str) -> gemlet::Result<usize>,
+) -> Result<ChunkReport, Box<dyn Error>> {
+    let mut chunker = Chunker {
+        source,
+        line_starts: line_starts(source),
+        max_tokens,
+        count_tokens,
+        chunks: Vec::new(),
+    };
+    if !source.trim().is_empty() {
+        let context = ChunkContext {
+            kind: Kind::Text,
+            name: title,
+            declaration_start_byte: 0,
+            declaration_has_syntax_errors: false,
+        };
+        let boundaries: Vec<_> = chunker
+            .line_starts
+            .iter()
+            .skip(1)
+            .map(|&byte| Boundary { byte, depth: 0 })
+            .collect();
+        let mut pending: Vec<_> = std::iter::once(0..source.len()).collect();
+        while let Some(range) = pending.pop() {
+            let tokens = (chunker.count_tokens)(title, &source[range.clone()])?;
+            if tokens <= max_tokens {
+                chunker.push_chunk(range, &context, title, tokens);
+                continue;
+            }
+            let cut = split_point(source, &range, &boundaries).ok_or_else(|| {
+                io::Error::other("cannot fit source text with its document prompt")
+            })?;
+            pending.extend([cut..range.end, range.start..cut]);
+        }
+    }
+    Ok(ChunkReport {
+        has_syntax_errors: false,
+        chunks: chunker.chunks,
+    })
+}
+
+fn extract(
     source: &str,
     max_tokens: usize,
     count_tokens: impl Fn(&str, &str) -> gemlet::Result<usize>,
@@ -244,9 +340,7 @@ pub(super) fn extract(
         .ok_or_else(|| io::Error::other("could not parse Rust source"))?;
     let mut chunker = Chunker {
         source,
-        line_starts: std::iter::once(0)
-            .chain(source.match_indices('\n').map(|(i, _)| i + 1))
-            .collect(),
+        line_starts: line_starts(source),
         max_tokens,
         count_tokens,
         chunks: Vec::new(),

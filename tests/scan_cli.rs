@@ -33,16 +33,15 @@ fn walks_and_scans_without_returning_credentials() {
     ] {
         write(root, path, "fn example() {}\n");
     }
+    write(root, "main.PY", "print(42)\n");
+    write(root, "README.md", "# Project notes\n");
+    write(root, "Makefile", "all:\n\t@echo ok\n");
 
     write(root, ".env", "PASSWORD=example");
-    write(root, "binary.rs", b"\0\xff");
+    write(root, "binary.ts", b"\0\xff");
     write(root, "large.rs", vec![b'x'; 512 * 1024 + 1]);
     let sample = format!("gh{}_{}", "p", "a".repeat(36));
-    write(
-        root,
-        "sensitive.rs",
-        format!("const KEY: &str = \"{sample}\";\n"),
-    );
+    write(root, "sensitive.js", format!("const KEY = \"{sample}\";\n"));
     #[cfg(unix)]
     std::os::unix::fs::symlink(root.join("root-blocked.rs"), root.join("link.rs")).unwrap();
 
@@ -69,6 +68,9 @@ fn walks_and_scans_without_returning_credentials() {
     assert_eq!(
         files,
         [
+            "Makefile",
+            "README.md",
+            "main.PY",
             "nested/restored.rs",
             "nested/visible.rs",
             "root-blocked.rs",
@@ -79,9 +81,9 @@ fn walks_and_scans_without_returning_credentials() {
         report["skipped"],
         serde_json::json!([
             {"path": ".env", "reason": "credential_filename"},
-            {"path": "binary.rs", "reason": "binary_or_invalid_utf8"},
+            {"path": "binary.ts", "reason": "binary_or_invalid_utf8"},
             {"path": "large.rs", "reason": "too_large"},
-            {"path": "sensitive.rs", "reason": "credential_content", "rules": ["github-token"]}
+            {"path": "sensitive.js", "reason": "credential_content", "rules": ["github-token"]}
         ])
     );
 

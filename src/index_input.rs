@@ -34,7 +34,7 @@ pub(super) fn preview<'a>(
     let mut chunks = 0;
     let mut document_tokens = 0;
     let sources = root.visit(|path, source| {
-        let report = chunks::with_tokenizer(source, max_tokens, tokenizer)
+        let report = chunks::with_tokenizer(Path::new(path), source, max_tokens, tokenizer)
             .map_err(|error| io::Error::other(format!("could not chunk {path}: {error}")))?;
         let (count, tokens) = report.totals();
         files_with_chunks += usize::from(count > 0);
