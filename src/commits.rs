@@ -97,8 +97,9 @@ fn git(args: &[&str], configure_directory: impl FnOnce(&mut Command)) -> io::Res
     let status = child.wait()?;
     read?;
     if oversized {
-        return Err(io::Error::other(
-            "Git commit history exceeded the output limit",
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            "Git output exceeded the output limit",
         ));
     }
     Ok(Output {
@@ -201,13 +202,26 @@ pub(super) fn head_pinned(root: &ScanRoot) -> Result<Option<String>, Box<dyn Err
     })
 }
 
+/// The files a commit changed, as far as an update can name them.
+#[cfg(any(feature = "inference", test))]
+#[derive(Debug, PartialEq)]
+pub(super) enum CommitChanges {
+    Paths {
+        paths: Vec<String>,
+        /// Changed paths that are not valid UTF-8, shown lossily. The index cannot store them.
+        non_utf8: Vec<String>,
+    },
+    /// The diff exceeded the Git output limit, so the caller should consider every file.
+    TooLarge,
+}
+
 #[cfg(feature = "inference")]
 /// Paths under `root`, relative to it, that `revision` changed against its first parent, or
 /// against the empty tree for a root commit. Renames appear as a deletion and an addition.
 pub(super) fn changed_paths_pinned(
     root: &ScanRoot,
     revision: &str,
-) -> Result<Vec<String>, Box<dyn Error>> {
+) -> Result<CommitChanges, Box<dyn Error>> {
     with_pinned_git(root, |run_git| {
         let commit = format!("{revision}^{{commit}}");
         let resolved = run_git(&[
@@ -222,7 +236,7 @@ pub(super) fn changed_paths_pinned(
             return Err(io::Error::other(format!("unknown commit {revision}")).into());
         }
         let id = String::from_utf8_lossy(id).into_owned();
-        let output = run_git(&[
+        let diff = run_git(&[
             "diff-tree",
             "-r",
             "-z",
@@ -236,14 +250,28 @@ pub(super) fn changed_paths_pinned(
             "--relative",
             &id,
             "--",
-        ])?;
-        if !output.status.success() {
-            return Err(
-                io::Error::other(format!("could not list the files {revision} changed")).into(),
-            );
-        }
-        Ok(parse_paths(&output.stdout)?)
+        ]);
+        commit_changes(diff, revision)
     })
+}
+
+#[cfg(any(feature = "inference", test))]
+fn commit_changes(
+    diff: io::Result<Output>,
+    revision: &str,
+) -> Result<CommitChanges, Box<dyn Error>> {
+    let output = match diff {
+        Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
+            return Ok(CommitChanges::TooLarge);
+        }
+        diff => diff?,
+    };
+    if !output.status.success() {
+        return Err(
+            io::Error::other(format!("could not list the files {revision} changed")).into(),
+        );
+    }
+    Ok(parse_paths(&output.stdout))
 }
 
 /// Runs one Git command pinned to the root and returns its status and standard output.
@@ -251,18 +279,21 @@ pub(super) fn git_pinned(root: &ScanRoot, args: &[&str]) -> Result<Output, Box<d
     with_pinned_git(root, |run_git| Ok(run_git(args)?))
 }
 
-#[cfg(feature = "inference")]
-/// NUL-separated paths from Git's `-z` output.
-fn parse_paths(output: &[u8]) -> io::Result<Vec<String>> {
-    output
+#[cfg(any(feature = "inference", test))]
+/// NUL-separated paths from Git's `-z` output, setting aside those that are not UTF-8.
+fn parse_paths(output: &[u8]) -> CommitChanges {
+    let mut paths = Vec::new();
+    let mut non_utf8 = Vec::new();
+    for path in output
         .split(|&byte| byte == 0)
         .filter(|path| !path.is_empty())
-        .map(|path| {
-            std::str::from_utf8(path).map(str::to_owned).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "Git returned a non-UTF-8 path")
-            })
-        })
-        .collect()
+    {
+        match std::str::from_utf8(path) {
+            Ok(path) => paths.push(path.to_owned()),
+            Err(_) => non_utf8.push(String::from_utf8_lossy(path).into_owned()),
+        }
+    }
+    CommitChanges::Paths { paths, non_utf8 }
 }
 
 /// Runs Git with its working directory pinned to the opened root, so a renamed or replaced
@@ -379,6 +410,23 @@ fn parse_subjects(output: &[u8]) -> io::Result<Vec<CommitSubject>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sets_aside_non_utf8_paths_and_flags_an_oversized_diff() {
+        assert_eq!(
+            parse_paths(b"src/a.rs\0bad\xff.rs\0docs/b.md\0"),
+            CommitChanges::Paths {
+                paths: vec!["src/a.rs".into(), "docs/b.md".into()],
+                non_utf8: vec!["bad\u{fffd}.rs".into()],
+            }
+        );
+        let oversized = io::Error::new(io::ErrorKind::FileTooLarge, "too large");
+        assert_eq!(
+            commit_changes(Err(oversized), "HEAD").unwrap(),
+            CommitChanges::TooLarge
+        );
+        assert!(commit_changes(Err(io::Error::other("failed")), "HEAD").is_err());
+    }
 
     #[cfg(unix)]
     #[test]

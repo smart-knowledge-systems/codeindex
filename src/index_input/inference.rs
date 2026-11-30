@@ -243,6 +243,10 @@ pub(crate) struct UpdateReport {
     ignored: Vec<String>,
     /// The walker rules differ from the snapshot's, so the update considered every file.
     rules_changed: bool,
+    /// The `--commit` diff exceeded the Git output limit, so the update considered every file.
+    commit_too_large: bool,
+    /// Paths the commit changed that are not valid UTF-8, shown lossily. The update skipped them.
+    non_utf8_paths: Vec<String>,
     chunks_embedded: usize,
     commit_subjects_embedded: usize,
     commit_subjects_removed: usize,
@@ -251,9 +255,21 @@ pub(crate) struct UpdateReport {
     revision: Option<String>,
 }
 
-fn candidates(location: &Location, request: &UpdateRequest) -> Result<Candidates, Box<dyn Error>> {
+/// The files a request names, and what the commit diff could not name.
+struct Requested {
+    candidates: Candidates,
+    commit_too_large: bool,
+    non_utf8_paths: Vec<String>,
+}
+
+fn candidates(location: &Location, request: &UpdateRequest) -> Result<Requested, Box<dyn Error>> {
+    let mut requested = Requested {
+        candidates: Candidates::All,
+        commit_too_large: false,
+        non_utf8_paths: Vec::new(),
+    };
     if request.files.is_empty() && request.commit.is_none() {
-        return Ok(Candidates::All);
+        return Ok(requested);
     }
     let mut paths: BTreeSet<String> = request
         .files
@@ -261,9 +277,22 @@ fn candidates(location: &Location, request: &UpdateRequest) -> Result<Candidates
         .map(|path| freshness::normalize_path(path).map_err(io::Error::other))
         .collect::<Result<_, _>>()?;
     if let Some(commit) = &request.commit {
-        paths.extend(commits::changed_paths_pinned(&location.root, commit)?);
+        match commits::changed_paths_pinned(&location.root, commit)? {
+            commits::CommitChanges::Paths {
+                paths: changed,
+                non_utf8,
+            } => {
+                paths.extend(changed);
+                requested.non_utf8_paths = non_utf8;
+            }
+            commits::CommitChanges::TooLarge => {
+                requested.commit_too_large = true;
+                return Ok(requested);
+            }
+        }
     }
-    Ok(Candidates::Paths(paths))
+    requested.candidates = Candidates::Paths(paths);
+    Ok(requested)
 }
 
 /// Fails before any model work when the request or the stored snapshot rules out an update.
@@ -322,7 +351,11 @@ pub(crate) fn update(
     }
     let stored_coverage = state.coverage.ok_or(SearchFailure::CoverageRequired)?;
     let max_tokens = update_budget(&stored_coverage, request.max_tokens)?;
-    let mut candidates = candidates(location, request)?;
+    let Requested {
+        mut candidates,
+        commit_too_large,
+        non_utf8_paths,
+    } = candidates(location, request)?;
     let root = &location.root;
     let revision = commits::head_pinned(root)?;
     let live = LiveTree::walk(root)?;
@@ -384,6 +417,8 @@ pub(crate) fn update(
         files_unchanged: plan.unchanged,
         ignored: plan.ignored,
         rules_changed,
+        commit_too_large,
+        non_utf8_paths,
         chunks_embedded,
         commit_subjects_embedded,
         commit_subjects_removed: removed_commits.len(),
