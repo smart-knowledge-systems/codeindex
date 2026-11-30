@@ -200,7 +200,10 @@ fn intent_writes_agents_md_that_drift_compares_with_the_index() {
 
     let agents_md = fixture.root.join("AGENTS.md");
     let missing = failure(&fixture.run(&["drift"]));
-    assert!(missing.contains("AGENTS.md not found"), "{missing}");
+    assert!(
+        missing.contains("AGENTS.md not found. Generate it with cidx intent --out AGENTS.md"),
+        "{missing}"
+    );
     let out = agents_md.to_str().unwrap();
     assert!(stdout(&fixture.run(&["intent", "--out", out])).is_empty());
     assert_eq!(std::fs::read_to_string(&agents_md).unwrap(), markdown);
@@ -256,6 +259,29 @@ fn intent_writes_agents_md_that_drift_compares_with_the_index() {
 }
 
 #[test]
+fn intent_suggests_a_higher_limit_when_some_omissions_can_be_recovered() {
+    let fixture = Fixture::new(true);
+    rusqlite::Connection::open(&fixture.db)
+        .unwrap()
+        .execute(
+            "WITH RECURSIVE dirs(n) AS (
+                 SELECT 1 UNION ALL SELECT n + 1 FROM dirs WHERE n < 5000
+             )
+             INSERT INTO directories (root, path, summary)
+             SELECT ?1, 'dir' || n, '1 file (rs 1).' FROM dirs",
+            [fixture.root.to_str().unwrap()],
+        )
+        .unwrap();
+    for (limit, raises_limit) in [("2", true), ("5000", false)] {
+        let output = fixture.run(&["intent", "--limit", limit]);
+        let markdown = stdout(&output);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(markdown.contains("Raise --limit"), raises_limit);
+        assert_eq!(stderr.contains("Raise --limit"), raises_limit);
+    }
+}
+
+#[test]
 fn drift_refuses_an_explicit_directory() {
     let fixture = Fixture::new(true);
     let path = fixture.root.to_str().unwrap();
@@ -266,18 +292,24 @@ fn drift_refuses_an_explicit_directory() {
 
 #[cfg(unix)]
 #[test]
-fn drift_refuses_an_explicit_fifo_without_blocking() {
+fn drift_refuses_fifos_without_blocking() {
+    let fixture = Fixture::new(true);
+    let explicit = fixture.root.join("pipe.md");
+    let default = fixture.root.join("AGENTS.md");
+    for fifo in [&explicit, &default] {
+        assert!(command("mkfifo").arg(fifo).status().unwrap().success());
+    }
+    let explicit = explicit.to_str().unwrap();
+    assert_drift_refuses_fifo(&fixture, &["drift", "--agents-md", explicit], explicit);
+    assert_drift_refuses_fifo(&fixture, &["drift"], "AGENTS.md");
+}
+
+#[cfg(unix)]
+fn assert_drift_refuses_fifo(fixture: &Fixture, args: &[&str], path: &str) {
     use std::{io::Read, process::Stdio, sync::mpsc, thread, time::Duration};
 
-    let fixture = Fixture::new(true);
-    let fifo = fixture.root.join("pipe.md");
-    assert!(command("mkfifo").arg(&fifo).status().unwrap().success());
-    let path = fifo.to_str().unwrap();
     let mut child = fixture
-        .scoped_command(
-            command(env!("CARGO_BIN_EXE_cidx")),
-            &["drift", "--agents-md", path],
-        )
+        .scoped_command(command(env!("CARGO_BIN_EXE_cidx")), args)
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
@@ -286,7 +318,7 @@ fn drift_refuses_an_explicit_fifo_without_blocking() {
     let reader = thread::spawn(move || {
         let mut text = String::new();
         let read = stderr.read_to_string(&mut text).map(|_| text);
-        result.send(read).unwrap();
+        let _ = result.send(read);
     });
     let diagnostic = received.recv_timeout(Duration::from_secs(10));
     if diagnostic.is_err() {
@@ -324,7 +356,22 @@ fn drift_follows_root_agents_md_only_inside_the_repository() {
     for args in [&["drift"][..], &["drift", "--agents-md", path]] {
         let rejected = failure(&fixture.run(args));
         assert!(rejected.contains("AGENTS.md"), "{rejected}");
-        assert!(rejected.contains("inside the repository"), "{rejected}");
+        assert!(
+            rejected
+                .contains("absolute symlink target must begin with the canonical repository path"),
+            "{rejected}"
+        );
+    }
+
+    std::fs::remove_file(&link).unwrap();
+    symlink("missing.md", &link).unwrap();
+    for args in [&["drift"][..], &["drift", "--agents-md", path]] {
+        let rejected = failure(&fixture.run(args));
+        assert!(
+            rejected.contains("AGENTS.md symlink target is missing"),
+            "{rejected}"
+        );
+        assert!(!rejected.contains("Generate it"), "{rejected}");
     }
 }
 
@@ -585,25 +632,25 @@ mod mcp {
         )
         .unwrap();
         std::fs::create_dir(fixture.root.join("docs")).unwrap();
-        std::fs::write(fixture.root.join("docs/x.MD"), "## src\n\nNotes.\n").unwrap();
         std::fs::create_dir(fixture.root.join(".git")).unwrap();
         std::fs::write(fixture.root.join("docs/.gitignore"), "ignored.md\n").unwrap();
-        for path in [".env", ".git/config", ".git/details.md", "docs/ignored.md"] {
-            std::fs::write(fixture.root.join(path), "## private\n\nNotes.\n").unwrap();
+        for path in [
+            ".env",
+            ".git/config",
+            "docs/ignored.md",
+            "docs/unindexed.md",
+            "docs/x.md",
+        ] {
+            std::fs::write(fixture.root.join(path), "## src\n\nNotes.\n").unwrap();
         }
-        #[cfg(unix)]
-        {
-            std::fs::write(scratch.join("outside.md"), "## src\n\nOutside.\n").unwrap();
-            std::os::unix::fs::symlink(scratch.join("outside.md"), fixture.root.join("link.md"))
-                .unwrap();
-            std::fs::create_dir(fixture.root.join("docs/deep")).unwrap();
-            std::fs::write(
-                fixture.root.join("docs/deep/notes.md"),
-                "## src\n\nNotes.\n",
+        rusqlite::Connection::open(&fixture.db)
+            .unwrap()
+            .execute(
+                "INSERT INTO files (root, path, sha256, chunks, indexed_at)
+                 VALUES (?1, 'docs/x.md', 'sha', 1, 1000)",
+                [fixture.root.to_str().unwrap()],
             )
             .unwrap();
-            std::os::unix::fs::symlink("docs", fixture.root.join("linked-docs")).unwrap();
-        }
         let mut child = McpChild(
             command(env!("CARGO_BIN_EXE_cidx"))
                 .env("CIDX_DATA_DIR", "/nonexistent/cidx-test-data")
@@ -673,19 +720,23 @@ mod mcp {
         let cli = cli_json(&fixture.run(&["drift", "--json"]));
         assert_eq!(drift["structuredContent"], cli);
         assert_eq!(drift["structuredContent"]["fresh"], 3);
-        let nested = tool("drift", json!({"agentsMdPath": "docs/x.MD"}));
-        assert_eq!(nested["structuredContent"]["agents_md"], "docs/x.MD");
+        let nested = tool("drift", json!({"agentsMdPath": "docs/x.md"}));
+        assert_eq!(nested["structuredContent"]["agents_md"], "docs/x.md");
         assert_eq!(nested["structuredContent"]["stale"], 1);
 
-        for path in [".env", ".git/config", ".git/details.md", "docs/ignored.md"] {
+        for path in [
+            ".env",
+            ".git/config",
+            "docs/ignored.md",
+            "docs/unindexed.md",
+            "DOCS/X.md",
+            "./docs/x.md",
+        ] {
             let rejected = tool("drift", json!({"agents_md_path": path}));
             assert_eq!(rejected["isError"], true, "{path}: {rejected}");
-            assert!(
-                rejected["content"][0]["text"]
-                    .as_str()
-                    .unwrap()
-                    .contains(path),
-                "{rejected}"
+            assert_eq!(
+                rejected["content"][0]["text"],
+                format!("{path} is not an indexed Markdown file in this repository")
             );
         }
         for (name, arguments, message) in [
@@ -711,11 +762,6 @@ mod mcp {
                 "invalid path",
             ),
             (
-                "drift",
-                json!({"agents_md_path": "missing.md"}),
-                "missing.md not found",
-            ),
-            (
                 "search",
                 json!({"query": "parse", "includeSummary": true}),
                 "could not load the embedding model",
@@ -729,28 +775,29 @@ mod mcp {
         }
         #[cfg(unix)]
         {
-            for path in ["link.md", "linked-docs/deep/notes.md"] {
-                let rejected = tool("drift", json!({"agents_md_path": path}));
-                assert_eq!(rejected["isError"], true, "{rejected}");
-                let text = rejected["content"][0]["text"].as_str().unwrap();
-                assert!(text.contains(&format!("could not open {path}")), "{text}");
-                assert!(!text.contains(scratch.to_str().unwrap()), "{text}");
-            }
-            let root_agents = fixture.root.join("AGENTS.md");
-            std::fs::rename(&root_agents, fixture.root.join("CLAUDE.md")).unwrap();
-            std::os::unix::fs::symlink("CLAUDE.md", &root_agents).unwrap();
-            let linked = tool("drift", json!({}));
-            assert_eq!(linked["structuredContent"], cli);
-            std::fs::remove_file(&root_agents).unwrap();
-            std::os::unix::fs::symlink("docs/ignored.md", &root_agents).unwrap();
-            let rejected = tool("drift", json!({}));
+            std::fs::rename(fixture.root.join("docs"), scratch.join("docs")).unwrap();
+            std::os::unix::fs::symlink(scratch.join("docs"), fixture.root.join("docs")).unwrap();
+            let rejected = tool("drift", json!({"agents_md_path": "docs/x.md"}));
             assert_eq!(rejected["isError"], true, "{rejected}");
-            assert!(
-                rejected["content"][0]["text"]
-                    .as_str()
-                    .unwrap()
-                    .contains("AGENTS.md")
-            );
+            std::fs::remove_file(fixture.root.join("docs")).unwrap();
+        }
+        for (path, expected) in [
+            ("docs/x.md", "docs/x.md not found on disk"),
+            (
+                "AGENTS.md",
+                "AGENTS.md not found on disk. Generate it with cidx intent --out AGENTS.md",
+            ),
+        ] {
+            if path == "AGENTS.md" {
+                std::fs::remove_file(fixture.root.join(path)).unwrap();
+            } else {
+                std::fs::remove_dir_all(fixture.root.join("docs")).unwrap_or_else(|error| {
+                    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+                });
+            }
+            let rejected = tool("drift", json!({"agents_md_path": path}));
+            assert_eq!(rejected["isError"], true, "{rejected}");
+            assert_eq!(rejected["content"][0]["text"], expected);
         }
 
         let listed = tool(
