@@ -286,13 +286,11 @@ impl PathFilter {
             if directory.starts_with('/') || parts.contains(&"..") {
                 return Err("directories must be relative to the repository root");
             }
-            if parts.is_empty() {
-                return Ok(Self {
-                    extensions,
-                    directories: Vec::new(),
-                });
-            }
             normalized.push(parts.join("/"));
+        }
+        // The repository root includes every path, so it removes the directory filter.
+        if normalized.iter().any(String::is_empty) {
+            normalized.clear();
         }
         Ok(Self {
             extensions,
@@ -474,6 +472,12 @@ mod tests {
             assert_eq!(filter.includes(path), included, "{path}");
         }
         assert!(PathFilter::new(&[], &[".".into()]).unwrap().is_empty());
+        assert!(
+            PathFilter::new(&[], &["src".into(), "./".into()])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(PathFilter::new(&[], &[".".into(), "../x".into()]).is_err());
         assert!(
             PathFilter::new(&["ts".into()], &[])
                 .unwrap()
