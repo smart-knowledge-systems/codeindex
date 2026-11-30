@@ -9,7 +9,7 @@ pub(crate) use state::{
     IndexState, SnapshotState, StoredCoverage, StoredFile, StoredIdentity, read_state,
 };
 mod prune;
-pub(crate) use prune::{PruneReport, prune};
+pub(crate) use prune::{PruneReport, PruneScope, RootPresence, prune};
 
 #[cfg(any(feature = "inference", test))]
 use std::collections::HashMap;
@@ -1601,66 +1601,64 @@ pub(crate) mod shared_checks {
         assert_eq!(rewritten.coverage.unwrap().indexed_at, Some(9_000));
     }
 
-    /// Prunes a root whose directory is gone and chunks no file state explains.
+    /// Prunes only the selected root unless every root is in scope, removes a root whose
+    /// directory is gone, and keeps one whose parent directory is gone too.
     pub(crate) fn check_prune(target: Target<'_>, orphan_chunk: impl FnOnce()) {
         let model = identity("one");
-        write(
-            target,
-            "/gone",
-            &model,
-            ModelPolicy::RequireMatch,
-            &full_write(vec![chunk("a.rs", 0, "a"), chunk("b.rs", 0, "b")]),
-        )
-        .unwrap();
-        write(
-            target,
-            "/present",
-            &model,
-            ModelPolicy::RequireMatch,
-            &full_write(vec![chunk("a.rs", 0, "a")]),
-        )
-        .unwrap();
-        orphan_chunk();
-        let is_missing = |root: &str| root == "/gone";
-        let planned = prune(target, true, is_missing).unwrap();
-        assert_eq!(planned.roots, ["/gone"]);
-        assert_eq!((planned.embeddings, planned.files), (3, 2));
-        assert!(
-            read_state(target, "/gone")
-                .unwrap()
-                .unwrap()
-                .snapshot
-                .is_some()
-        );
-        let pruned = prune(target, false, is_missing).unwrap();
-        assert_eq!(
-            (
-                pruned.roots,
-                pruned.embeddings,
-                pruned.files,
-                pruned.keyword_rows
-            ),
-            (
-                planned.roots,
-                planned.embeddings,
-                planned.files,
-                planned.keyword_rows
+        let snapshots: [(&str, &[&str]); 3] = [
+            ("/gone", &["a.rs", "b.rs"]),
+            ("/offline", &["a.rs"]),
+            ("/present", &["a.rs"]),
+        ];
+        for (root, paths) in snapshots {
+            let rows = paths.iter().map(|path| chunk(path, 0, path)).collect();
+            write(
+                target,
+                root,
+                &model,
+                ModelPolicy::RequireMatch,
+                &full_write(rows),
             )
-        );
-        assert!(
-            read_state(target, "/gone")
-                .unwrap()
-                .unwrap()
-                .snapshot
-                .is_none()
-        );
-        let present = read_state(target, "/present")
-            .unwrap()
-            .unwrap()
-            .snapshot
             .unwrap();
+        }
+        orphan_chunk();
+        let presence = |root: &str| match root {
+            "/gone" => RootPresence::Missing,
+            "/offline" => RootPresence::Unreachable,
+            _ => RootPresence::Present,
+        };
+        let snapshot = |root| read_state(target, root).unwrap().unwrap().snapshot;
+        let counts = |report: &PruneReport| {
+            (
+                report.roots.clone(),
+                report.unreachable.clone(),
+                report.embeddings,
+                report.files,
+            )
+        };
+
+        let own = prune(target, PruneScope::Root("/present"), false, presence).unwrap();
+        assert_eq!(counts(&own), (vec![], vec![], 1, 0));
+        assert!(snapshot("/gone").is_some());
+        let present = snapshot("/present").unwrap();
         assert_eq!((present.chunks, present.files.len()), (1, 1));
-        assert!(prune(target, false, is_missing).unwrap().is_clean());
+
+        let planned = prune(target, PruneScope::AllRoots, true, presence).unwrap();
+        assert_eq!(
+            counts(&planned),
+            (vec!["/gone".into()], vec!["/offline".into()], 2, 2)
+        );
+        assert!(snapshot("/gone").is_some());
+        let pruned = prune(target, PruneScope::AllRoots, false, presence).unwrap();
+        assert_eq!(counts(&pruned), counts(&planned));
+        assert_eq!(pruned.keyword_rows, planned.keyword_rows);
+        assert!(snapshot("/gone").is_none());
+        assert!(snapshot("/offline").is_some());
+        assert!(
+            prune(target, PruneScope::AllRoots, false, presence)
+                .unwrap()
+                .is_clean()
+        );
     }
 }
 

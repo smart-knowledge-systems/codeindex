@@ -224,31 +224,41 @@ fn reports_status_and_fails_checks_until_the_index_is_current() {
 }
 
 #[test]
-fn prunes_snapshots_of_missing_directories() {
+fn prunes_only_the_selected_root_unless_all_roots_are_named() {
     let fixture = Fixture::new();
     fixture.store(&[("a.rs", "fn a() {}\n")], "rules");
+    let gone = fixture.repository.with_file_name("gone");
+    let gone = gone.to_str().unwrap();
+    let unmounted = "/nonexistent/cidx-volume/repo";
     let connection = rusqlite::Connection::open(&fixture.db).unwrap();
-    connection
-        .execute(
-            "INSERT INTO repositories (root, backend, fingerprint, dimensions)
-             VALUES ('/nonexistent/cidx-pruned-root', 'fixture', 'one', 2)",
-            [],
-        )
-        .unwrap();
-    let planned = json(&fixture.run("prune", &["--dry-run", "--json"]));
+    for root in [gone, unmounted] {
+        connection
+            .execute(
+                "INSERT INTO repositories (root, backend, fingerprint, dimensions)
+                 VALUES (?1, 'fixture', 'one', 2)",
+                [root],
+            )
+            .unwrap();
+    }
+    let own = json(&fixture.run("prune", &["--dry-run", "--json"]));
+    assert_eq!(own["roots"], serde_json::json!([]), "{own}");
+
+    let planned = json(&fixture.run("prune", &["--all-roots", "--dry-run", "--json"]));
     assert_eq!(planned["dry_run"], true);
-    assert_eq!(planned["roots"][0], "/nonexistent/cidx-pruned-root");
-    let pruned = json(&fixture.run("prune", &["--json"]));
-    assert_eq!(pruned["roots"], planned["roots"]);
-    let clean = fixture.run("prune", &[]);
-    assert_eq!(
-        String::from_utf8_lossy(&clean.stdout),
-        "Nothing to prune.\n"
-    );
+    assert_eq!(planned["roots"], serde_json::json!([gone]));
+    assert_eq!(planned["unreachable"], serde_json::json!([unmounted]));
+
+    let db = fixture.db.to_str().unwrap();
+    let named = json(&cidx(&["prune", gone, "--db", db, "--json"]));
+    assert_eq!(named["roots"], serde_json::json!([gone]), "{named}");
+    let clean = fixture.run("prune", &["--all-roots"]);
+    let text = String::from_utf8_lossy(&clean.stdout);
+    assert!(text.starts_with("Nothing to prune.\n"), "{text}");
+    assert!(text.contains(unmounted), "{text}");
     let remaining: i64 = connection
         .query_row("SELECT count(*) FROM repositories", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(remaining, 1);
+    assert_eq!(remaining, 2);
 
     let empty = tempfile::tempdir().unwrap();
     let missing_index = empty.path().join("absent.db");

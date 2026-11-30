@@ -143,12 +143,16 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Remove snapshots of directories that no longer exist and rows no snapshot explains.
+    /// Remove this directory's rows that no snapshot explains, or its snapshot once it is gone.
     Prune {
+        /// The indexed directory, which may no longer exist.
         #[arg(default_value = ".")]
         path: PathBuf,
         #[command(flatten)]
         store: StoreArgs,
+        /// Prune every root in the index, removing those whose directory is gone.
+        #[arg(long)]
+        all_roots: bool,
         /// Report what would be removed without removing it.
         #[arg(long)]
         dry_run: bool,
@@ -539,14 +543,15 @@ fn run() -> Result<(), Box<dyn Error>> {
         Command::Prune {
             path,
             store,
+            all_roots,
             dry_run,
             json,
         } => {
-            let target_root = path.canonicalize()?;
+            let key = prune_key(&path)?;
             let db = store
                 .db
                 .clone()
-                .unwrap_or_else(|| target_root.join(location::DEFAULT_SQLITE_NAME));
+                .unwrap_or_else(|| Path::new(&key).join(location::DEFAULT_SQLITE_NAME));
             let connection;
             let target = if store.postgres {
                 connection = location::database_url()?;
@@ -554,13 +559,16 @@ fn run() -> Result<(), Box<dyn Error>> {
             } else {
                 storage::Target::Sqlite(&db)
             };
-            let report = storage::prune(target, dry_run, |root| {
-                matches!(Path::new(root).try_exists(), Ok(false))
-            })?;
+            let scope = if all_roots {
+                storage::PruneScope::AllRoots
+            } else {
+                storage::PruneScope::Root(&key)
+            };
+            let report = storage::prune(target, scope, dry_run, root_presence)?;
             if json {
                 write_report(&report)
             } else {
-                write_text(&prune_text(&report))
+                write_text(&(prune_text(&report) + &unreachable_text(&report)))
             }
         }
         Command::InstallHook {
@@ -764,6 +772,37 @@ fn hook_command(
     Ok(hooks::update_command(&utf8(&cidx)?, &arguments))
 }
 
+/// The snapshot key of `path`: its canonical path, or for a directory that is gone, its
+/// canonical parent joined with its name.
+fn prune_key(path: &Path) -> Result<String, Box<dyn Error>> {
+    let path = std::path::absolute(path)?;
+    let resolved = match path.canonicalize() {
+        Ok(resolved) => resolved,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match (path.parent().map(Path::canonicalize), path.file_name()) {
+                (Some(Ok(parent)), Some(name)) => parent.join(name),
+                _ => path,
+            }
+        }
+        Err(error) => return Err(error.into()),
+    };
+    Ok(resolved
+        .into_os_string()
+        .into_string()
+        .map_err(|_| io::Error::other("the repository root must be valid UTF-8"))?)
+}
+
+/// A root is missing only while its parent directory exists, so an unmounted volume or a
+/// removed ancestor does not cost the snapshot.
+fn root_presence(root: &str) -> storage::RootPresence {
+    let path = Path::new(root);
+    match path.try_exists() {
+        Ok(true) => storage::RootPresence::Present,
+        Ok(false) if path.parent().is_some_and(Path::is_dir) => storage::RootPresence::Missing,
+        Ok(false) | Err(_) => storage::RootPresence::Unreachable,
+    }
+}
+
 fn prune_text(report: &storage::PruneReport) -> String {
     if report.is_clean() {
         return "Nothing to prune.\n".to_owned();
@@ -783,6 +822,16 @@ fn prune_text(report: &storage::PruneReport) -> String {
         ));
     }
     output
+}
+
+fn unreachable_text(report: &storage::PruneReport) -> String {
+    report
+        .unreachable
+        .iter()
+        .map(|root| {
+            format!("Kept the snapshot of {root}: its parent directory is missing too, as on an unmounted volume\n")
+        })
+        .collect()
 }
 
 #[cfg(not(feature = "inference"))]

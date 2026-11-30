@@ -8,12 +8,46 @@ use super::{
     open_sqlite, resolve_sqlite_search_path, sqlite_state,
 };
 
+/// Whether an indexed root's directory is still on this machine.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum RootPresence {
+    Present,
+    /// The directory is gone while its parent directory exists.
+    Missing,
+    /// Neither the directory nor its parent can be found, as on an unmounted volume. Prune keeps
+    /// such a snapshot because the directory may come back.
+    Unreachable,
+}
+
+/// The roots a prune examines.
+#[derive(Clone, Copy)]
+pub(crate) enum PruneScope<'a> {
+    Root(&'a str),
+    AllRoots,
+}
+
+impl PruneScope<'_> {
+    fn roots(self) -> Vec<String> {
+        match self {
+            Self::Root(root) => vec![root.to_owned()],
+            Self::AllRoots => Vec::new(),
+        }
+    }
+
+    fn all(self) -> bool {
+        matches!(self, Self::AllRoots)
+    }
+}
+
 /// Rows a prune removed, or would remove with `dry_run`.
 #[derive(Serialize)]
 pub(crate) struct PruneReport {
     pub(crate) dry_run: bool,
+    pub(crate) all_roots: bool,
     /// Indexed roots whose directory no longer exists.
     pub(crate) roots: Vec<String>,
+    /// Indexed roots kept because their parent directory is missing too.
+    pub(crate) unreachable: Vec<String>,
     pub(crate) embeddings: u64,
     pub(crate) files: u64,
     /// SQLite keyword rows. PostgreSQL keeps keyword terms on the embedding rows.
@@ -26,6 +60,23 @@ impl PruneReport {
     }
 }
 
+/// Splits the scoped roots into those to remove and those to keep as unreachable.
+fn classify(
+    roots: Vec<String>,
+    presence: impl Fn(&str) -> RootPresence,
+) -> (Vec<String>, Vec<String>) {
+    let mut dead = Vec::new();
+    let mut unreachable = Vec::new();
+    for root in roots {
+        match presence(&root) {
+            RootPresence::Present => {}
+            RootPresence::Missing => dead.push(root),
+            RootPresence::Unreachable => unreachable.push(root),
+        }
+    }
+    (dead, unreachable)
+}
+
 fn require_current(backend: &str, version: i32) -> io::Result<()> {
     if version < SCHEMA_VERSION {
         return Err(io::Error::other(format!(
@@ -35,24 +86,26 @@ fn require_current(backend: &str, version: i32) -> io::Result<()> {
     check_version(backend, version)
 }
 
-/// Removes every root for which `is_missing` holds, then rows that no stored parent explains:
-/// chunks of a covered root without file state, and rows of roots that are gone. With `dry_run`
-/// the same deletions run and roll back, so the counts match a real prune.
+/// Removes the scoped roots whose directory is missing, then the scoped rows that no stored
+/// parent explains: chunks of a covered root without file state, and rows of roots that are gone.
+/// With `dry_run` the same deletions run and roll back, so the counts match a real prune.
 pub(crate) fn prune(
     target: Target<'_>,
+    scope: PruneScope<'_>,
     dry_run: bool,
-    is_missing: impl Fn(&str) -> bool,
+    presence: impl Fn(&str) -> RootPresence,
 ) -> Result<PruneReport, Box<dyn Error>> {
     match target {
-        Target::Sqlite(path) => prune_sqlite(path, dry_run, is_missing),
-        Target::Postgres(connection) => prune_postgres(connection, dry_run, is_missing),
+        Target::Sqlite(path) => prune_sqlite(path, scope, dry_run, presence),
+        Target::Postgres(connection) => prune_postgres(connection, scope, dry_run, presence),
     }
 }
 
 fn prune_sqlite(
     path: &std::path::Path,
+    scope: PruneScope<'_>,
     dry_run: bool,
-    is_missing: impl Fn(&str) -> bool,
+    presence: impl Fn(&str) -> RootPresence,
 ) -> Result<PruneReport, Box<dyn Error>> {
     let resolved = resolve_sqlite_search_path(path)?;
     if !resolved.try_exists()? {
@@ -68,15 +121,27 @@ fn prune_sqlite(
         }
         SqliteState::Owned(version) => require_current("SQLite", version)?,
     }
-    let roots: Vec<String> = transaction
-        .prepare("SELECT root FROM repositories ORDER BY root")?
-        .query_map([], |row| row.get(0))?
-        .collect::<Result<_, _>>()?;
-    let dead: Vec<String> = roots.into_iter().filter(|root| is_missing(root)).collect();
+    let all = scope.all();
     transaction.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS dead_roots (root TEXT PRIMARY KEY);
-         DELETE FROM temp.dead_roots;",
+         CREATE TEMP TABLE IF NOT EXISTS scope_roots (root TEXT PRIMARY KEY);
+         DELETE FROM temp.dead_roots;
+         DELETE FROM temp.scope_roots;",
     )?;
+    {
+        let mut insert = transaction.prepare("INSERT INTO temp.scope_roots (root) VALUES (?1)")?;
+        for root in scope.roots() {
+            insert.execute([root])?;
+        }
+    }
+    let roots: Vec<String> = transaction
+        .prepare(
+            "SELECT root FROM repositories
+             WHERE ?1 OR root IN (SELECT root FROM temp.scope_roots) ORDER BY root",
+        )?
+        .query_map([all], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    let (dead, unreachable) = classify(roots, presence);
     {
         let mut insert = transaction.prepare("INSERT INTO temp.dead_roots (root) VALUES (?1)")?;
         for root in &dead {
@@ -85,21 +150,24 @@ fn prune_sqlite(
     }
     let mut embeddings = transaction.execute(
         "DELETE FROM embeddings WHERE kind = 'chunk'
+         AND (?1 OR root IN (SELECT root FROM temp.scope_roots))
          AND root IN (SELECT root FROM repositories WHERE rules_sha256 IS NOT NULL)
          AND NOT EXISTS (
              SELECT 1 FROM files f WHERE f.root = embeddings.root AND f.path = embeddings.key
          )",
-        [],
+        [all],
     )?;
     embeddings += transaction.execute(
         "DELETE FROM embeddings WHERE root IN (SELECT root FROM temp.dead_roots)
-         OR root NOT IN (SELECT root FROM repositories)",
-        [],
+         OR ((?1 OR root IN (SELECT root FROM temp.scope_roots))
+             AND root NOT IN (SELECT root FROM repositories))",
+        [all],
     )?;
     let files = transaction.execute(
         "DELETE FROM files WHERE root IN (SELECT root FROM temp.dead_roots)
-         OR root NOT IN (SELECT root FROM repositories)",
-        [],
+         OR ((?1 OR root IN (SELECT root FROM temp.scope_roots))
+             AND root NOT IN (SELECT root FROM repositories))",
+        [all],
     )?;
     transaction.execute(
         "DELETE FROM repositories WHERE root IN (SELECT root FROM temp.dead_roots)",
@@ -107,12 +175,15 @@ fn prune_sqlite(
     )?;
     let keyword_rows = transaction.execute(
         "DELETE FROM embedding_terms WHERE rowid IN (
-             SELECT t.rowid FROM embedding_terms t WHERE NOT EXISTS (
+             SELECT t.rowid FROM embedding_terms t
+             WHERE (?1 OR t.root IN (SELECT root FROM temp.scope_roots)
+                    OR t.root IN (SELECT root FROM temp.dead_roots))
+             AND NOT EXISTS (
                  SELECT 1 FROM embeddings e
                  WHERE (e.root, e.kind, e.key, e.ordinal) = (t.root, t.kind, t.key, t.ordinal)
              )
          )",
-        [],
+        [all],
     )?;
     if dry_run {
         transaction.rollback()?;
@@ -121,7 +192,9 @@ fn prune_sqlite(
     }
     Ok(PruneReport {
         dry_run,
+        all_roots: all,
         roots: dead,
+        unreachable,
         embeddings: embeddings as u64,
         files: files as u64,
         keyword_rows: keyword_rows as u64,
@@ -130,8 +203,9 @@ fn prune_sqlite(
 
 fn prune_postgres(
     connection: &str,
+    scope: PruneScope<'_>,
     dry_run: bool,
-    is_missing: impl Fn(&str) -> bool,
+    presence: impl Fn(&str) -> RootPresence,
 ) -> Result<PruneReport, Box<dyn Error>> {
     let mut client = connect_postgres(connection)?;
     let mut transaction = client.transaction()?;
@@ -153,27 +227,37 @@ fn prune_postgres(
         return Err(io::Error::other("PostgreSQL schema does not belong to cidx").into());
     }
     require_current("PostgreSQL", metadata.try_get(1)?)?;
+    let all = scope.all();
+    let scoped = scope.roots();
     let roots: Vec<String> = transaction
         .query(
-            "SELECT root FROM cidx_rust.repositories ORDER BY root COLLATE \"C\" FOR UPDATE",
-            &[],
+            "SELECT root FROM cidx_rust.repositories WHERE $1 OR root = ANY($2)
+             ORDER BY root COLLATE \"C\" FOR UPDATE",
+            &[&all, &scoped],
         )?
         .iter()
         .map(|row| row.try_get(0))
         .collect::<Result<_, _>>()?;
-    let dead: Vec<String> = roots.into_iter().filter(|root| is_missing(root)).collect();
+    let (dead, unreachable) = classify(roots, presence);
     let mut embeddings = transaction.execute(
         "DELETE FROM cidx_rust.embeddings e WHERE e.kind = 'chunk'
+         AND ($1 OR e.root = ANY($2))
          AND e.root IN (SELECT root FROM cidx_rust.repositories WHERE rules_sha256 IS NOT NULL)
          AND NOT EXISTS (SELECT 1 FROM cidx_rust.files f WHERE f.root = e.root AND f.path = e.key)",
-        &[],
+        &[&all, &scoped],
     )?;
     embeddings += transaction.execute(
-        "DELETE FROM cidx_rust.embeddings WHERE root = ANY($1)",
-        &[&dead],
+        "DELETE FROM cidx_rust.embeddings WHERE root = ANY($3)
+         OR (($1 OR root = ANY($2))
+             AND root NOT IN (SELECT root FROM cidx_rust.repositories))",
+        &[&all, &scoped, &dead],
     )?;
-    let files =
-        transaction.execute("DELETE FROM cidx_rust.files WHERE root = ANY($1)", &[&dead])?;
+    let files = transaction.execute(
+        "DELETE FROM cidx_rust.files WHERE root = ANY($3)
+         OR (($1 OR root = ANY($2))
+             AND root NOT IN (SELECT root FROM cidx_rust.repositories))",
+        &[&all, &scoped, &dead],
+    )?;
     transaction.execute(
         "DELETE FROM cidx_rust.repositories WHERE root = ANY($1)",
         &[&dead],
@@ -185,7 +269,9 @@ fn prune_postgres(
     }
     Ok(PruneReport {
         dry_run,
+        all_roots: all,
         roots: dead,
+        unreachable,
         embeddings,
         files,
         keyword_rows: 0,
