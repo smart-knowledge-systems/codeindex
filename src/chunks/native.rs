@@ -53,8 +53,8 @@ fn go_declaration<'tree, 'src>(
         }
         "function_declaration" => Kind::Function,
         "method_declaration" | "method_elem" => Kind::Method,
-        "const_spec" => Kind::Constant,
-        "var_spec" => Kind::Property,
+        "const_spec" if go_package_scope(node) => Kind::Constant,
+        "var_spec" if go_package_scope(node) => Kind::Property,
         "type_alias" => Kind::TypeAlias,
         "type_spec" => {
             let ty = node.child_by_field_name("type")?;
@@ -72,6 +72,17 @@ fn go_declaration<'tree, 'src>(
         _ => return None,
     };
     Declaration::named(kind, node, node.child_by_field_name("name")?, source)
+}
+
+fn go_package_scope(spec: Node<'_>) -> bool {
+    std::iter::successors(spec.parent(), Node::parent)
+        .find(|node| {
+            !matches!(
+                node.kind(),
+                "const_declaration" | "var_declaration" | "var_spec_list"
+            )
+        })
+        .is_some_and(|node| node.kind() == "source_file")
 }
 
 fn c_declaration<'tree, 'src>(

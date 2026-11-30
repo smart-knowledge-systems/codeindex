@@ -747,6 +747,45 @@ mod tests {
     }
 
     #[test]
+    fn function_locals_are_not_declarations() {
+        for (path, source, member) in [
+            (
+                "test.go",
+                "package main\n\nconst Limit = 1\n\nfunc run() int {\n\tconst local = 2\n\tvar other = local\n\treturn other\n}\n",
+                "Limit",
+            ),
+            (
+                "test.kt",
+                "val limit = 1\nclass Runner {\n    val count = 0\n    fun run(): Int {\n        val local = 2\n        var other = local\n        return other\n    }\n}\n",
+                "count",
+            ),
+            (
+                "test.scala",
+                "object Runner {\n  val count = 0\n  def run(): Int = {\n    val local = 2\n    var other = local\n    other\n  }\n}\n",
+                "count",
+            ),
+            (
+                "test.swift",
+                "struct Runner {\n    var count = 0\n    func run() -> Int {\n        let local = 2\n        var other = local\n        return other\n    }\n}\n",
+                "count",
+            ),
+        ] {
+            let report = extract_file(Path::new(path), source, 2048, count_characters).unwrap();
+            assert!(!report.has_syntax_errors, "{path}");
+            let names: Vec<_> = report
+                .chunks
+                .iter()
+                .map(|chunk| chunk.name.as_str())
+                .collect();
+            assert!(names.contains(&member), "{path}: {names:?}");
+            assert!(
+                !names.iter().any(|name| ["local", "other"].contains(name)),
+                "{path}: {names:?}"
+            );
+        }
+    }
+
+    #[test]
     fn indexes_uncovered_text_and_recovers_files_without_declarations() {
         let source = "import café\n\ndef run():\n    return café.load()\n\nrun()\n";
         let report = extract_file(Path::new("test.py"), source, 2048, count_characters).unwrap();

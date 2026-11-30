@@ -92,6 +92,11 @@ fn csharp<'tree, 'src>(node: Node<'tree>, source: &'src str) -> Option<Declarati
     )
 }
 
+fn parent_is(node: Node<'_>, kinds: &[&str]) -> bool {
+    node.parent()
+        .is_some_and(|parent| kinds.contains(&parent.kind()))
+}
+
 fn has_keyword(node: Node<'_>, keyword: &str) -> bool {
     node.children(&mut node.walk())
         .any(|child| child.kind() == keyword)
@@ -121,7 +126,11 @@ fn kotlin<'tree, 'src>(node: Node<'tree>, source: &'src str) -> Option<Declarati
             _ => Kind::Function,
         },
         "type_alias" => Kind::TypeAlias,
-        "property_declaration" => Kind::Property,
+        "property_declaration"
+            if parent_is(node, &["source_file", "class_body", "enum_class_body"]) =>
+        {
+            Kind::Property
+        }
         "enum_entry" => Kind::Constant,
         _ => return None,
     };
@@ -163,7 +172,9 @@ fn scala<'tree, 'src>(node: Node<'tree>, source: &'src str) -> Option<Declaratio
         }
         "type_definition" => Kind::TypeAlias,
         "given_definition" => Kind::Implementation,
-        "val_definition" | "var_definition" | "val_declaration" | "var_declaration" => {
+        "val_definition" | "var_definition" | "val_declaration" | "var_declaration"
+            if parent_is(node, &["compilation_unit", "template_body", "enum_body"]) =>
+        {
             Kind::Property
         }
         _ => return None,
@@ -204,7 +215,12 @@ fn swift<'tree, 'src>(node: Node<'tree>, source: &'src str) -> Option<Declaratio
                     .or_else(|| first_named_child(node, &["function_body"])),
             });
         }
-        "property_declaration" | "protocol_property_declaration" => Kind::Property,
+        "property_declaration"
+            if parent_is(node, &["source_file", "class_body", "enum_class_body"]) =>
+        {
+            Kind::Property
+        }
+        "protocol_property_declaration" => Kind::Property,
         "enum_entry" => Kind::Constant,
         "typealias_declaration" | "associatedtype_declaration" => Kind::TypeAlias,
         _ => return None,
