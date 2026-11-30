@@ -798,6 +798,37 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_imports_share_one_text_window() {
+        for (path, source, imports) in [
+            (
+                "test.c",
+                "#include <stdio.h>\n#include \"run.h\"\n\nint run(void) { return 0; }\n",
+                "#include <stdio.h>\n#include \"run.h\"\n\n",
+            ),
+            (
+                "test.go",
+                "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n)\n\nfunc run() {}\n",
+                "\n\nimport (\n\t\"fmt\"\n\t\"os\"\n)\n\n",
+            ),
+            (
+                "test.zig",
+                "const std = @import(\"std\");\nconst run = @import(\"run.zig\");\n\npub fn main() void {}\n",
+                "const std = @import(\"std\");\nconst run = @import(\"run.zig\");\n\n",
+            ),
+        ] {
+            let report = extract_file(Path::new(path), source, 2048, count_characters).unwrap();
+            assert!(!report.has_syntax_errors, "{path}");
+            let text: Vec<_> = report
+                .chunks
+                .iter()
+                .filter(|chunk| chunk.kind != Kind::Function && chunk.kind != Kind::Module)
+                .map(|chunk| (chunk.kind, &source[chunk.start_byte..chunk.end_byte]))
+                .collect();
+            assert_eq!(text, [(Kind::Text, imports)], "{path}");
+        }
+    }
+
+    #[test]
     fn indexes_uncovered_text_and_recovers_files_without_declarations() {
         let source = "import café\n\ndef run():\n    return café.load()\n\nrun()\n";
         let report = extract_file(Path::new("test.py"), source, 2048, count_characters).unwrap();

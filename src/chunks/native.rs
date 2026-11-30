@@ -21,28 +21,11 @@ fn child_of_kind<'tree>(node: Node<'tree>, kind: &str) -> Option<Node<'tree>> {
         .find(|child| child.kind() == kind)
 }
 
-fn module<'tree, 'src>(
-    node: Node<'tree>,
-    path: Node<'tree>,
-    source: &'src str,
-) -> Option<Declaration<'tree, 'src>> {
-    let name = source
-        .get(path.byte_range())?
-        .trim_matches(['"', '<', '>', '`']);
-    (!name.is_empty()).then_some(Declaration {
-        kind: Kind::Module,
-        node,
-        name,
-        body: None,
-    })
-}
-
 fn go_declaration<'tree, 'src>(
     node: Node<'tree>,
     source: &'src str,
 ) -> Option<Declaration<'tree, 'src>> {
     let kind = match node.kind() {
-        "import_spec" => return module(node, node.child_by_field_name("path")?, source),
         "package_clause" => {
             return Declaration::named(
                 Kind::Module,
@@ -116,7 +99,6 @@ fn c_declaration<'tree, 'src>(
             (Kind::TypeAlias, name)
         }
         "alias_declaration" => (Kind::TypeAlias, node.child_by_field_name("name")?),
-        "preproc_include" => return module(node, node.child_by_field_name("path")?, source),
         "preproc_def" | "preproc_function_def" => {
             (Kind::Constant, node.child_by_field_name("name")?)
         }
@@ -215,13 +197,6 @@ fn zig_declaration<'tree, 'src>(
             source,
         ),
         "variable_declaration" => {
-            if let Some(call) = child_of_kind(node, "builtin_function") {
-                let identifier = child_of_kind(call, "builtin_identifier")?;
-                if source.get(identifier.byte_range())? == "@import" {
-                    let args = child_of_kind(call, "arguments")?;
-                    return module(node, child_of_kind(args, "string")?, source);
-                }
-            }
             let (kind, container) = node.named_children(&mut node.walk()).find_map(|child| {
                 let kind = match child.kind() {
                     "struct_declaration" => Kind::Struct,
