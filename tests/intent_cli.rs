@@ -87,11 +87,17 @@ impl Fixture {
             .execute(
                 "INSERT INTO repositories (root, backend, fingerprint, dimensions, lexical,
                      rules, rules_sha256, eligible_files, indexed_files, graph, summaries)
-                 VALUES (?1, 'fixture', 'one', 2, 1, '{}', 'rules', 4, 4, 1, ?2)",
+                 VALUES (?1, 'fixture', 'one', 2, 1, '{}', 'rules', 5, 5, 1, ?2)",
                 rusqlite::params![key, summaries],
             )
             .unwrap();
-        for path in ["README.md", "src/app.rs", "src/cli.rs", "src/store/db.rs"] {
+        for path in [
+            "AGENTS.md",
+            "README.md",
+            "src/app.rs",
+            "src/cli.rs",
+            "src/store/db.rs",
+        ] {
             connection
                 .execute(
                     "INSERT INTO files (root, path, sha256, chunks, indexed_at)
@@ -165,6 +171,7 @@ fn intent_writes_agents_md_that_drift_compares_with_the_index() {
     let fixture = Fixture::new(true);
     let markdown = stdout(&fixture.run(&["intent"]));
     assert!(markdown.starts_with("# AGENTS.md\n"), "{markdown}");
+    assert!(markdown.contains("\n**Files:** README.md\n"), "{markdown}");
     let sections: Vec<&str> = markdown
         .lines()
         .filter(|line| line.starts_with("## "))

@@ -96,7 +96,9 @@ pub(crate) fn render_intent(
         let name = path
             .rsplit_once('/')
             .map_or(path.as_str(), |(_, name)| name);
-        files.entry(parent(path)).or_default().push(name);
+        if !name.eq_ignore_ascii_case(AGENTS_MD) {
+            files.entry(parent(path)).or_default().push(name);
+        }
     }
     let mut directories: Vec<(&String, &String)> = stored.directories.iter().collect();
     directories.sort_by(|a, b| (depth(a.0), a.0).cmp(&(depth(b.0), b.0)));
