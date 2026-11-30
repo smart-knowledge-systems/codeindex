@@ -1529,7 +1529,12 @@ pub(crate) mod shared_checks {
     }
 
     /// Replaces one file, removes another and swaps a commit without touching other files.
-    pub(crate) fn check_incremental_writes(target: Target<'_>) {
+    /// `keyword_terms` lists each stored chunk of the root with its keyword terms, by key and
+    /// ordinal.
+    pub(crate) fn check_incremental_writes(
+        target: Target<'_>,
+        keyword_terms: impl Fn(&str) -> Vec<(String, i64, String)>,
+    ) {
         let root = "/incremental";
         let model = identity("one");
         let missing = change(&[], &[], Vec::new());
@@ -1623,6 +1628,17 @@ pub(crate) mod shared_checks {
             (2, 2, 2)
         );
         assert_eq!(after.generation, before.generation + 1);
+        let terms = keyword_terms(root);
+        let keys: Vec<(&str, i64)> = terms
+            .iter()
+            .map(|(key, ordinal, _)| (key.as_str(), *ordinal))
+            .collect();
+        assert_eq!(keys, [("edit.rs", 0), ("keep.rs", 0)]);
+        let edited = &terms[0].2;
+        assert!(
+            edited.contains("after") && !edited.contains("before"),
+            "{edited}"
+        );
         assert_eq!(after.commits, ["c2"]);
         let coverage = after.coverage.unwrap();
         assert_eq!(
@@ -1853,6 +1869,37 @@ pub(crate) mod shared_checks {
         assert!(read_graph(target, legacy).unwrap().edges.is_empty());
     }
 
+    /// Upgrades an index whose `/legacy` root holds a schema 3 snapshot with keyword data and one
+    /// chunk, and checks that the snapshot survives without coverage and refuses an update.
+    pub(crate) fn check_keyword_snapshot_upgrade(target: Target<'_>, upgrade: impl FnOnce()) {
+        let legacy = read_state(target, "/legacy").unwrap().unwrap();
+        assert_eq!(legacy.schema_version, 3);
+        let snapshot = legacy.snapshot.unwrap();
+        assert!(snapshot.lexical && snapshot.coverage.is_none());
+        assert_eq!(snapshot.chunk_files, 1);
+
+        upgrade();
+        let upgraded = read_state(target, "/legacy").unwrap().unwrap();
+        assert_eq!(upgraded.schema_version, SCHEMA_VERSION);
+        let snapshot = upgraded.snapshot.unwrap();
+        assert!(snapshot.lexical && snapshot.coverage.is_none());
+        assert_eq!((snapshot.chunks, snapshot.generation), (1, 0));
+        let update = WriteSet {
+            full: false,
+            ..full_write(Vec::new())
+        };
+        assert!(matches!(
+            failure(write(
+                target,
+                "/legacy",
+                &identity("one"),
+                ModelPolicy::RequireMatch,
+                &update
+            )),
+            SearchFailure::CoverageRequired
+        ));
+    }
+
     /// Prunes only the selected root unless every root is in scope, removes a root whose
     /// directory is gone, and keeps one whose parent directory is gone too.
     pub(crate) fn check_prune(target: Target<'_>, orphan_chunk: impl FnOnce()) {
@@ -1928,7 +1975,20 @@ mod file_state_tests {
                 .unwrap()
                 .is_none()
         );
-        check_incremental_writes(Target::Sqlite(&path));
+        check_incremental_writes(Target::Sqlite(&path), |root| {
+            let connection = Connection::open(&path).unwrap();
+            let mut statement = connection
+                .prepare(
+                    "SELECT key, ordinal, body FROM embedding_terms
+                     WHERE root = ?1 AND kind = 'chunk' ORDER BY key, ordinal",
+                )
+                .unwrap();
+            statement
+                .query_map([root], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        });
         check_graph_writes(Target::Sqlite(&path));
         check_prune(Target::Sqlite(&path), || {
             let connection = Connection::open(&path).unwrap();
@@ -2038,32 +2098,8 @@ mod file_state_tests {
             )
             .unwrap();
         drop(connection);
-        let target = Target::Sqlite(&path);
-        let legacy = read_state(target, "/legacy").unwrap().unwrap();
-        assert_eq!(legacy.schema_version, 3);
-        let snapshot = legacy.snapshot.unwrap();
-        assert!(snapshot.lexical && snapshot.coverage.is_none());
-        assert_eq!(snapshot.chunk_files, 1);
-
-        init_sqlite(&path).unwrap();
-        let upgraded = read_state(target, "/legacy").unwrap().unwrap();
-        assert_eq!(upgraded.schema_version, SCHEMA_VERSION);
-        assert!(upgraded.snapshot.unwrap().coverage.is_none());
-        let update = WriteSet {
-            full: false,
-            ..full_write(Vec::new())
-        };
-        let refused = shared_checks::write(
-            target,
-            "/legacy",
-            &identity("one"),
-            ModelPolicy::RequireMatch,
-            &update,
-        )
-        .unwrap_err();
-        assert!(matches!(
-            refused.downcast_ref(),
-            Some(crate::retrieval::SearchFailure::CoverageRequired)
-        ));
+        check_keyword_snapshot_upgrade(Target::Sqlite(&path), || {
+            init_sqlite(&path).unwrap();
+        });
     }
 }

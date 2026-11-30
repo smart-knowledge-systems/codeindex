@@ -1285,6 +1285,18 @@ mod tests {
                 &[&ROOT],
             )
             .unwrap();
+        client
+            .batch_execute(super::super::POSTGRES_LEXICAL_MIGRATION)
+            .unwrap();
+        client
+            .batch_execute(
+                "INSERT INTO cidx_rust.repositories (root, backend, fingerprint, dimensions, lexical)
+                 VALUES ('/legacy', 'fixture', 'one', 2, true);
+                 INSERT INTO cidx_rust.embeddings
+                     (root, kind, key, ordinal, title, start_line, end_line, embedding)
+                 VALUES ('/legacy', 'chunk', 'a.rs', 0, 'a', 1, 1, '[1,0]'::text::public.vector)",
+            )
+            .unwrap();
         drop(client);
         let model = identity("one");
         let search = |query: &str, options: &SearchOptions| {
@@ -1297,7 +1309,12 @@ mod tests {
             failure(search("a", &SearchOptions::default())),
             SearchFailure::ReindexRequired
         ));
-        init_postgres(&connection).unwrap();
+        crate::storage::shared_checks::check_keyword_snapshot_upgrade(
+            crate::storage::Target::Postgres(&connection),
+            || {
+                init_postgres(&connection).unwrap();
+            },
+        );
         assert!(matches!(
             failure(search("a", &SearchOptions::default())),
             SearchFailure::ReindexRequired
@@ -1398,7 +1415,21 @@ mod tests {
         });
 
         let target = crate::storage::Target::Postgres(&connection);
-        crate::storage::shared_checks::check_incremental_writes(target);
+        crate::storage::shared_checks::check_incremental_writes(target, |root| {
+            let mut client = super::super::connect_postgres(&connection).unwrap();
+            client
+                .query(
+                    "SELECT key, ordinal::bigint,
+                            array_to_string(tsvector_to_array(terms), ' ')
+                     FROM cidx_rust.embeddings WHERE root = $1 AND kind = 'chunk'
+                     ORDER BY key COLLATE \"C\", ordinal",
+                    &[&root],
+                )
+                .unwrap()
+                .iter()
+                .map(|row| (row.get(0), row.get(1), row.get(2)))
+                .collect()
+        });
         crate::storage::shared_checks::check_graph_writes(target);
         crate::storage::shared_checks::check_prune(target, || {
             let mut client = super::super::connect_postgres(&connection).unwrap();

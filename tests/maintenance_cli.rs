@@ -193,6 +193,15 @@ fn reports_status_and_fails_checks_until_the_index_is_current() {
     assert_eq!(report["working_tree"]["added"], 1);
     let text = String::from_utf8(fixture.run("status", &[]).stdout).unwrap();
     assert!(text.contains("State: Stale"), "{text}");
+    let warned = fixture.run("check", &["--skip-model"]);
+    assert!(warned.status.success());
+    assert!(String::from_utf8_lossy(&warned.stdout).contains("[warn] freshness"));
+    assert!(
+        !fixture
+            .run("check", &["--skip-model", "--max-stale-files", "0"])
+            .status
+            .success()
+    );
     assert!(
         !fixture
             .run("check", &["--skip-model", "--max-stale-files", "1"])

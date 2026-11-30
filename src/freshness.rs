@@ -98,8 +98,8 @@ pub(crate) struct UpdatePlan {
     /// Stored candidates that are no longer eligible.
     pub(crate) remove: Vec<String>,
     pub(crate) unchanged: usize,
-    /// Named paths that are neither eligible nor stored.
-    pub(crate) ignored: Vec<String>,
+    /// Named paths that are neither eligible nor stored, such as a typo or an excluded file.
+    pub(crate) unknown: Vec<String>,
 }
 
 #[cfg(any(feature = "inference", test))]
@@ -121,7 +121,7 @@ pub(crate) fn plan_update(
         .cloned()
         .collect();
     if let Candidates::Paths(paths) = candidates {
-        plan.ignored = paths
+        plan.unknown = paths
             .iter()
             .filter(|path| !live.contains_key(*path) && !stored.contains_key(*path))
             .cloned()
@@ -137,7 +137,8 @@ pub(crate) fn normalize_path(path: &str) -> Result<String, String> {
             "invalid path {path:?}: paths must be relative to the repository root and stay inside it"
         )
     };
-    if path.is_empty() || path.contains('\\') {
+    // Backslash separates paths only on Windows. Elsewhere it is an ordinary name character.
+    if path.is_empty() || (cfg!(windows) && path.contains('\\')) {
         return Err(invalid());
     }
     let parts = Path::new(path)
@@ -219,7 +220,7 @@ mod tests {
         assert_eq!(all.embed, ["b.rs", "new.rs"]);
         assert_eq!(all.remove, ["gone.rs"]);
         assert_eq!(all.unchanged, 2);
-        assert!(all.ignored.is_empty());
+        assert!(all.unknown.is_empty());
 
         let named = Candidates::Paths(
             ["a.rs", "gone.rs", "new.rs", "missing.rs"]
@@ -230,22 +231,17 @@ mod tests {
         assert_eq!(some.embed, ["new.rs"]);
         assert_eq!(some.remove, ["gone.rs"]);
         assert_eq!(some.unchanged, 1);
-        assert_eq!(some.ignored, ["missing.rs"]);
+        assert_eq!(some.unknown, ["missing.rs"]);
     }
 
     #[test]
     fn normalizes_relative_paths_and_rejects_escapes() {
         assert_eq!(normalize_path("./src//a.rs").unwrap(), "src/a.rs");
         assert_eq!(normalize_path("src/a.rs/").unwrap(), "src/a.rs");
-        for invalid in [
-            "",
-            ".",
-            "../a.rs",
-            "src/../../a.rs",
-            "/etc/passwd",
-            "src\\a.rs",
-        ] {
+        for invalid in ["", ".", "../a.rs", "src/../../a.rs", "/etc/passwd"] {
             assert!(normalize_path(invalid).is_err(), "{invalid}");
         }
+        #[cfg(unix)]
+        assert_eq!(normalize_path("src/a\\b.rs").unwrap(), "src/a\\b.rs");
     }
 }

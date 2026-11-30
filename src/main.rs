@@ -111,9 +111,10 @@ enum Command {
         path: PathBuf,
         #[command(flatten)]
         store: StoreArgs,
-        /// Working-tree files that may differ from the index before freshness fails.
-        #[arg(long, default_value_t = 0)]
-        max_stale_files: usize,
+        /// Working-tree files that may differ from the index before freshness fails. Without it,
+        /// differing files only warn.
+        #[arg(long)]
+        max_stale_files: Option<usize>,
         /// Choose the model to compare with the index instead of discovering one.
         #[arg(long, conflicts_with = "skip_model")]
         model_dir: Option<PathBuf>,
