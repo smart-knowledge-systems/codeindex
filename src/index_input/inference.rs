@@ -239,8 +239,8 @@ pub(crate) struct UpdateReport {
     files_embedded: Vec<String>,
     files_removed: Vec<String>,
     files_unchanged: usize,
-    /// Named paths that are not eligible and hold no stored rows.
-    ignored: Vec<String>,
+    /// Named paths that are neither eligible nor stored, such as a typo or an excluded file.
+    unknown: Vec<String>,
     /// The walker rules differ from the snapshot's, so the update considered every file.
     rules_changed: bool,
     /// The `--commit` diff exceeded the Git output limit, so the update considered every file.
@@ -415,7 +415,7 @@ pub(crate) fn update(
         files_embedded: files.iter().map(|file| file.path.clone()).collect(),
         files_removed: removed_files.clone(),
         files_unchanged: plan.unchanged,
-        ignored: plan.ignored,
+        unknown: plan.unknown,
         rules_changed,
         commit_too_large,
         non_utf8_paths,
