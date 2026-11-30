@@ -160,7 +160,7 @@ fn live_limit(k: &BTreeSet<u32>) -> io::Result<u32> {
     Ok(deepest.max(RECIPROCAL_RANK_LIMIT))
 }
 
-/// Fails unless the checkout containing `path` is at the dataset's full commit ID.
+/// Fails unless the checkout containing `path` is clean and at the dataset's full commit ID.
 fn checkout_revision(path: &Path, revision: &str) -> io::Result<String> {
     let head = crate::commits::resolve_commit(path, "HEAD")?.ok_or_else(|| {
         io::Error::other(format!(
@@ -171,6 +171,12 @@ fn checkout_revision(path: &Path, revision: &str) -> io::Result<String> {
     if head != revision {
         return Err(io::Error::other(format!(
             "{} is checked out at {head}, but the dataset labels {revision}",
+            path.display()
+        )));
+    }
+    if !crate::commits::is_clean(path)? {
+        return Err(io::Error::other(format!(
+            "{} has uncommitted or untracked changes, so it may differ from {revision}",
             path.display()
         )));
     }

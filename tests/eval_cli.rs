@@ -146,5 +146,11 @@ fn live_eval_requires_the_checkout_at_the_labeled_commit_id() {
     let abbreviated = live(&head[..12]);
     assert!(abbreviated.contains("requires a corpus"), "{abbreviated}");
     let current = live(&head);
-    assert!(!current.contains("checked out at"), "{current}");
+    assert!(
+        !current.contains("checked out at") && !current.contains("uncommitted"),
+        "{current}"
+    );
+    fs::write(corpus.join("untracked.rs"), "fn untracked() {}").unwrap();
+    let dirty = live(&head);
+    assert!(dirty.contains("uncommitted or untracked"), "{dirty}");
 }

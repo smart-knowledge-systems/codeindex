@@ -122,6 +122,23 @@ pub(super) fn resolve_commit(root: &Path, revision: &str) -> io::Result<Option<S
         .then(|| String::from_utf8_lossy(id).into_owned()))
 }
 
+/// Whether the checkout containing `root` has no staged, unstaged or untracked changes.
+pub(super) fn is_clean(root: &Path) -> io::Result<bool> {
+    let output = git(
+        &["status", "--porcelain", "--untracked-files=normal"],
+        |command| {
+            command.arg("-C").arg(root);
+        },
+    )?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "could not read the Git status of {}",
+            root.display()
+        )));
+    }
+    Ok(output.stdout.is_empty())
+}
+
 fn unborn_head(run_git: impl Fn(&[&str]) -> io::Result<Output>) -> io::Result<bool> {
     let head = run_git(&["symbolic-ref", "--quiet", "HEAD"])?;
     if !head.status.success() {
