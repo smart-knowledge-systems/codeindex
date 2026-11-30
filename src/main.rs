@@ -204,8 +204,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         } => {
             let request = retrieval::SearchRequest { query, limit };
             request.validate()?;
-            let session = retrieval::SearchSession::open(&scope.into())?;
-            write_report(&session.search(&request)?)
+            let scope = retrieval::SearchScope::from(scope).resolve()?;
+            let session = retrieval::SearchSession::open(&scope)?;
+            write_report(&session.search(&scope, &request)?)
         }
         #[cfg(feature = "inference")]
         Command::Mcp { scope } => mcp::serve(scope.into()),

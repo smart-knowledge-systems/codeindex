@@ -34,8 +34,10 @@ fn result(output: &Receiver<String>, id: u32) -> Value {
 }
 
 #[test]
-fn cli_and_mcp_reject_blank_queries_without_loading_a_model() {
+fn validates_search_inputs_and_keeps_the_mcp_scope_fixed() {
     let scratch = tempfile::tempdir().unwrap();
+    let repository = scratch.path().join("repo");
+    std::fs::create_dir(&repository).unwrap();
     let missing_model = scratch.path().join("model-not-installed");
     let binary = env!("CARGO_BIN_EXE_cidx");
     let cli = Command::new(binary)
@@ -49,7 +51,7 @@ fn cli_and_mcp_reject_blank_queries_without_loading_a_model() {
     let mut child = McpChild(
         Command::new(binary)
             .args(["mcp", "--path"])
-            .arg(scratch.path())
+            .arg(&repository)
             .arg("--model-dir")
             .arg(&missing_model)
             .stdin(Stdio::piped())
@@ -106,6 +108,25 @@ fn cli_and_mcp_reject_blank_queries_without_loading_a_model() {
         "{message}"
     );
     assert!(diagnostic.contains(message), "{diagnostic}");
+
+    std::fs::rename(&repository, scratch.path().join("moved")).unwrap();
+    std::fs::create_dir(&repository).unwrap();
+    send(
+        &mut child,
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "search", "arguments": {"query": "parse source"}}
+        }),
+    );
+    let rejected = result(&output, 4);
+    assert_eq!(rejected["isError"], true);
+    assert!(
+        rejected["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("repository directory changed"),
+        "{rejected}"
+    );
 
     drop(child.0.stdin.take());
     assert_eq!(

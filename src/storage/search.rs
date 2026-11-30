@@ -1,8 +1,12 @@
-use std::{error::Error, io, path::Path};
+use std::{
+    error::Error,
+    io,
+    path::{Path, PathBuf},
+};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, auto_extension::RawAutoExtension, ffi};
 
-use crate::retrieval::SearchHit;
+use crate::retrieval::{SearchFailure, SearchHit};
 
 use super::{IndexIdentity, SqliteState, check_sqlite_header, check_version, sqlite_state};
 
@@ -54,12 +58,6 @@ fn validate_query(
     Ok((dimensions, limit))
 }
 
-fn missing_snapshot() -> io::Error {
-    io::Error::other(
-        "no snapshot for the selected directory in this database. Run cidx index first",
-    )
-}
-
 fn hit(
     path: String,
     title: String,
@@ -82,7 +80,7 @@ fn hit(
     })
 }
 
-fn open_sqlite_reader(path: &Path) -> Result<Connection, Box<dyn Error>> {
+pub(crate) fn resolve_sqlite_search_path(path: &Path) -> io::Result<PathBuf> {
     let path = std::path::absolute(path)?;
     let name = path
         .file_name()
@@ -91,15 +89,20 @@ fn open_sqlite_reader(path: &Path) -> Result<Connection, Box<dyn Error>> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("SQLite index path must have a parent directory"))?;
-    let path = parent.canonicalize()?.join(name);
-    check_sqlite_header(&path)?;
+    Ok(parent.canonicalize()?.join(name))
+}
+
+fn open_sqlite_reader(path: &Path) -> Result<Connection, Box<dyn Error>> {
+    if resolve_sqlite_search_path(path).ok().as_deref() != Some(path) {
+        return Err(SearchFailure::IndexUnavailable.into());
+    }
+    check_sqlite_header(path)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_NOFOLLOW
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let connection = Connection::open_with_flags(path, flags).map_err(|error| {
         if error.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen) {
-            io::Error::other("could not open SQLite index. Check its path or run cidx index first")
-                .into()
+            SearchFailure::IndexUnavailable.into()
         } else {
             Box::<dyn Error>::from(error)
         }
@@ -139,7 +142,7 @@ pub(crate) fn search_sqlite(
     let transaction = connection.transaction()?;
     match sqlite_state(&transaction)? {
         SqliteState::Owned(version) => check_version("SQLite", version)?,
-        SqliteState::Empty => return Err(missing_snapshot().into()),
+        SqliteState::Empty => return Err(SearchFailure::MissingSnapshot.into()),
     }
     let (backend, fingerprint, width): (String, String, i32) = transaction
         .query_row(
@@ -148,8 +151,10 @@ pub(crate) fn search_sqlite(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?
-        .ok_or_else(missing_snapshot)?;
-    identity.require_match((&backend, &fingerprint, width), dimensions)?;
+        .ok_or(SearchFailure::MissingSnapshot)?;
+    identity
+        .require_match((&backend, &fingerprint, width), dimensions)
+        .map_err(|_| SearchFailure::ModelMismatch)?;
     let query: Vec<u8> = query.iter().flat_map(|value| value.to_le_bytes()).collect();
     let mut statement = transaction.prepare(SQLITE_SEARCH)?;
     let mut rows = statement.query(rusqlite::params![root, query, limit])?;
@@ -175,22 +180,28 @@ pub(crate) fn search_postgres(
     limit: usize,
 ) -> Result<Vec<SearchHit>, Box<dyn Error>> {
     let (dimensions, limit) = validate_query(identity, query, limit)?;
-    let mut client = super::connect_postgres(connection)?;
+    let mut config = super::postgres_config(connection)?;
+    config.connect_timeout(std::time::Duration::from_secs(5));
+    let mut client = config
+        .connect(postgres::NoTls)
+        .map_err(|_| SearchFailure::IndexUnavailable)?;
     let mut transaction = client
         .build_transaction()
         .isolation_level(postgres::IsolationLevel::RepeatableRead)
         .read_only(true)
         .start()?;
-    transaction.batch_execute("SET LOCAL search_path = pg_catalog")?;
+    transaction.batch_execute(
+        "SET LOCAL search_path = pg_catalog;
+         SET LOCAL lock_timeout = '5s';
+         SET LOCAL statement_timeout = '30s'",
+    )?;
     let metadata = transaction
         .query_opt(
             "SELECT format_id, schema_version FROM cidx_rust.index_metadata WHERE singleton",
             &[],
         )
-        .map_err(|_| {
-            io::Error::other("could not read PostgreSQL index metadata. Run cidx index first")
-        })?
-        .ok_or_else(missing_snapshot)?;
+        .map_err(|_| SearchFailure::IndexUnavailable)?
+        .ok_or(SearchFailure::MissingSnapshot)?;
     if metadata.try_get::<_, &str>(0)? != super::POSTGRES_FORMAT_ID {
         return Err(io::Error::other("PostgreSQL schema does not belong to cidx").into());
     }
@@ -200,11 +211,13 @@ pub(crate) fn search_postgres(
             "SELECT backend, fingerprint, dimensions FROM cidx_rust.repositories WHERE root = $1",
             &[&root],
         )?
-        .ok_or_else(missing_snapshot)?;
-    identity.require_match(
-        (stored.try_get(0)?, stored.try_get(1)?, stored.try_get(2)?),
-        dimensions,
-    )?;
+        .ok_or(SearchFailure::MissingSnapshot)?;
+    identity
+        .require_match(
+            (stored.try_get(0)?, stored.try_get(1)?, stored.try_get(2)?),
+            dimensions,
+        )
+        .map_err(|_| SearchFailure::ModelMismatch)?;
     let components: Vec<_> = query.iter().map(f32::to_string).collect();
     let query = format!("[{}]", components.join(","));
     transaction
@@ -230,7 +243,7 @@ mod tests {
     #[test]
     fn scopes_results_and_selects_the_strongest_citation_per_file() {
         let scratch = tempfile::tempdir().unwrap();
-        let path = scratch.path().join("index.db");
+        let path = resolve_sqlite_search_path(&scratch.path().join("index.db")).unwrap();
         let mut model = IndexIdentity {
             backend: "fixture".into(),
             fingerprint: "one".into(),

@@ -1,7 +1,7 @@
 #[cfg(any(feature = "inference", test))]
 mod search;
 #[cfg(feature = "inference")]
-pub(crate) use search::{search_postgres, search_sqlite};
+pub(crate) use search::{resolve_sqlite_search_path, search_postgres, search_sqlite};
 
 use std::{
     error::Error,
@@ -210,7 +210,7 @@ fn uses_unix_sockets(_: &Config) -> bool {
     false
 }
 
-fn connect_postgres(connection: &str) -> Result<Client, Box<dyn Error>> {
+fn postgres_config(connection: &str) -> Result<Config, Box<dyn Error>> {
     let config: Config = connection
         .parse()
         .map_err(|_| io::Error::other("invalid PostgreSQL connection settings"))?;
@@ -220,7 +220,11 @@ fn connect_postgres(connection: &str) -> Result<Client, Box<dyn Error>> {
         )
         .into());
     }
-    let client = config.connect(NoTls).map_err(|_| {
+    Ok(config)
+}
+
+fn connect_postgres(connection: &str) -> Result<Client, Box<dyn Error>> {
+    let client = postgres_config(connection)?.connect(NoTls).map_err(|_| {
         io::Error::other("could not connect to PostgreSQL through the local socket")
     })?;
     Ok(client)

@@ -1,4 +1,4 @@
-use std::{error::Error, io, thread};
+use std::{error::Error, thread};
 
 use rmcp::{
     ServiceExt,
@@ -9,7 +9,9 @@ use rmcp::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-use crate::retrieval::{DEFAULT_LIMIT, SearchReport, SearchRequest, SearchScope, SearchSession};
+use crate::retrieval::{
+    DEFAULT_LIMIT, SearchFailure, SearchReport, SearchRequest, SearchScope, SearchSession,
+};
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct SearchParameters {
@@ -68,8 +70,15 @@ fn tool_error(message: impl Into<String>) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(message.into())])
 }
 
-pub(crate) fn serve(mut scope: SearchScope) -> Result<(), Box<dyn Error>> {
-    scope.path = scope.path.canonicalize()?;
+fn search_diagnostic(error: &(dyn Error + 'static), fallback: &str) -> String {
+    if let Some(error) = error.downcast_ref::<SearchFailure>() {
+        return error.to_string();
+    }
+    fallback.to_owned()
+}
+
+pub(crate) fn serve(scope: SearchScope) -> Result<(), Box<dyn Error>> {
+    let scope = scope.resolve()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -87,22 +96,17 @@ pub(crate) fn serve(mut scope: SearchScope) -> Result<(), Box<dyn Error>> {
                     Some(active) => active,
                     None => match SearchSession::open(&scope) {
                         Ok(opened) => session.insert(opened),
-                        Err(_) => {
-                            let _ = reply.send(Err(
-                                "could not open the configured model or repository".into(),
-                            ));
+                        Err(error) => {
+                            let _ = reply.send(Err(search_diagnostic(
+                                error.as_ref(),
+                                "could not load the embedding model. Check the local weights, runtime, and --model-dir",
+                            )));
                             continue;
                         }
                     },
                 };
-                let result = active.search(&request).map_err(|error| {
-                    if let Some(error) = error
-                        .downcast_ref::<io::Error>()
-                        .filter(|error| error.kind() == io::ErrorKind::InvalidInput)
-                    {
-                        return error.to_string();
-                    }
-                    String::from("could not search the configured index")
+                let result = active.search(&scope, &request).map_err(|error| {
+                    search_diagnostic(error.as_ref(), "could not search the configured index")
                 });
                 let _ = reply.send(result);
             }

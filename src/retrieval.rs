@@ -9,19 +9,54 @@ pub(crate) struct SearchHit {
     pub(crate) score: f64,
 }
 
+#[derive(Debug)]
+pub(crate) enum SearchFailure {
+    MissingSnapshot,
+    ModelMismatch,
+    IndexUnavailable,
+    #[cfg(feature = "inference")]
+    ScopeChanged,
+    #[cfg(feature = "inference")]
+    InvalidQuery(&'static str),
+}
+
+impl std::fmt::Display for SearchFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::MissingSnapshot => "no snapshot for the selected directory. Run cidx index first",
+            Self::ModelMismatch => "the repository uses a different embedding model or dimensions",
+            Self::IndexUnavailable => {
+                "could not open the configured index. Check its location and access"
+            }
+            #[cfg(feature = "inference")]
+            Self::ScopeChanged => {
+                "the repository directory changed. Restart search with the intended directory"
+            }
+            #[cfg(feature = "inference")]
+            Self::InvalidQuery(message) => message,
+        })
+    }
+}
+
+impl std::error::Error for SearchFailure {}
+
 #[cfg(feature = "inference")]
 mod infer {
-    use std::{error::Error, io, path::PathBuf};
+    use std::{
+        error::Error,
+        io,
+        path::{Path, PathBuf},
+    };
 
     use gemlet::{FullEmbedder, Input};
 
     use crate::{
-        index_input::IndexTarget,
         model,
         storage::{self, IndexIdentity},
+        walker::ScanRoot,
     };
 
-    use super::{SearchHit, Serialize};
+    use super::{SearchFailure, SearchHit, Serialize};
 
     pub(crate) const DEFAULT_LIMIT: u32 = 10;
     pub(crate) const MAX_LIMIT: u32 = 50;
@@ -39,16 +74,14 @@ mod infer {
     }
 
     impl SearchRequest {
-        pub(crate) fn validate(&self) -> io::Result<()> {
+        pub(crate) fn validate(&self) -> Result<(), SearchFailure> {
             if self.query.trim().is_empty() || self.query.len() > MAX_QUERY_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
+                return Err(SearchFailure::InvalidQuery(
                     "search query must contain text and be at most 16 KiB",
                 ));
             }
             if !(1..=MAX_LIMIT).contains(&self.limit) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
+                return Err(SearchFailure::InvalidQuery(
                     "search limit must be between 1 and 50",
                 ));
             }
@@ -63,49 +96,77 @@ mod infer {
         pub(crate) model_dir: Option<PathBuf>,
     }
 
+    pub(crate) struct ResolvedScope {
+        root: ScanRoot,
+        key: String,
+        target: SearchTarget,
+        model_dir: Option<PathBuf>,
+    }
+
+    enum SearchTarget {
+        Sqlite(PathBuf),
+        Postgres(String),
+    }
+
     pub(crate) struct SearchSession {
-        root: String,
-        db: PathBuf,
-        connection: Option<String>,
         model: FullEmbedder,
         identity: IndexIdentity,
     }
 
-    impl SearchSession {
-        pub(crate) fn open(scope: &SearchScope) -> Result<Self, Box<dyn Error>> {
-            let root = scope.path.canonicalize()?;
-            let db = scope
-                .db
-                .clone()
-                .unwrap_or_else(|| root.join(".cidx-rust.db"));
-            let root = root
-                .into_os_string()
-                .into_string()
-                .map_err(|_| io::Error::other("the repository root must be valid UTF-8"))?;
-            let connection = scope
-                .postgres
-                .then(|| std::env::var("CIDX_DATABASE_URL"))
-                .transpose()
-                .map_err(|_| io::Error::other("--postgres requires CIDX_DATABASE_URL"))?;
-            let (model, identity) = model::load(scope.model_dir.as_deref())?;
-            Ok(Self {
+    impl SearchScope {
+        pub(crate) fn resolve(self) -> Result<ResolvedScope, Box<dyn Error>> {
+            let root = ScanRoot::open(&self.path)?;
+            let key = root
+                .path()
+                .to_str()
+                .ok_or_else(|| io::Error::other("the repository root must be valid UTF-8"))?
+                .to_owned();
+            let target = if self.postgres {
+                let connection = std::env::var("CIDX_DATABASE_URL")
+                    .map_err(|_| io::Error::other("--postgres requires CIDX_DATABASE_URL"))?;
+                SearchTarget::Postgres(connection)
+            } else {
+                let path = self.db.unwrap_or_else(|| root.path().join(".cidx-rust.db"));
+                SearchTarget::Sqlite(storage::resolve_sqlite_search_path(&path)?)
+            };
+            Ok(ResolvedScope {
                 root,
-                db,
-                connection,
-                model,
-                identity,
+                key,
+                target,
+                model_dir: self.model_dir,
             })
+        }
+    }
+
+    impl ResolvedScope {
+        fn model_dir(&self) -> Option<&Path> {
+            self.model_dir.as_deref()
+        }
+
+        pub(crate) fn ensure_current(&self) -> Result<(), SearchFailure> {
+            self.root
+                .ensure_current()
+                .map_err(|_| SearchFailure::ScopeChanged)
+        }
+    }
+
+    impl SearchSession {
+        pub(crate) fn open(scope: &ResolvedScope) -> Result<Self, Box<dyn Error>> {
+            scope.ensure_current()?;
+            let (model, identity) = model::load(scope.model_dir())?;
+            Ok(Self { model, identity })
         }
 
         pub(crate) fn search(
             &self,
+            scope: &ResolvedScope,
             request: &SearchRequest,
         ) -> Result<SearchReport, Box<dyn Error>> {
             request.validate()?;
+            scope.ensure_current()?;
             let input = Input::Query(request.query.trim());
             if self.model.token_count(input)? > FullEmbedder::MAX_TOKENS {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
+                return Err(SearchFailure::InvalidQuery(
                     "search query exceeds the model's token limit",
                 )
                 .into());
@@ -115,22 +176,19 @@ mod infer {
                 .pop()
                 .ok_or_else(|| io::Error::other("missing query vector"))?;
             let limit = request.limit as usize;
-            let target = self
-                .connection
-                .as_deref()
-                .map_or(IndexTarget::Sqlite(&self.db), IndexTarget::Postgres);
-            let mut hits = match target {
-                IndexTarget::Sqlite(path) => {
-                    storage::search_sqlite(path, &self.root, &self.identity, &vector, limit)?
+            let mut hits = match &scope.target {
+                SearchTarget::Sqlite(path) => {
+                    storage::search_sqlite(path, &scope.key, &self.identity, &vector, limit)?
                 }
-                IndexTarget::Postgres(connection) => storage::search_postgres(
+                SearchTarget::Postgres(connection) => storage::search_postgres(
                     connection,
-                    &self.root,
+                    &scope.key,
                     &self.identity,
                     &vector,
                     limit,
                 )?,
             };
+            scope.ensure_current()?;
             let truncated = hits.len() > limit;
             hits.truncate(limit);
             Ok(SearchReport { hits, truncated })
