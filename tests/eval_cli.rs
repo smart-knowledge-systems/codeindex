@@ -1,4 +1,4 @@
-use std::{fs, process::Command};
+use std::{fs, path::Path, process::Command};
 
 use serde_json::{Value, json};
 
@@ -67,4 +67,81 @@ fn offline_scores_rankings_and_reports_partial_coverage() {
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("missing result"));
+}
+
+fn git(root: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(root)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", root.join("fixture.gitconfig"))
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "user.name=cidx fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+#[test]
+fn live_eval_requires_the_checkout_at_the_labeled_revision() {
+    let scratch = tempfile::tempdir().unwrap();
+    let corpus = scratch.path().join("corpus");
+    fs::create_dir(&corpus).unwrap();
+    git(&corpus, &["init", "--quiet", "--template="]);
+    git(
+        &corpus,
+        &["commit", "--quiet", "--allow-empty", "-m", "labeled"],
+    );
+    let labeled = git(&corpus, &["rev-parse", "HEAD"]);
+    git(
+        &corpus,
+        &["commit", "--quiet", "--allow-empty", "-m", "later"],
+    );
+    let head = git(&corpus, &["rev-parse", "HEAD"]);
+    let dataset = scratch.path().join("dataset.json");
+    let live = |revision: &str| {
+        fs::write(
+            &dataset,
+            json!({
+                "corpus": {"repo": "fixture", "revision": revision},
+                "queries": [{"id": "q", "query": "edit a file", "kind": "nl", "expected_files": ["a.rs"], "rationale": "fixture"}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_cidx"))
+            .args(["eval", "--dataset"])
+            .arg(&dataset)
+            .arg("--path")
+            .arg(&corpus)
+            .arg("--db")
+            .arg(scratch.path().join("missing.db"))
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        String::from_utf8(output.stderr).unwrap()
+    };
+
+    let stale = live(&labeled);
+    assert!(stale.contains(&format!("checked out at {head}")), "{stale}");
+    let unknown = live("deadbeef");
+    assert!(unknown.contains("unknown or ambiguous"), "{unknown}");
+    let prefix = live(&head[..12]);
+    assert!(
+        !prefix.contains("checked out at") && !prefix.contains("unknown or ambiguous"),
+        "{prefix}"
+    );
 }

@@ -94,6 +94,34 @@ fn git(args: &[&str], configure_directory: impl FnOnce(&mut Command)) -> io::Res
     })
 }
 
+fn is_object_id(id: &[u8]) -> bool {
+    matches!(id.len(), 40 | 64)
+        && id
+            .iter()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Resolves `revision` to a full commit ID in the repository containing `root`.
+/// Returns `None` when the revision is unknown or ambiguous there.
+pub(super) fn resolve_commit(root: &Path, revision: &str) -> io::Result<Option<String>> {
+    let commit = format!("{revision}^{{commit}}");
+    let output = git(
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &commit,
+        ],
+        |command| {
+            command.arg("-C").arg(root);
+        },
+    )?;
+    let id = output.stdout.strip_suffix(b"\n").unwrap_or_default();
+    Ok((output.status.success() && is_object_id(id))
+        .then(|| String::from_utf8_lossy(id).into_owned()))
+}
+
 fn unborn_head(run_git: impl Fn(&[&str]) -> io::Result<Output>) -> io::Result<bool> {
     let head = run_git(&["symbolic-ref", "--quiet", "HEAD"])?;
     if !head.status.success() {
@@ -204,11 +232,7 @@ fn parse_subjects(output: &[u8]) -> io::Result<Vec<CommitSubject>> {
     let mut fields = data.split(|&byte| byte == 0);
     let mut commits = Vec::new();
     while let Some(hash) = fields.next() {
-        if !matches!(hash.len(), 40 | 64)
-            || !hash
-                .iter()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        {
+        if !is_object_id(hash) {
             return Err(invalid());
         }
         let hash = std::str::from_utf8(hash).map_err(|_| invalid())?;

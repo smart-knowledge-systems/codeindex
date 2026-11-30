@@ -50,6 +50,8 @@ cargo run --locked --release --features mlx -- eval \
 
 Live mode accepts `--postgres` and `--model-dir` like `search`, and ranks files with the same search operation as `cidx search` and the MCP `search` tool. It reads the indexed file list from the snapshot to compute coverage.
 
+Live mode refuses to run unless the checkout containing `--path` is at the dataset revision. The dataset may give that revision as a full commit ID or a prefix that is unique in the checkout. The report records the checkout's full commit as `checkout_revision`, which is null when scoring a results file. The check reads the commit only, so index from a clean checkout.
+
 The corpus is TypeScript, JavaScript and Markdown. A build that indexes only Rust sources covers none of the labeled files and reports a partial index.
 
 ## Score another tool

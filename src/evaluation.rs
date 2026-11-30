@@ -120,6 +120,7 @@ struct Metrics {
 #[derive(Serialize)]
 struct Report<'a> {
     corpus: &'a Corpus,
+    checkout_revision: Option<String>,
     overall: Metrics,
     nl: Metrics,
     ident: Metrics,
@@ -138,10 +139,39 @@ fn is_relative_path(path: &str) -> bool {
         && !Path::new(path).is_absolute()
 }
 
+fn is_revision_prefix(revision: &str) -> bool {
+    (4..=64).contains(&revision.len())
+        && revision
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Fails unless the checkout containing `path` is at the dataset's revision,
+/// given as a full commit ID or a prefix that is unique in that checkout.
+fn checkout_revision(path: &Path, revision: &str) -> io::Result<String> {
+    let head = crate::commits::resolve_commit(path, "HEAD")?.ok_or_else(|| {
+        io::Error::other(format!(
+            "{} is not in a Git checkout with a commit",
+            path.display()
+        ))
+    })?;
+    match crate::commits::resolve_commit(path, revision)? {
+        Some(labeled) if labeled == head => Ok(head),
+        Some(labeled) => Err(io::Error::other(format!(
+            "{} is checked out at {head}, but the dataset labels {labeled}",
+            path.display()
+        ))),
+        None => Err(io::Error::other(format!(
+            "dataset revision {revision} is unknown or ambiguous in {}, which is checked out at {head}",
+            path.display()
+        ))),
+    }
+}
+
 impl Dataset {
     fn validate(&self) -> io::Result<()> {
         if self.corpus.repo.trim().is_empty()
-            || self.corpus.revision.trim().is_empty()
+            || !is_revision_prefix(&self.corpus.revision)
             || self.queries.is_empty()
         {
             return Err(io::Error::other(
@@ -341,6 +371,11 @@ fn metrics(
     }
 }
 
+#[cfg(not(feature = "inference"))]
+fn search(_: &Dataset, _: EvalArgs, _: u32) -> Result<Run, Box<dyn Error>> {
+    Err(io::Error::other("live eval requires a build with --features mlx or inference").into())
+}
+
 #[cfg(feature = "inference")]
 fn search(dataset: &Dataset, args: EvalArgs, limit: u32) -> Result<Run, Box<dyn Error>> {
     use crate::retrieval::{SearchRequest, SearchScope, SearchSession};
@@ -392,23 +427,18 @@ pub(crate) fn run(args: EvalArgs) -> Result<(), Box<dyn Error>> {
     let dataset: Dataset = read_json(&args.dataset)?;
     dataset.validate()?;
     let k: BTreeSet<_> = args.k.iter().copied().collect();
-    let run: Run = if let Some(path) = &args.results {
-        read_json(path)?
-    } else {
-        #[cfg(feature = "inference")]
-        {
+    let (run, observed_revision): (Run, _) = match args.results.clone() {
+        Some(path) => (read_json(&path)?, None),
+        None => {
             let limit = k
                 .last()
                 .copied()
                 .unwrap_or_default()
                 .max(RECIPROCAL_RANK_LIMIT);
-            search(&dataset, args, limit)?
+            let checkout = args.path.clone().unwrap_or_else(|| PathBuf::from("."));
+            let revision = checkout_revision(&checkout, &dataset.corpus.revision)?;
+            (search(&dataset, args, limit)?, Some(revision))
         }
-        #[cfg(not(feature = "inference"))]
-        return Err(io::Error::other(
-            "live eval requires a build with --features mlx or inference",
-        )
-        .into());
     };
 
     let pairs = run.paired_queries(&dataset)?;
@@ -431,6 +461,7 @@ pub(crate) fn run(args: EvalArgs) -> Result<(), Box<dyn Error>> {
     }
     crate::write_report(&Report {
         corpus: &dataset.corpus,
+        checkout_revision: observed_revision,
         overall,
         nl: metrics(&pairs, indexed, &k, Some(Kind::Nl)),
         ident: metrics(&pairs, indexed, &k, Some(Kind::Ident)),
