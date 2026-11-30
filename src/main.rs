@@ -377,12 +377,23 @@ fn read_agents_md(
         Some(path) if !explicit_root_path => open_explicit_agents_md(path).map_err(|error| {
             io::Error::new(error.kind(), format!("could not read {shown}: {error}"))
         })?,
-        _ => location
-            .root
-            .resolve_root_file(intent::AGENTS_MD)
-            .and_then(|path| location.root.open_file(&path))
-            .map_err(|error| root_agents_md_error(&shown, error))?
-            .into_std(),
+        _ => {
+            let root = &location.root;
+            let name = intent::AGENTS_MD;
+            let is_link = root
+                .dir()
+                .symlink_metadata(name)
+                .map_err(|error| root_agents_md_error(&shown, error, false))?
+                .is_symlink();
+            let path = if is_link {
+                root.resolve_root_link(name)
+            } else {
+                Ok(PathBuf::from(name))
+            };
+            path.and_then(|path| root.open_file(&path))
+                .map_err(|error| root_agents_md_error(&shown, error, is_link))?
+                .into_std()
+        }
     };
     Ok((intent::read_bounded(file)?, shown))
 }
@@ -407,9 +418,13 @@ fn open_explicit_agents_md(path: &Path) -> io::Result<std::fs::File> {
     Ok(file)
 }
 
-fn root_agents_md_error(path: &str, error: io::Error) -> io::Error {
+fn root_agents_md_error(path: &str, error: io::Error, is_link: bool) -> io::Error {
     let message = if error.kind() == io::ErrorKind::NotFound {
-        format!("{path} not found. Generate it with cidx intent --out AGENTS.md")
+        if is_link {
+            format!("{path} symlink target is missing")
+        } else {
+            format!("{path} not found. Generate it with cidx intent --out AGENTS.md")
+        }
     } else {
         format!("could not open {path} as a regular file inside the repository: {error}")
     };

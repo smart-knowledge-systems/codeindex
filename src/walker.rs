@@ -273,7 +273,6 @@ impl ScanRoot {
         &self.path
     }
 
-    #[cfg(unix)]
     pub(super) fn dir(&self) -> &Dir {
         &self.dir
     }
@@ -311,16 +310,13 @@ impl ScanRoot {
         open_regular(&directory, name)
     }
 
-    pub(super) fn resolve_root_file(&self, name: &str) -> io::Result<PathBuf> {
-        if !self.dir.symlink_metadata(name)?.is_symlink() {
-            return Ok(PathBuf::from(name));
-        }
+    pub(super) fn resolve_root_link(&self, name: &str) -> io::Result<PathBuf> {
         let target = self.dir.read_link_contents(name)?;
         let relative = if target.is_absolute() {
             target.strip_prefix(&self.path).map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "symlink points outside the repository",
+                    "absolute symlink target must begin with the canonical repository path",
                 )
             })?
         } else {

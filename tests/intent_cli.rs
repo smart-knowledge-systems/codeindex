@@ -200,7 +200,10 @@ fn intent_writes_agents_md_that_drift_compares_with_the_index() {
 
     let agents_md = fixture.root.join("AGENTS.md");
     let missing = failure(&fixture.run(&["drift"]));
-    assert!(missing.contains("AGENTS.md not found"), "{missing}");
+    assert!(
+        missing.contains("AGENTS.md not found. Generate it with cidx intent --out AGENTS.md"),
+        "{missing}"
+    );
     let out = agents_md.to_str().unwrap();
     assert!(stdout(&fixture.run(&["intent", "--out", out])).is_empty());
     assert_eq!(std::fs::read_to_string(&agents_md).unwrap(), markdown);
@@ -266,18 +269,24 @@ fn drift_refuses_an_explicit_directory() {
 
 #[cfg(unix)]
 #[test]
-fn drift_refuses_an_explicit_fifo_without_blocking() {
+fn drift_refuses_fifos_without_blocking() {
+    let fixture = Fixture::new(true);
+    let explicit = fixture.root.join("pipe.md");
+    let default = fixture.root.join("AGENTS.md");
+    for fifo in [&explicit, &default] {
+        assert!(command("mkfifo").arg(fifo).status().unwrap().success());
+    }
+    let explicit = explicit.to_str().unwrap();
+    assert_drift_refuses_fifo(&fixture, &["drift", "--agents-md", explicit], explicit);
+    assert_drift_refuses_fifo(&fixture, &["drift"], "AGENTS.md");
+}
+
+#[cfg(unix)]
+fn assert_drift_refuses_fifo(fixture: &Fixture, args: &[&str], path: &str) {
     use std::{io::Read, process::Stdio, sync::mpsc, thread, time::Duration};
 
-    let fixture = Fixture::new(true);
-    let fifo = fixture.root.join("pipe.md");
-    assert!(command("mkfifo").arg(&fifo).status().unwrap().success());
-    let path = fifo.to_str().unwrap();
     let mut child = fixture
-        .scoped_command(
-            command(env!("CARGO_BIN_EXE_cidx")),
-            &["drift", "--agents-md", path],
-        )
+        .scoped_command(command(env!("CARGO_BIN_EXE_cidx")), args)
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
@@ -286,7 +295,7 @@ fn drift_refuses_an_explicit_fifo_without_blocking() {
     let reader = thread::spawn(move || {
         let mut text = String::new();
         let read = stderr.read_to_string(&mut text).map(|_| text);
-        result.send(read).unwrap();
+        let _ = result.send(read);
     });
     let diagnostic = received.recv_timeout(Duration::from_secs(10));
     if diagnostic.is_err() {
@@ -324,7 +333,22 @@ fn drift_follows_root_agents_md_only_inside_the_repository() {
     for args in [&["drift"][..], &["drift", "--agents-md", path]] {
         let rejected = failure(&fixture.run(args));
         assert!(rejected.contains("AGENTS.md"), "{rejected}");
-        assert!(rejected.contains("inside the repository"), "{rejected}");
+        assert!(
+            rejected
+                .contains("absolute symlink target must begin with the canonical repository path"),
+            "{rejected}"
+        );
+    }
+
+    std::fs::remove_file(&link).unwrap();
+    symlink("missing.md", &link).unwrap();
+    for args in [&["drift"][..], &["drift", "--agents-md", path]] {
+        let rejected = failure(&fixture.run(args));
+        assert!(
+            rejected.contains("AGENTS.md symlink target is missing"),
+            "{rejected}"
+        );
+        assert!(!rejected.contains("Generate it"), "{rejected}");
     }
 }
 
