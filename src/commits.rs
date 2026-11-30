@@ -52,6 +52,7 @@ fn git(root: &Path, args: &[&str]) -> io::Result<Output> {
     let mut child = command
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
