@@ -251,6 +251,7 @@ fn persist_with(
         removed_commits: Vec::new(),
         rows,
         coverage: coverage(revision.clone(), &sources, max_tokens),
+        revision: revision.clone(),
         written_at,
         base_generation: Some(base_generation),
     };
@@ -481,6 +482,10 @@ pub(crate) fn update(
         &live,
         &vanished,
     )?;
+    let covered_revision = match accounting.reach {
+        freshness::Reach::Complete => revision.clone(),
+        freshness::Reach::Held(_) | freshness::Reach::Gapped(_) => stored_coverage.revision.clone(),
+    };
     let chunks_embedded = rows.len();
 
     let recent = commits::recent_pinned(root, super::RECENT_COMMITS)?;
@@ -527,8 +532,9 @@ pub(crate) fn update(
         rows,
         coverage: Coverage {
             eligible_files: accounting.eligible_files,
-            ..coverage(revision, &live.report, max_tokens)
+            ..coverage(covered_revision, &live.report, max_tokens)
         },
+        revision,
         written_at,
         base_generation: Some(state.generation),
     };
@@ -789,6 +795,68 @@ mod tests {
             "{}",
             status.reason
         );
+        assert!(check(&location, Some(0)).passed);
+    }
+
+    #[test]
+    fn advances_the_revision_only_when_an_update_leaves_nothing_unprocessed() {
+        let Indexed {
+            scratch,
+            repository,
+            location,
+            model,
+            identity,
+        } = indexed();
+        let initial = git(&repository, &["rev-parse", "HEAD"]);
+        std::fs::write(repository.join("a.rs"), "fn changed() {}\n").unwrap();
+        std::fs::write(repository.join("c.rs"), "fn c() {}\n").unwrap();
+        git(&repository, &["add", "."]);
+        git(&repository, &["commit", "-qm", "change a and add c"]);
+        let head = git(&repository, &["rev-parse", "HEAD"]);
+
+        let report = serde_json::to_value(
+            update(&location, &model, &identity, &named(&["a.rs"]), 2_000).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["unprocessed_files"], 1);
+        assert_eq!(report["revision"], head.as_str());
+        let status = health::status(&location).unwrap();
+        assert_eq!(
+            status.coverage.as_ref().unwrap().revision.as_deref(),
+            Some(initial.as_str())
+        );
+        assert_eq!(status.revision_matches_head, Some(false));
+        let report = check(&location, None);
+        assert_eq!(outcome(&report, "revision"), health::Outcome::Fail);
+        let file_revision = |path: &str| -> Option<String> {
+            rusqlite::Connection::open(scratch.path().join("index.db"))
+                .unwrap()
+                .query_row(
+                    "SELECT revision FROM files WHERE root = ?1 AND path = ?2",
+                    [location.key.as_str(), path],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(file_revision("a.rs").as_deref(), Some(head.as_str()));
+        assert_eq!(file_revision("b.md").as_deref(), Some(initial.as_str()));
+
+        let committed = UpdateRequest {
+            commit: Some("HEAD".into()),
+            ..UpdateRequest::default()
+        };
+        let report =
+            serde_json::to_value(update(&location, &model, &identity, &committed, 3_000).unwrap())
+                .unwrap();
+        assert_eq!(report["unprocessed_files"], 0);
+        let status = health::status(&location).unwrap();
+        assert_eq!(
+            status.state,
+            health::Condition::Current,
+            "{}",
+            status.reason
+        );
+        assert_eq!(status.revision_matches_head, Some(true));
         assert!(check(&location, Some(0)).passed);
     }
 
