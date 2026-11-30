@@ -109,6 +109,14 @@ pub(crate) fn is_identifier(token: &str) -> bool {
         core.contains(separator)
             && parts.all(|part| part.chars().next().is_some_and(char::is_alphanumeric))
     };
+    // Keep trailing dots so abbreviations such as e.g. fail the letter-after check.
+    let dotted = token.trim_matches(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'));
+    let member_access = dotted.contains('.')
+        && dotted.char_indices().filter(|&(_, c)| c == '.').all(|(index, _)| {
+            let before = dotted[..index].chars().next_back();
+            let after = dotted[index + 1..].chars().next();
+            before.is_some_and(char::is_alphabetic) && after.is_some_and(char::is_alphabetic)
+        });
     let inner_underscore = core.trim_matches('_').contains('_');
     let camel_hump = core
         .chars()
@@ -117,7 +125,8 @@ pub(crate) fn is_identifier(token: &str) -> bool {
     call || backticked
         || inner_underscore
         || camel_hump
-        || ["::", ".", "->", "#"].into_iter().any(joins_words)
+        || member_access
+        || ["::", "->", "#"].into_iter().any(joins_words)
 }
 
 fn query_tokens(query: &str) -> impl Iterator<Item = &str> {
@@ -255,6 +264,8 @@ mod tests {
             ("open the `index` file", 0.25),
             ("parse() in SearchSession", 2.0 / 3.0),
             ("embeddings.rs storage", 0.5),
+            ("e.g. pi is 3.14 in v1.2", 0.0),
+            ("os.path.join", 1.0),
             ("- !", 0.0),
         ];
         for (query, expected) in cases {
