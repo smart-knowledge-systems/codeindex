@@ -212,7 +212,11 @@ impl<F: Fn(&str, &str) -> gemlet::Result<usize>> Chunker<'_, F> {
         });
     }
 
-    fn declaration(&mut self, description: Declaration<'_, '_>) -> Result<(), Box<dyn Error>> {
+    fn declaration(
+        &mut self,
+        description: Declaration<'_, '_>,
+        filename: Option<&str>,
+    ) -> Result<(), Box<dyn Error>> {
         let Declaration {
             kind,
             node: declaration,
@@ -222,42 +226,66 @@ impl<F: Fn(&str, &str) -> gemlet::Result<usize>> Chunker<'_, F> {
         let mut pending = vec![declaration.byte_range()];
         let mut boundaries = None;
         let mut continuation_title = None;
+        let filename = filename.unwrap_or_default();
+        let filename = if self.title_fits(filename)? {
+            filename
+        } else {
+            ""
+        };
+        let name_title = if self.title_fits(name)? {
+            name
+        } else {
+            filename
+        };
         let context = ChunkContext {
             kind,
             name,
             declaration_start_byte: declaration.start_byte(),
             declaration_has_syntax_errors: declaration.has_error(),
         };
-        while let Some(range) = pending.pop() {
+        'ranges: while let Some(range) = pending.pop() {
             let text = &self.source[range.clone()];
-            let mut title = if range.start == declaration.start_byte() {
-                name
+            let title = if range.start == declaration.start_byte() {
+                name_title
             } else {
-                continuation_title.as_deref().unwrap_or(name)
+                continuation_title.as_deref().unwrap_or(name_title)
             };
-            let mut tokens = (self.count_tokens)(title, text)?;
-            if tokens > self.max_tokens && title != name && text.chars().nth(1).is_none() {
-                title = name;
-                tokens = (self.count_tokens)(title, text)?;
-            }
+            let tokens = (self.count_tokens)(title, text)?;
             if tokens <= self.max_tokens {
                 self.push_chunk(range, &context, title, tokens);
                 continue;
             }
-            if boundaries.is_none() {
-                continuation_title = self.continuation_title(declaration, body)?;
-            }
+            let first_split = boundaries.is_none();
             let boundaries = boundaries.get_or_insert_with(|| ast_boundaries(declaration));
-            let cut = split_point(self.source, &range, boundaries).ok_or_else(|| {
-                io::Error::other(format!(
-                    "cannot fit declaration at byte {} in {} tokens with its document prompt",
-                    declaration.start_byte(),
-                    self.max_tokens,
-                ))
-            })?;
-            pending.extend([cut..range.end, range.start..cut]);
+            if let Some(cut) = split_point(self.source, &range, boundaries) {
+                if first_split {
+                    continuation_title = self.continuation_title(declaration, body)?;
+                }
+                pending.extend([cut..range.end, range.start..cut]);
+                continue;
+            }
+            for fallback in [name_title, filename, ""]
+                .into_iter()
+                .filter(|&fallback| fallback != title)
+            {
+                let tokens = (self.count_tokens)(fallback, text)?;
+                if tokens <= self.max_tokens {
+                    self.push_chunk(range, &context, fallback, tokens);
+                    continue 'ranges;
+                }
+            }
+            return Err(io::Error::other(format!(
+                "cannot fit declaration at byte {} in {} tokens with its document prompt",
+                declaration.start_byte(),
+                self.max_tokens,
+            ))
+            .into());
         }
         Ok(())
+    }
+
+    fn title_fits(&self, title: &str) -> gemlet::Result<bool> {
+        Ok(!title.is_empty() && (self.count_tokens)(title, "x")? <= self.max_tokens / 2)
     }
 
     fn continuation_title(
@@ -293,10 +321,7 @@ impl<F: Fn(&str, &str) -> gemlet::Result<usize>> Chunker<'_, F> {
         }
         parts.extend(self.source[start..body.start_byte()].split_whitespace());
         let signature = parts.join(" ");
-        if signature.is_empty() || (self.count_tokens)(&signature, "x")? > self.max_tokens / 2 {
-            return Ok(None);
-        }
-        Ok(Some(signature))
+        Ok(self.title_fits(&signature)?.then_some(signature))
     }
 
     fn text(&mut self, range: Range<usize>, title: &str) -> Result<(), Box<dyn Error>> {
@@ -490,7 +515,7 @@ fn extract_syntax(
     let mut cursor = tree.walk();
     loop {
         if let Some(declaration) = declaration_for(language, cursor.node(), source) {
-            chunker.declaration(declaration)?;
+            chunker.declaration(declaration, gap_title)?;
         }
         if cursor.goto_first_child() {
             continue;
@@ -679,6 +704,37 @@ mod tests {
     }
 
     #[test]
+    fn chunks_declarations_with_oversized_titles() {
+        const BUDGET: usize = 24;
+        let heading = "éclair ".repeat(30);
+        let key = "波".repeat(30);
+        for (path, source, kind) in [
+            (
+                "guide.md",
+                format!("# {heading}\n\nA paragraph.\n"),
+                Kind::Heading,
+            ),
+            (
+                "test.js",
+                format!("const api = {{ \"{key}\": () => 0 }};"),
+                Kind::Method,
+            ),
+        ] {
+            let report = extract_file(Path::new(path), &source, BUDGET, count_characters)
+                .unwrap_or_else(|error| panic!("{path}: {error}"));
+            assert!(!report.has_syntax_errors, "{path}");
+            assert!(report.chunks.iter().all(|chunk| chunk.tokens <= BUDGET));
+            let structured: Vec<_> = report
+                .chunks
+                .iter()
+                .filter(|chunk| chunk.kind == kind)
+                .collect();
+            assert!(structured.len() > 1, "{path}");
+            assert!(structured.iter().all(|chunk| chunk.document_title == path));
+        }
+    }
+
+    #[test]
     fn preserves_prose_sections_and_ignores_fenced_headings() {
         let source = "Overview\n========\n\nRead the guide.\n\n```text\n# Example only\n```\n\n## Next step\n\nMore details.\n";
         let report = extract_file(Path::new("guide.md"), source, 2048, count_characters).unwrap();
@@ -781,9 +837,11 @@ mod tests {
 
     #[test]
     fn rejects_a_budget_that_cannot_fit_the_prompt_and_one_character() {
-        let err = extract("fn example() {}", 7, count_characters)
-            .err()
-            .unwrap();
+        let err = extract("fn example() {}", 7, |title, text| {
+            Ok(count_characters(title, text)? + 7)
+        })
+        .err()
+        .unwrap();
         assert!(err.to_string().contains("cannot fit declaration"));
     }
 }
