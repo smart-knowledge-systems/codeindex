@@ -14,6 +14,9 @@ use crate::lexical::{self, SymbolTarget};
 pub(crate) const EXACT_SYMBOL_BONUS: f64 = 1.0;
 /// Commit subjects are short and lack citations, so they stay below comparable file matches.
 pub(crate) const COMMIT_WEIGHT: f64 = 0.5;
+/// Weight of a file's graph rank, which lies in [0, 1]. Kept small so structure only breaks
+/// near ties between relevant files; the retrieval evaluation ablates it by setting it to 0.
+pub(crate) const GRAPH_WEIGHT: f64 = 0.05;
 const SNIPPET_LINES: usize = 40;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, PartialOrd, Ord, Serialize)]
@@ -36,6 +39,8 @@ pub(crate) struct Candidate {
     pub(crate) keyword: f64,
     /// The declared name when the exact-symbol channel returned this chunk.
     pub(crate) symbol: Option<String>,
+    /// The file's graph rank in [0, 1], or 0 for commits and files without one.
+    pub(crate) graph: f64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -44,6 +49,11 @@ pub(crate) struct Components {
     pub(crate) keyword: f64,
     pub(crate) keyword_weight: f64,
     pub(crate) exact_symbol: bool,
+    /// The file's graph rank and the weight it entered the score with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) graph: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) graph_weight: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) commit_weight: Option<f64>,
 }
@@ -117,6 +127,7 @@ fn score(
     keyword_max: f64,
     keyword_weight: f64,
     exact_symbol: bool,
+    graph_weight: f64,
 ) -> Ranked {
     let keyword = if keyword_max > 0.0 {
         (candidate.keyword / keyword_max).clamp(0.0, 1.0)
@@ -125,12 +136,14 @@ fn score(
     };
     let semantic = candidate.cosine.clamp(-1.0, 1.0);
     let fused = (1.0 - keyword_weight) * semantic.max(0.0) + keyword_weight * keyword;
-    let (score, commit_weight) = match candidate.kind {
+    let graph = candidate.graph.clamp(0.0, 1.0);
+    let (score, commit_weight, graph) = match candidate.kind {
         EntryKind::File => (
-            fused + f64::from(u8::from(exact_symbol)) * EXACT_SYMBOL_BONUS,
+            fused + f64::from(u8::from(exact_symbol)) * EXACT_SYMBOL_BONUS + graph_weight * graph,
             None,
+            Some(graph),
         ),
-        EntryKind::Commit => (fused * COMMIT_WEIGHT, Some(COMMIT_WEIGHT)),
+        EntryKind::Commit => (fused * COMMIT_WEIGHT, Some(COMMIT_WEIGHT), None),
     };
     Ranked {
         kind: candidate.kind,
@@ -144,6 +157,8 @@ fn score(
             keyword,
             keyword_weight,
             exact_symbol,
+            graph_weight: graph.map(|_| graph_weight),
+            graph,
             commit_weight,
         },
     }
@@ -159,12 +174,13 @@ fn stronger(left: &Ranked, right: &Ranked) -> Ordering {
 }
 
 /// Scores each chunk as `(1 - w) * max(cosine, 0) + w * keyword / max_keyword`, with `w` set to 0
-/// for files or commits that no keyword matched, then keeps the strongest chunk per file or commit
-/// so extra chunks add no advantage.
+/// for files or commits that no keyword matched, adds `graph_weight` times a file's graph rank,
+/// then keeps the strongest chunk per file or commit so extra chunks add no advantage.
 pub(crate) fn rank(
     candidates: Vec<Candidate>,
     keyword_weight: f64,
     targets: &[SymbolTarget],
+    graph_weight: f64,
 ) -> Vec<Ranked> {
     let candidates = merge(candidates);
     let declared = declarations(&candidates);
@@ -190,7 +206,7 @@ pub(crate) fn rank(
                 candidate.kind == EntryKind::File && is_exact_symbol(candidate, targets, &declared);
             // Without any keyword match the cosine keeps its full scale.
             let weight = if maximum > 0.0 { keyword_weight } else { 0.0 };
-            score(candidate, maximum, weight, exact_symbol)
+            score(candidate, maximum, weight, exact_symbol, graph_weight)
         })
         .collect();
     chunks.sort_by(stronger);
@@ -361,6 +377,7 @@ mod tests {
             cosine,
             keyword,
             symbol: None,
+            graph: 0.0,
         }
     }
 
@@ -392,17 +409,44 @@ mod tests {
             candidate("keyword.rs", 0, 0.4, 12.0),
             candidate("keyword.rs", 0, 0.4, 0.0),
         ];
-        let prose = rank(candidates.clone(), 0.2, &[]);
+        let prose = rank(candidates.clone(), 0.2, &[], GRAPH_WEIGHT);
         assert_eq!(order(&prose), ["semantic.rs", "keyword.rs"]);
-        let code = rank(candidates, 0.7, &[]);
+        let code = rank(candidates, 0.7, &[], GRAPH_WEIGHT);
         assert_eq!(order(&code), ["keyword.rs", "semantic.rs"]);
         assert!((code[0].score - (0.3 * 0.4 + 0.7)).abs() < 1e-12);
         assert!((code[0].components.keyword - 1.0).abs() < 1e-12);
         assert!((code[1].components.keyword).abs() < 1e-12);
 
-        let semantic_only = rank(vec![candidate("semantic.rs", 0, 0.8, 0.0)], 0.7, &[]);
+        let semantic_only = rank(
+            vec![candidate("semantic.rs", 0, 0.8, 0.0)],
+            0.7,
+            &[],
+            GRAPH_WEIGHT,
+        );
         assert!((semantic_only[0].score - 0.8).abs() < 1e-12);
         assert!(semantic_only[0].components.keyword_weight.abs() < 1e-12);
+    }
+
+    #[test]
+    fn graph_rank_breaks_near_ties_without_overturning_relevance() {
+        let central = |cosine| Candidate {
+            graph: 1.0,
+            ..candidate("central.rs", 0, cosine, 0.0)
+        };
+        let tied = vec![candidate("leaf.rs", 0, 0.62, 0.0), central(0.60)];
+        let ranked = rank(tied.clone(), 0.2, &[], GRAPH_WEIGHT);
+        assert_eq!(order(&ranked), ["central.rs", "leaf.rs"]);
+        assert_eq!(ranked[0].components.graph, Some(1.0));
+        assert_eq!(ranked[0].components.graph_weight, Some(GRAPH_WEIGHT));
+        assert!((ranked[0].score - (0.6 + GRAPH_WEIGHT)).abs() < 1e-12);
+        let ablated = rank(tied, 0.2, &[], 0.0);
+        assert_eq!(order(&ablated), ["leaf.rs", "central.rs"]);
+
+        let apart = vec![candidate("relevant.rs", 0, 0.8, 0.0), central(0.6)];
+        assert_eq!(
+            order(&rank(apart, 0.2, &[], GRAPH_WEIGHT))[0],
+            "relevant.rs"
+        );
     }
 
     #[test]
@@ -412,7 +456,7 @@ mod tests {
             .collect::<Vec<_>>();
         many.push(candidate("large.rs", 7, 0.6, 0.0));
         many.push(candidate("small.rs", 0, 0.61, 0.0));
-        let ranked = rank(many, 0.2, &[]);
+        let ranked = rank(many, 0.2, &[], GRAPH_WEIGHT);
         assert_eq!(order(&ranked), ["small.rs", "large.rs"]);
         assert_eq!(ranked[1].ordinal, 7);
         assert_eq!(ranked[1].title, "large.rs#7");
@@ -430,12 +474,13 @@ mod tests {
             vec![candidate("other.rs", 0, 0.9, 5.0), commit, defining],
             0.5,
             &[target("open_index", &[])],
+            GRAPH_WEIGHT,
         );
         assert_eq!(order(&ranked), ["defines.rs", "other.rs", "abc123"]);
         assert!(ranked[0].score > 1.0);
         assert!((ranked[2].score - COMMIT_WEIGHT).abs() < 1e-12);
         assert_eq!(ranked[2].components.commit_weight, Some(COMMIT_WEIGHT));
-        assert!(rank(Vec::new(), 0.5, &[]).is_empty());
+        assert!(rank(Vec::new(), 0.5, &[], GRAPH_WEIGHT).is_empty());
     }
 
     #[test]
@@ -454,6 +499,7 @@ mod tests {
                 target("open", &["SearchSession"]),
                 target("plan", &["lexical"]),
             ],
+            GRAPH_WEIGHT,
         );
         let exact: Vec<(&str, i64)> = ranked
             .iter()
