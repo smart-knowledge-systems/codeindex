@@ -453,3 +453,163 @@ fn rejects_bad_requests_and_snapshots_without_a_graph() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("Run cidx index first"));
     assert!(!missing.exists(), "graph commands must not create an index");
 }
+
+#[cfg(feature = "inference")]
+mod mcp {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::{Child, Stdio},
+        sync::mpsc::{self, Receiver},
+        thread,
+        time::Duration,
+    };
+
+    use serde_json::{Value, json};
+
+    use super::{Fixture, command, json as cli_json};
+
+    struct McpChild(Child);
+
+    impl Drop for McpChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn call(child: &mut McpChild, output: &Receiver<String>, id: u32, message: Value) -> Value {
+        let input = child.0.stdin.as_mut().unwrap();
+        writeln!(input, "{message}").unwrap();
+        input.flush().unwrap();
+        let line = output.recv_timeout(Duration::from_secs(10)).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["id"], id);
+        assert!(reply["error"].is_null(), "{reply}");
+        reply["result"].clone()
+    }
+
+    fn tool(
+        child: &mut McpChild,
+        output: &Receiver<String>,
+        id: u32,
+        name: &str,
+        arguments: Value,
+    ) -> Value {
+        call(
+            child,
+            output,
+            id,
+            json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}
+            }),
+        )
+    }
+
+    #[test]
+    fn graph_tools_return_the_cli_reports() {
+        let fixture = Fixture::new(true);
+        let mut child = McpChild(
+            command(env!("CARGO_BIN_EXE_cidx"))
+                .env("CIDX_DATA_DIR", "/nonexistent/cidx-test-data")
+                .args(["mcp", "--path"])
+                .arg(&fixture.root)
+                .arg("--db")
+                .arg(&fixture.db)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let stdout = child.0.stdout.take().unwrap();
+        let (lines, output) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if lines.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let initialized = call(
+            &mut child,
+            &output,
+            1,
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "test", "version": "1"}
+                }
+            }),
+        );
+        assert!(initialized["capabilities"]["tools"].is_object());
+        let input = child.0.stdin.as_mut().unwrap();
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        )
+        .unwrap();
+
+        let callers = tool(
+            &mut child,
+            &output,
+            2,
+            "findCallers",
+            json!({"symbol": "save", "limit": 1}),
+        );
+        assert_eq!(
+            callers["structuredContent"],
+            cli_json(&fixture.run(&["callers", "save", "--limit", "1"]))
+        );
+        let importers = tool(
+            &mut child,
+            &output,
+            3,
+            "getImporters",
+            json!({"filePath": "src/store.rs", "kind": "import"}),
+        );
+        assert_eq!(
+            importers["structuredContent"],
+            cli_json(&fixture.run(&["dependents", "src/store.rs", "--kind", "import"]))
+        );
+        let chain = tool(
+            &mut child,
+            &output,
+            4,
+            "traceImportChain",
+            json!({"filePath": "src/app.rs", "maxDepth": 1}),
+        );
+        assert_eq!(
+            chain["structuredContent"]["chain"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        for (id, name, arguments, message) in [
+            (
+                5,
+                "impact",
+                json!({"subject": "save", "depth": 11}),
+                "depth must be from 1 to 10",
+            ),
+            (
+                6,
+                "getDependencies",
+                json!({"filePath": "src/none.rs"}),
+                "is not an indexed file",
+            ),
+        ] {
+            let rejected = tool(&mut child, &output, id, name, arguments);
+            assert_eq!(rejected["isError"], true);
+            let text = rejected["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains(message), "{text}");
+        }
+        drop(child.0.stdin.take());
+        assert!(child.0.wait().unwrap().success());
+        reader.join().unwrap();
+    }
+}
