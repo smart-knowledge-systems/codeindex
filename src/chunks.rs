@@ -608,131 +608,141 @@ mod tests {
     }
 
     #[test]
-    fn locates_a_named_declaration_in_each_legacy_grammar() {
-        for (path, source, name, kind) in [
+    fn chunks_each_supported_grammar_within_budget_without_losing_bytes() {
+        const BUDGET: usize = 24;
+        let fixtures: [(_, _, &[(&str, Kind)]); 19] = [
             (
                 "test.c",
-                "int run(void) { return 0; }",
-                "run",
-                Kind::Function,
+                "#define SIZE 5\ntypedef unsigned Count;\nstruct Runner { Count count; };\nint run(void) { return SIZE; }",
+                &[
+                    ("SIZE", Kind::Constant),
+                    ("Count", Kind::TypeAlias),
+                    ("Runner", Kind::Struct),
+                    ("run", Kind::Function),
+                ],
             ),
             (
                 "test.cpp",
                 "namespace api { int run() { return 0; } }",
-                "api",
-                Kind::Namespace,
+                &[("api", Kind::Namespace)],
             ),
             (
                 "test.cs",
                 "class Runner { int Run() => 0; }",
-                "Runner",
-                Kind::Class,
+                &[("Runner", Kind::Class)],
             ),
             (
                 "test.ex",
                 "defmodule Runner do\n  def run(), do: 0\nend\n",
-                "run",
-                Kind::Function,
+                &[("run", Kind::Function)],
             ),
             (
                 "test.go",
-                "package main\nfunc run() int { return 0 }\n",
-                "run",
-                Kind::Function,
+                "package main\n\ntype Runner struct { count int }\nfunc (r Runner) run() int { return r.count }\n",
+                &[("Runner", Kind::Struct), ("run", Kind::Method)],
             ),
             (
                 "Test.java",
                 "class Test { int run() { return 0; } }",
-                "run",
-                Kind::Method,
+                &[("run", Kind::Method)],
             ),
             (
                 "test.jsx",
                 "function Screen() { return <main />; }",
-                "Screen",
-                Kind::Function,
+                &[("Screen", Kind::Function)],
             ),
             (
                 "test.kt",
                 "fun run(): Int { return 0 }\n",
-                "run",
-                Kind::Function,
+                &[("run", Kind::Function)],
             ),
             (
                 "test.lua",
                 "local function run() return 0 end",
-                "run",
-                Kind::Function,
+                &[("run", Kind::Function)],
             ),
             (
                 "guide.mdx",
-                "# Guide\n\n```text\n# Fixture\n```\n",
-                "Guide",
-                Kind::Heading,
+                "Préface.\n\n# Guide\n\n```text\n# Fixture\n```\n",
+                &[("Guide", Kind::Heading)],
             ),
             (
                 "test.php",
                 "<?php function run(): int { return 0; }",
-                "run",
-                Kind::Function,
+                &[("run", Kind::Function)],
             ),
             (
                 "test.PY",
                 "def run():\n    return 0\n",
-                "run",
-                Kind::Function,
+                &[("run", Kind::Function)],
             ),
             (
                 "test.rb",
                 "class Runner\n  def run\n    0\n  end\nend\n",
-                "run",
-                Kind::Method,
+                &[("run", Kind::Method)],
             ),
-            ("test.rs", "fn run() -> u64 { 0 }", "run", Kind::Function),
+            (
+                "test.rs",
+                "fn run() -> u64 { 0 }",
+                &[("run", Kind::Function)],
+            ),
             (
                 "test.scala",
                 "object Runner { def run(): Int = 0 }",
-                "Runner",
-                Kind::Object,
+                &[("Runner", Kind::Object)],
             ),
             (
                 "test.swift",
                 "func run() -> Int { return 0 }\n",
-                "run",
-                Kind::Function,
+                &[("run", Kind::Function)],
             ),
             (
                 "test.tsx",
                 "function Screen(): React.JSX.Element { return <main />; }",
-                "Screen",
-                Kind::Function,
+                &[("Screen", Kind::Function)],
             ),
             (
                 "test.ts",
                 "interface Runner { run(): number; }",
-                "Runner",
-                Kind::Interface,
+                &[("Runner", Kind::Interface)],
             ),
             (
                 "test.zig",
                 "pub fn run() i32 { return 0; }\n",
-                "run",
-                Kind::Function,
+                &[("run", Kind::Function)],
             ),
-        ] {
-            let report = extract_file(Path::new(path), source, 2048, count_characters)
+        ];
+        for (path, source, expected) in fixtures {
+            let report = extract_file(Path::new(path), source, BUDGET, count_characters)
                 .unwrap_or_else(|error| panic!("{path}: {error}"));
             assert!(!report.has_syntax_errors, "{path}");
-            let chunk = report
-                .chunks
-                .iter()
-                .find(|chunk| chunk.name == name && chunk.kind == kind)
-                .unwrap_or_else(|| panic!("{path} should contain {kind:?} {name}"));
-            assert_eq!(chunk.document_title, name, "{path}");
-            assert!(
-                source[chunk.start_byte..chunk.end_byte].contains(name),
-                "{path}"
-            );
+            let mut covered = vec![false; source.len()];
+            for chunk in &report.chunks {
+                let range = chunk.start_byte..chunk.end_byte;
+                assert_eq!(
+                    chunk.tokens,
+                    count_characters(&chunk.document_title, &source[range.clone()]).unwrap(),
+                    "{path}: {range:?}",
+                );
+                assert!(chunk.tokens <= BUDGET, "{path}: {range:?}");
+                covered[range].fill(true);
+            }
+            for (start, character) in source.char_indices().filter(|(_, c)| !c.is_whitespace()) {
+                let end = start + character.len_utf8();
+                assert!(
+                    covered[start..end].iter().all(|&byte| byte),
+                    "{path}: {start} ({character:?})"
+                );
+            }
+            for &(name, kind) in expected {
+                assert!(
+                    report
+                        .chunks
+                        .iter()
+                        .any(|chunk| chunk.name == name && chunk.kind == kind),
+                    "{path} should contain {kind:?} {name}",
+                );
+            }
         }
     }
 
