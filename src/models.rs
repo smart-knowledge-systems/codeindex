@@ -140,6 +140,21 @@ impl Cache {
         Ok(reports)
     }
 
+    fn open_default(&self) -> io::Result<Option<(PathBuf, Dir)>> {
+        let Some(models) = self.open_models()? else {
+            return Ok(None);
+        };
+        let Some(model) = open_optional_dir(&models, DEFAULT_NAME)? else {
+            return Ok(None);
+        };
+        let path = self
+            .data_dir
+            .join("models")
+            .join(DEFAULT_NAME)
+            .join(DEFAULT_VERSION);
+        Ok(open_optional_dir(&model, DEFAULT_VERSION)?.map(|version| (path, version)))
+    }
+
     fn open_models(&self) -> io::Result<Option<Dir>> {
         match Dir::open_ambient_dir(&self.data_dir, ambient_authority()) {
             Ok(data) => open_optional_dir(&data, "models"),
@@ -150,14 +165,7 @@ impl Cache {
 }
 
 pub(crate) fn default_model_dir() -> io::Result<Option<PathBuf>> {
-    let cache = Cache::from_env()?;
-    let Some(models) = cache.open_models()? else {
-        return Ok(None);
-    };
-    let Some(model) = open_optional_dir(&models, DEFAULT_NAME)? else {
-        return Ok(None);
-    };
-    let Some(version) = open_optional_dir(&model, DEFAULT_VERSION)? else {
+    let Some((path, version)) = locate_default() else {
         return Ok(None);
     };
     verify_dir(&version).map_err(|err| {
@@ -165,13 +173,20 @@ pub(crate) fn default_model_dir() -> io::Result<Option<PathBuf>> {
             "cached model {DEFAULT_NAME}/{DEFAULT_VERSION} failed verification: {err}"
         ))
     })?;
-    Ok(Some(
-        cache
-            .data_dir
-            .join("models")
-            .join(DEFAULT_NAME)
-            .join(DEFAULT_VERSION),
-    ))
+    Ok(Some(path))
+}
+
+/// An unusable data directory means there is no cache to trust, so discovery proceeds.
+fn locate_default() -> Option<(PathBuf, Dir)> {
+    match Cache::from_env().and_then(|cache| cache.open_default()) {
+        Ok(found) => found,
+        Err(err) => {
+            eprintln!(
+                "cidx: warning: skipping the cidx model cache ({err}); using Ollama or Hugging Face discovery"
+            );
+            None
+        }
+    }
 }
 
 fn platform_data_dir() -> io::Result<PathBuf> {

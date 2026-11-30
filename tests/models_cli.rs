@@ -251,3 +251,34 @@ fn verification_rejects_symlinks_to_matching_model_bytes() {
     assert!(!output.status.success());
     assert_eq!(report(&output)[0]["verified"], false);
 }
+
+#[test]
+fn unusable_data_directory_falls_back_to_discovery() {
+    let scratch = tempfile::tempdir().unwrap();
+    let not_a_directory = scratch.path().join("data");
+    fs::write(&not_a_directory, []).unwrap();
+    let snapshot = scratch
+        .path()
+        .join("hub/models--google--embeddinggemma-2/snapshots/fixture");
+    fs::create_dir_all(&snapshot).unwrap();
+    fs::write(snapshot.join("tokenizer.json"), TOKENIZER).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_cidx"))
+        .env("CIDX_DATA_DIR", &not_a_directory)
+        .env("HOME", scratch.path())
+        .env("OLLAMA_MODELS", scratch.path().join("ollama"))
+        .env("HF_HUB_CACHE", scratch.path().join("hub"))
+        .env_remove("HUGGINGFACE_HUB_CACHE")
+        .env_remove("HF_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .arg("chunks")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/chunks.rs"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        report(&output)["tokenizer_sha256"],
+        format!("{:x}", Sha256::digest(TOKENIZER))
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("skipping the cidx model cache"));
+}
