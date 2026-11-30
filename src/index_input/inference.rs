@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, error::Error, io, path::Path};
 
-use gemlet::{FullEmbedder, Input};
+use gemlet::{FullEmbedder, FullTokenizer, Input};
 use serde::Serialize;
 
 use crate::{
@@ -28,9 +28,26 @@ pub(crate) struct IndexReport {
     dimensions: usize,
 }
 
+/// The document model an index write uses: the full embedder, or a deterministic stand-in in
+/// tests.
+pub(crate) trait DocumentModel {
+    fn token_count(&self, input: Input<'_>) -> gemlet::Result<usize>;
+    fn embed(&self, inputs: &[Input<'_>]) -> Result<Vec<Vec<f32>>, Box<dyn Error>>;
+}
+
+impl DocumentModel for FullEmbedder {
+    fn token_count(&self, input: Input<'_>) -> gemlet::Result<usize> {
+        FullEmbedder::token_count(self, input)
+    }
+
+    fn embed(&self, inputs: &[Input<'_>]) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
+        embed(self, inputs)
+    }
+}
+
 /// Chunks and embeds one checked source.
 fn embed_source(
-    model: &FullEmbedder,
+    model: &impl DocumentModel,
     path: &str,
     source: &str,
     max_tokens: usize,
@@ -51,7 +68,7 @@ fn embed_source(
                 title: Some(&window.document_title),
             })
             .collect();
-        let embeddings = embed(model, &inputs)?;
+        let embeddings = model.embed(&inputs)?;
         for (index, (window, embedding)) in windows.iter().zip(embeddings).enumerate() {
             rows.push(IndexedEmbedding {
                 kind: "chunk",
@@ -72,7 +89,7 @@ fn embed_source(
 
 /// Embeds the redacted subjects that fit the model and returns their rows and the skipped count.
 fn embed_commits(
-    model: &FullEmbedder,
+    model: &impl DocumentModel,
     commits: Vec<commits::CommitSubject>,
 ) -> Result<(Vec<IndexedEmbedding>, usize), Box<dyn Error>> {
     let retrieved = commits.len();
@@ -83,7 +100,7 @@ fn embed_commits(
             && model.token_count(Input::Document {
                 text: &subject,
                 title: None,
-            })? <= FullEmbedder::MAX_TOKENS
+            })? <= FullTokenizer::MAX_TOKENS
         {
             subjects.push((hash, subject, committed_at));
         }
@@ -97,7 +114,7 @@ fn embed_commits(
                 title: None,
             })
             .collect();
-        for ((hash, subject, committed_at), embedding) in batch.iter().zip(embed(model, &inputs)?) {
+        for ((hash, subject, committed_at), embedding) in batch.iter().zip(model.embed(&inputs)?) {
             rows.push(IndexedEmbedding {
                 kind: "commit",
                 key: hash.clone(),
@@ -182,11 +199,22 @@ pub(crate) fn persist(
     written_at: i64,
 ) -> Result<IndexReport, Box<dyn Error>> {
     let (model, identity) = model::load(model_dir)?;
+    persist_with(location, &model, &identity, max_tokens, policy, written_at)
+}
+
+fn persist_with(
+    location: &Location,
+    model: &impl DocumentModel,
+    identity: &IndexIdentity,
+    max_tokens: usize,
+    policy: ModelPolicy,
+    written_at: i64,
+) -> Result<IndexReport, Box<dyn Error>> {
     let key = location.key.as_str();
     match location.target() {
-        storage::Target::Sqlite(path) => storage::check_sqlite_model(path, key, &identity, policy)?,
+        storage::Target::Sqlite(path) => storage::check_sqlite_model(path, key, identity, policy)?,
         storage::Target::Postgres(connection) => {
-            storage::check_postgres_model(connection, key, &identity, policy)?
+            storage::check_postgres_model(connection, key, identity, policy)?
         }
     }
     let base_generation = storage::read_state(location.target(), key)?
@@ -197,7 +225,7 @@ pub(crate) fn persist(
     let mut rows = Vec::new();
     let mut files = Vec::new();
     let sources = root.visit(|path, source| {
-        let chunks = embed_source(&model, path, source, max_tokens)?;
+        let chunks = embed_source(model, path, source, max_tokens)?;
         files.push(FileState {
             path: path.to_owned(),
             sha256: sha256_hex(source.as_bytes()),
@@ -208,7 +236,7 @@ pub(crate) fn persist(
     })?;
     let chunks_embedded = rows.len();
     let (commit_rows, skipped_commit_subjects) =
-        embed_commits(&model, commits::recent_pinned(root, super::RECENT_COMMITS)?)?;
+        embed_commits(model, commits::recent_pinned(root, super::RECENT_COMMITS)?)?;
     let commit_subjects_embedded = commit_rows.len();
     rows.extend(commit_rows);
     let write_set = WriteSet {
@@ -221,15 +249,15 @@ pub(crate) fn persist(
         written_at,
         base_generation: Some(base_generation),
     };
-    write(location, &identity, policy, &write_set)?;
+    write(location, identity, policy, &write_set)?;
     Ok(IndexReport {
         sources,
         chunks_embedded,
         commit_subjects_embedded,
         skipped_commit_subjects,
         revision,
-        backend: identity.backend,
-        model_fingerprint: identity.fingerprint,
+        backend: identity.backend.clone(),
+        model_fingerprint: identity.fingerprint.clone(),
         dimensions: identity.dimensions,
     })
 }
@@ -336,7 +364,7 @@ fn lock_updates(location: &Location) -> Result<Option<std::fs::File>, Box<dyn Er
 /// refreshes the recent commit subjects, all in one transaction.
 pub(crate) fn update(
     location: &Location,
-    model: &FullEmbedder,
+    model: &impl DocumentModel,
     identity: &IndexIdentity,
     request: &UpdateRequest,
     written_at: i64,
