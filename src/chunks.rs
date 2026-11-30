@@ -124,7 +124,7 @@ struct Boundary {
     depth: usize,
 }
 
-fn ast_boundaries(declaration: Node<'_>) -> Vec<Boundary> {
+fn ast_boundaries(declaration: Node<'_>, end: usize) -> Vec<Boundary> {
     let mut boundaries = Vec::new();
     let mut pending = vec![(declaration, 0)];
     while let Some((node, depth)) = pending.pop() {
@@ -142,7 +142,7 @@ fn ast_boundaries(declaration: Node<'_>) -> Vec<Boundary> {
         }
         pending.extend(
             node.named_children(&mut node.walk())
-                .filter(|child| !child.is_missing())
+                .filter(|child| !child.is_missing() && child.end_byte() <= end)
                 .map(|child| (child, depth + 1)),
         );
     }
@@ -223,7 +223,14 @@ impl<F: Fn(&str, &str) -> gemlet::Result<usize>> Chunker<'_, F> {
             name,
             body,
         } = description;
-        let mut pending = vec![declaration.byte_range()];
+        let section = (kind == Kind::Heading).then_some(declaration);
+        let end = section
+            .and_then(|node| {
+                node.named_children(&mut node.walk())
+                    .find(|child| child.kind() == "section")
+            })
+            .map_or(declaration.end_byte(), |child| child.start_byte());
+        let mut pending = vec![declaration.start_byte()..end];
         let mut boundaries = None;
         let mut continuation_title = None;
         let filename = filename.unwrap_or_default();
@@ -237,6 +244,11 @@ impl<F: Fn(&str, &str) -> gemlet::Result<usize>> Chunker<'_, F> {
         } else {
             filename
         };
+        let section_title = section.and_then(|node| markdown_heading_path(node, self.source, name));
+        let first_title = match section_title.as_deref() {
+            Some(title) if self.title_fits(title)? => title,
+            _ => name_title,
+        };
         let context = ChunkContext {
             kind,
             name,
@@ -246,9 +258,9 @@ impl<F: Fn(&str, &str) -> gemlet::Result<usize>> Chunker<'_, F> {
         'ranges: while let Some(range) = pending.pop() {
             let text = &self.source[range.clone()];
             let title = if range.start == declaration.start_byte() {
-                name_title
+                first_title
             } else {
-                continuation_title.as_deref().unwrap_or(name_title)
+                continuation_title.as_deref().unwrap_or(first_title)
             };
             let tokens = (self.count_tokens)(title, text)?;
             if tokens <= self.max_tokens {
@@ -256,7 +268,7 @@ impl<F: Fn(&str, &str) -> gemlet::Result<usize>> Chunker<'_, F> {
                 continue;
             }
             let first_split = boundaries.is_none();
-            let boundaries = boundaries.get_or_insert_with(|| ast_boundaries(declaration));
+            let boundaries = boundaries.get_or_insert_with(|| ast_boundaries(declaration, end));
             if let Some(cut) = split_point(self.source, &range, boundaries) {
                 if first_split {
                     continuation_title = self.continuation_title(declaration, body)?;
@@ -453,15 +465,33 @@ fn markdown_declaration<'tree, 'src>(
     node: Node<'tree>,
     source: &'src str,
 ) -> Option<Declaration<'tree, 'src>> {
-    if node.kind() != "section" {
-        return None;
-    }
-    let heading = node.named_child(0)?;
-    let name = heading.child_by_field_name("heading_content")?;
+    let name = markdown_heading(node)?.child_by_field_name("heading_content")?;
     let mut declaration = Declaration::named(Kind::Heading, node, name, source)?;
     declaration.name = declaration.name.trim();
-    declaration.body = node.named_child(1);
     Some(declaration)
+}
+
+fn markdown_heading(section: Node<'_>) -> Option<Node<'_>> {
+    (section.kind() == "section")
+        .then(|| section.named_child(0))
+        .flatten()
+        .filter(|heading| matches!(heading.kind(), "atx_heading" | "setext_heading"))
+}
+
+fn markdown_heading_path(section: Node<'_>, source: &str, name: &str) -> Option<String> {
+    let mut headings = vec![name];
+    for parent in std::iter::successors(section.parent(), Node::parent) {
+        let Some(heading) = markdown_heading(parent) else {
+            break;
+        };
+        if let Some(content) = heading.child_by_field_name("heading_content") {
+            headings.push(source[content.byte_range()].trim());
+        }
+    }
+    (headings.len() > 1).then(|| {
+        headings.reverse();
+        headings.join(" > ")
+    })
 }
 
 fn line_starts(source: &str) -> Vec<usize> {
@@ -732,6 +762,44 @@ mod tests {
             assert!(structured.len() > 1, "{path}");
             assert!(structured.iter().all(|chunk| chunk.document_title == path));
         }
+    }
+
+    #[test]
+    fn markdown_sections_cover_their_own_content_with_parent_context() {
+        let source = "# Parent\n\n## Child\n\nChild prose.\n\n### Leaf\n\nLeaf prose.\n";
+        let report = extract_file(Path::new("guide.md"), source, 2048, count_characters).unwrap();
+        let sections: Vec<_> = report
+            .chunks
+            .iter()
+            .map(|chunk| {
+                (
+                    chunk.document_title.as_str(),
+                    &source[chunk.start_byte..chunk.end_byte],
+                )
+            })
+            .collect();
+        assert_eq!(
+            sections,
+            [
+                ("Parent", "# Parent\n\n"),
+                ("Parent > Child", "## Child\n\nChild prose.\n\n"),
+                ("Parent > Child > Leaf", "### Leaf\n\nLeaf prose.\n"),
+            ]
+        );
+
+        let small = extract_file(Path::new("guide.md"), source, 24, count_characters).unwrap();
+        assert!(
+            small
+                .chunks
+                .iter()
+                .any(|chunk| chunk.document_title == "Child")
+        );
+        assert!(
+            small
+                .chunks
+                .iter()
+                .any(|chunk| chunk.document_title == "Leaf")
+        );
     }
 
     #[test]
