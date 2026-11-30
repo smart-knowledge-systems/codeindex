@@ -6,6 +6,8 @@ const MIN_TERM_CHARS: usize = 2;
 const MAX_TERM_CHARS: usize = 64;
 const MIN_KEYWORD_WEIGHT: f64 = 0.2;
 const MAX_KEYWORD_WEIGHT: f64 = 0.7;
+/// Bounds the keyword `MATCH` or `tsquery` a long query can build.
+pub(crate) const MAX_QUERY_TERMS: usize = 64;
 
 const STOPWORDS: &[&str] = &[
     "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does", "for", "from", "how",
@@ -154,8 +156,9 @@ pub(crate) fn keyword_weight(density: f64) -> f64 {
     MIN_KEYWORD_WEIGHT + (MAX_KEYWORD_WEIGHT - MIN_KEYWORD_WEIGHT) * density.clamp(0.0, 1.0)
 }
 
-/// Adds equivalent words and simple singular forms after the original terms. Words ending in
-/// `ss`, `us` or `is`, such as class, status or analysis, are usually already singular.
+/// Adds equivalent words and simple singular forms after the original terms, so a cap keeps
+/// the original terms first. Words ending in `ss`, `us` or `is`, such as class, status or
+/// analysis, are usually already singular.
 pub(crate) fn expand(terms: &[String]) -> Vec<String> {
     let mut expanded: Vec<String> = Vec::new();
     let mut push = |term: &str| {
@@ -215,7 +218,10 @@ pub(crate) fn plan(query: &str) -> QueryPlan {
         .collect();
     let identifier_density = identifier_density(query);
     QueryPlan {
-        terms: expand(&original),
+        terms: expand(&original)
+            .into_iter()
+            .take(MAX_QUERY_TERMS)
+            .collect(),
         symbols: symbol_candidates(query),
         identifier_density,
         keyword_weight: keyword_weight(identifier_density),
@@ -339,5 +345,11 @@ mod tests {
         assert!((plan.identifier_density - 1.0 / 6.0).abs() < 1e-9);
         assert_eq!(super::plan("Chunker").symbols, ["Chunker"]);
         assert!(super::plan("the code for chunker").symbols.is_empty());
+
+        let long: Vec<String> = (0..100).map(|index| format!("word{index}")).collect();
+        let capped = super::plan(&format!("delete {}", long.join(" ")));
+        assert_eq!(capped.terms.len(), MAX_QUERY_TERMS);
+        assert_eq!(capped.terms[..2], ["delete", "word0"]);
+        assert!(!capped.terms.contains(&"remove".to_owned()));
     }
 }
