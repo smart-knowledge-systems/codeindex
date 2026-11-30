@@ -45,6 +45,7 @@ fn chunk_report_identifies_tokenizer_and_counts_continuation_context() {
     for (index, window) in windows.iter().enumerate() {
         let end = window["end_byte"].as_u64().unwrap() as usize;
         assert_eq!(window["start_byte"], next);
+        assert_eq!(window["declaration_start_byte"], 0);
         let title = if index == 0 {
             "work"
         } else {
@@ -101,6 +102,7 @@ fn chunks_extensionless_text_at_line_boundaries_with_file_context() {
     let ranges = [(0, first.len()), (first.len(), first.len() + second.len())];
     for (index, (chunk, (start, end))) in chunks.iter().zip(ranges).enumerate() {
         assert_eq!(chunk["kind"], "text");
+        assert!(chunk.get("declaration_start_byte").is_none());
         assert_eq!(chunk["document_title"], "Makefile");
         assert_eq!(chunk["start_byte"], start);
         assert_eq!(chunk["end_byte"], end);

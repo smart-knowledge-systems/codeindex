@@ -48,7 +48,8 @@ pub(super) struct Chunk {
     kind: Kind,
     pub(super) document_title: String,
     declaration_has_syntax_errors: bool,
-    declaration_start_byte: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    declaration_start_byte: Option<usize>,
     pub(super) start_byte: usize,
     pub(super) end_byte: usize,
     pub(super) start_line: usize,
@@ -184,7 +185,7 @@ struct Chunker<'a, F> {
 struct ChunkContext<'a> {
     kind: Kind,
     name: &'a str,
-    declaration_start_byte: usize,
+    declaration_start_byte: Option<usize>,
     declaration_has_syntax_errors: bool,
 }
 
@@ -252,7 +253,7 @@ impl<F: Fn(&str, &str) -> gemlet::Result<usize>> Chunker<'_, F> {
         let context = ChunkContext {
             kind,
             name,
-            declaration_start_byte: declaration.start_byte(),
+            declaration_start_byte: Some(declaration.start_byte()),
             declaration_has_syntax_errors: declaration.has_error(),
         };
         'ranges: while let Some(range) = pending.pop() {
@@ -343,7 +344,7 @@ impl<F: Fn(&str, &str) -> gemlet::Result<usize>> Chunker<'_, F> {
         let context = ChunkContext {
             kind: Kind::Text,
             name: title,
-            declaration_start_byte: 0,
+            declaration_start_byte: None,
             declaration_has_syntax_errors: false,
         };
         let start = self
@@ -861,7 +862,7 @@ mod tests {
         assert!(chunks.len() > 1);
         let mut next = 0;
         for chunk in chunks {
-            assert_eq!(chunk.declaration_start_byte, 0);
+            assert_eq!(chunk.declaration_start_byte, Some(0));
             assert_eq!(chunk.start_byte, next);
             let text = &source[chunk.start_byte..chunk.end_byte];
             assert_eq!(
