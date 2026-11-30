@@ -27,19 +27,19 @@ pub(crate) struct IndexReport {
 }
 
 pub(crate) fn persist(
-    root: &Path,
+    root: &walker::ScanRoot,
     model_dir: Option<&Path>,
     max_tokens: usize,
     target: IndexTarget<'_>,
 ) -> Result<IndexReport, Box<dyn Error>> {
-    let root = root.canonicalize()?;
     let key = root
+        .path()
         .to_str()
         .ok_or_else(|| io::Error::other("the repository root must be valid UTF-8"))?;
     let (model, identity) = model::load(model_dir)?;
 
     let mut rows = Vec::new();
-    let sources = walker::visit(&root, |path, source| {
+    let sources = root.visit(|path, source| {
         let report = chunks::extract(source, max_tokens, |title, text| {
             model.token_count(Input::Document {
                 text,
@@ -72,7 +72,7 @@ pub(crate) fn persist(
     })?;
     let chunks_embedded = rows.len();
 
-    let commits = commits::recent(&root, super::RECENT_COMMITS)?;
+    let commits = commits::recent_pinned(root, super::RECENT_COMMITS)?;
     let retrieved = commits.len();
     let mut subjects = Vec::with_capacity(retrieved);
     for commit in commits {
@@ -107,6 +107,7 @@ pub(crate) fn persist(
         }
     }
 
+    root.ensure_current()?;
     match target {
         IndexTarget::Sqlite(path) => storage::write_sqlite(path, key, &identity, &rows)?,
         IndexTarget::Postgres(connection) => {

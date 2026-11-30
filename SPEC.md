@@ -20,7 +20,7 @@ Provide callers, dependents and depth-limited impact through both CLI and MCP. T
 
 ## Embeddings and storage
 
-The gemlet library embeds documents with the full EmbeddingGemma 2 model. Keep query and document embedding modes explicit across the provider interface. Evaluate QQI for query-only and full-index configurations on code before selecting either as a default. Index metadata records the backend and device, model fingerprint, and dimensions. On Apple Silicon, the device identity includes the chip model. A different query model or backend can share an index only through an explicit pairing validated on code queries.
+The gemlet library embeds documents with the full EmbeddingGemma 2 model. Keep query and document embedding modes explicit across the provider interface. Evaluate QQI for query-only and full-index configurations on code before selecting either as a default. Index metadata records the backend and device, model fingerprint, and dimensions. On Apple Silicon, device identity includes the chip model. The MLX runtime revision is outside the stored identity. A different query model or backend can share an index only through an explicit pairing validated on code queries.
 
 Distribute weights with a versioned manifest at `cdn.fugl.dev/models/<name>/<version>/manifest.json`. Verify file sizes and SHA-256 digests before activating a cached model. Resolve redistribution terms, MLX runtime distribution and the Linux provider before shipping model integration. The Rust binary and the model cache have independent release lifecycles.
 

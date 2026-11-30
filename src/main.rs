@@ -164,7 +164,8 @@ fn write_index(
         )
         .into());
     }
-    let db = db.unwrap_or_else(|| path.join(".cidx-rust.db"));
+    let root = walker::ScanRoot::open(&path)?;
+    let db = db.unwrap_or_else(|| root.path().join(".cidx-rust.db"));
     let connection;
     let target = if postgres {
         connection = std::env::var("CIDX_DATABASE_URL")
@@ -174,7 +175,7 @@ fn write_index(
         index_input::IndexTarget::Sqlite(&db)
     };
     let report = index_input::persist(
-        &path,
+        &root,
         tokenizer.model_dir.as_deref(),
         usize::from(tokenizer.max_tokens),
         target,

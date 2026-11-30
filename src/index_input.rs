@@ -28,11 +28,12 @@ pub(super) fn preview<'a>(
     tokenizer: &'a FullTokenizer,
     max_tokens: usize,
 ) -> Result<IndexPreview<'a>, Box<dyn Error>> {
+    let root = walker::ScanRoot::open(root)?;
     let mut files_with_chunks = 0;
     let mut files_with_syntax_errors = 0;
     let mut chunks = 0;
     let mut document_tokens = 0;
-    let sources = walker::visit(root, |path, source| {
+    let sources = root.visit(|path, source| {
         let report = chunks::with_tokenizer(source, max_tokens, tokenizer)
             .map_err(|error| io::Error::other(format!("could not chunk {path}: {error}")))?;
         let (count, tokens) = report.totals();
@@ -42,7 +43,7 @@ pub(super) fn preview<'a>(
         document_tokens += tokens;
         Ok(())
     })?;
-    let commit_subjects = commits::recent(root, RECENT_COMMITS)?.len();
+    let commit_subjects = commits::recent_pinned(&root, RECENT_COMMITS)?.len();
     Ok(IndexPreview {
         tokenizer_sha256: tokenizer.fingerprint(),
         sources,

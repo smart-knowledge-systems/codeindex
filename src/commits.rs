@@ -6,6 +6,7 @@ use std::process::{Command, Output, Stdio};
 use serde::Serialize;
 
 use crate::secrets::redact_subject;
+use crate::walker::ScanRoot;
 
 const GIT_OUTPUT_LIMIT: u64 = 8 * 1024 * 1024;
 
@@ -29,19 +30,17 @@ impl CommitSubject {
     }
 }
 
-fn git(root: &Path, args: &[&str]) -> io::Result<Output> {
+fn git(args: &[&str], configure_directory: impl FnOnce(&mut Command)) -> io::Result<Output> {
     let mut command = Command::new("git");
-    command
-        .args([
-            "--no-pager",
-            "--no-replace-objects",
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            "-C",
-        ])
-        .arg(root)
-        .args(args);
+    command.args([
+        "--no-pager",
+        "--no-replace-objects",
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+    ]);
+    configure_directory(&mut command);
+    command.args(args);
     // The chosen directory must determine the repository even when called from a Git hook.
     for name in [
         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
@@ -95,8 +94,8 @@ fn git(root: &Path, args: &[&str]) -> io::Result<Output> {
     })
 }
 
-fn unborn_head(root: &Path) -> io::Result<bool> {
-    let head = git(root, &["symbolic-ref", "--quiet", "HEAD"])?;
+fn unborn_head(run_git: impl Fn(&[&str]) -> io::Result<Output>) -> io::Result<bool> {
+    let head = run_git(&["symbolic-ref", "--quiet", "HEAD"])?;
     if !head.status.success() {
         return Ok(false);
     }
@@ -107,33 +106,72 @@ fn unborn_head(root: &Path) -> io::Result<bool> {
     let Some(reference) = reference else {
         return Ok(false);
     };
-    let verify = git(root, &["show-ref", "--verify", "--quiet", reference])?;
+    let verify = run_git(&["show-ref", "--verify", "--quiet", reference])?;
     Ok(verify.status.code() == Some(1))
 }
 
 pub(super) fn recent(root: &Path, limit: usize) -> Result<Vec<CommitSubject>, Box<dyn Error>> {
+    read_recent(limit, |args| {
+        git(args, |command| {
+            command.arg("-C").arg(root);
+        })
+    })
+}
+
+pub(super) fn recent_pinned(
+    root: &ScanRoot,
+    limit: usize,
+) -> Result<Vec<CommitSubject>, Box<dyn Error>> {
+    root.ensure_current()?;
+    #[cfg(unix)]
+    let history = {
+        use std::os::{fd::AsRawFd, unix::process::CommandExt};
+
+        let fd = root.dir().as_raw_fd();
+        read_recent(limit, |args| {
+            git(args, |command| {
+                // The root owns the fd through spawn. fchdir is async-signal-safe after fork.
+                unsafe {
+                    command.pre_exec(move || {
+                        if libc::fchdir(fd) == 0 {
+                            Ok(())
+                        } else {
+                            Err(io::Error::last_os_error())
+                        }
+                    });
+                }
+            })
+        })?
+    };
+    #[cfg(not(unix))]
+    let history = recent(root.path(), limit)?;
+    root.ensure_current()?;
+    Ok(history)
+}
+
+fn read_recent(
+    limit: usize,
+    run_git: impl Fn(&[&str]) -> io::Result<Output>,
+) -> Result<Vec<CommitSubject>, Box<dyn Error>> {
     let count = format!("--max-count={limit}");
-    let output = git(
-        root,
-        &[
-            "log",
-            "-z",
-            "--format=tformat:%H%x00%s",
-            &count,
-            "--no-decorate",
-            "--no-notes",
-            "--no-patch",
-            "--no-color",
-            "--no-show-signature",
-            "--encoding=UTF-8",
-            "HEAD",
-            "--",
-        ],
-    )?;
+    let output = run_git(&[
+        "log",
+        "-z",
+        "--format=tformat:%H%x00%s",
+        &count,
+        "--no-decorate",
+        "--no-notes",
+        "--no-patch",
+        "--no-color",
+        "--no-show-signature",
+        "--encoding=UTF-8",
+        "HEAD",
+        "--",
+    ])?;
     if output.status.success() {
         return Ok(parse_subjects(&output.stdout)?);
     }
-    if unborn_head(root)? {
+    if unborn_head(run_git)? {
         return Ok(Vec::new());
     }
     Err(io::Error::other("could not read Git commit history").into())
