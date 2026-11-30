@@ -344,13 +344,18 @@ impl<F: Fn(&str, &str) -> gemlet::Result<usize>> Chunker<'_, F> {
         Ok(self.title_fits(&signature)?.then_some(signature))
     }
 
-    fn text(&mut self, range: Range<usize>, title: &str) -> Result<(), Box<dyn Error>> {
+    fn text(&mut self, range: Range<usize>, filename: &str) -> Result<(), Box<dyn Error>> {
         if self.source[range.clone()].trim().is_empty() {
             return Ok(());
         }
+        let title = if self.title_fits(filename)? {
+            filename
+        } else {
+            ""
+        };
         let context = ChunkContext {
             kind: Kind::Text,
-            name: title,
+            name: filename,
             heading_level: None,
             declaration_start_byte: None,
             declaration_has_syntax_errors: false,
@@ -370,10 +375,17 @@ impl<F: Fn(&str, &str) -> gemlet::Result<usize>> Chunker<'_, F> {
                 self.push_chunk(range, &context, title, tokens);
                 continue;
             }
-            let cut = split_point(self.source, &range, &boundaries).ok_or_else(|| {
-                io::Error::other("cannot fit source text with its document prompt")
-            })?;
-            pending.extend([cut..range.end, range.start..cut]);
+            if let Some(cut) = split_point(self.source, &range, &boundaries) {
+                pending.extend([cut..range.end, range.start..cut]);
+                continue;
+            }
+            let tokens = (self.count_tokens)("", &self.source[range.clone()])?;
+            if title.is_empty() || tokens > self.max_tokens {
+                return Err(
+                    io::Error::other("cannot fit source text with its document prompt").into(),
+                );
+            }
+            self.push_chunk(range, &context, "", tokens);
         }
         Ok(())
     }
@@ -838,6 +850,19 @@ mod tests {
             assert!(structured.len() > 1, "{path}");
             assert!(structured.iter().all(|chunk| chunk.document_title == path));
         }
+    }
+
+    #[test]
+    fn chunks_text_under_an_oversized_filename() {
+        const BUDGET: usize = 24;
+        let filename = format!("{}.py", "long_module_name_".repeat(3));
+        let source = "import os\nimport sys\n";
+        let report = extract_file(Path::new(&filename), source, BUDGET, count_characters).unwrap();
+        assert!(!report.chunks.is_empty());
+        assert!(report.chunks.iter().all(|chunk| chunk.tokens <= BUDGET
+            && chunk.kind == Kind::Text
+            && chunk.name == filename
+            && chunk.document_title.is_empty()));
     }
 
     #[test]
