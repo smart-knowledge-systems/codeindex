@@ -1,5 +1,6 @@
 //! Import, call and inheritance edges between repository files.
 
+pub(crate) mod query;
 mod rank;
 mod resolve;
 
