@@ -915,8 +915,13 @@ fn run() -> Result<(), Box<dyn Error>> {
             let stored = storage::read_summaries(location.target(), &location.key)?;
             let report = intent::intent(&stored, limit);
             if report.truncated {
+                let advice = if report.total <= intent::MAX_LIMIT {
+                    ". Raise --limit to include the rest"
+                } else {
+                    ""
+                };
                 eprintln!(
-                    "cidx: wrote {} of {} directories. Raise --limit to include the rest",
+                    "cidx: wrote {} of {} directories{advice}",
                     report.directories, report.total
                 );
             }
