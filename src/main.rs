@@ -2,11 +2,15 @@ mod chunks;
 mod commits;
 mod evaluation;
 mod index_input;
+#[cfg(any(feature = "inference", test))]
+mod lexical;
 #[cfg(feature = "inference")]
 mod mcp;
 #[cfg(feature = "inference")]
 mod model;
 mod models;
+#[cfg(any(feature = "inference", test))]
+mod ranking;
 #[cfg(any(feature = "inference", test))]
 mod retrieval;
 mod secrets;
@@ -85,12 +89,12 @@ enum Command {
         #[command(subcommand)]
         command: ModelCommand,
     },
-    /// Find indexed files by semantic similarity.
+    /// Find indexed files and commits with semantic, keyword and symbol ranking.
     #[cfg(feature = "inference")]
     Search {
         query: String,
-        #[arg(long, default_value_t = retrieval::DEFAULT_LIMIT)]
-        limit: u32,
+        #[command(flatten)]
+        options: SearchFlags,
         #[command(flatten)]
         scope: SearchArgs,
     },
@@ -138,6 +142,92 @@ struct SearchArgs {
     /// Choose a model directory instead of discovering one.
     #[arg(long)]
     model_dir: Option<PathBuf>,
+}
+
+#[cfg(feature = "inference")]
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum OutputFormat {
+    Json,
+    Pretty,
+    Compact,
+}
+
+#[cfg(feature = "inference")]
+#[derive(Args)]
+struct SearchFlags {
+    /// Maximum results, from 1 to 50.
+    #[arg(long = "top-n", visible_alias = "limit", default_value_t = retrieval::DEFAULT_LIMIT)]
+    top_n: u32,
+    /// Minimum fused score, from 0 to 2. Exact symbol matches score above 1.
+    #[arg(long, default_value_t = retrieval::DEFAULT_MIN_SCORE, allow_negative_numbers = true)]
+    min_score: f64,
+    /// Languages or extensions to include, such as rust,ts or .proto.
+    #[arg(long, value_delimiter = ',')]
+    lang: Vec<String>,
+    /// Repository-relative directory prefixes to include, such as src/api,lib.
+    #[arg(long, value_delimiter = ',')]
+    dir: Vec<String>,
+    /// Attach line-numbered text from each file's strongest chunk.
+    #[arg(long)]
+    include_snippet: bool,
+    /// Attach the query plan and each result's ranking components.
+    #[arg(long)]
+    explain: bool,
+    /// Output format. Compact prints path:line:score.
+    #[arg(long, value_enum, conflicts_with_all = ["pretty", "json"])]
+    format: Option<OutputFormat>,
+    /// Alias for --format pretty.
+    #[arg(long, conflicts_with = "json")]
+    pretty: bool,
+    /// Alias for --format json.
+    #[arg(long)]
+    json: bool,
+    #[arg(long, hide = true)]
+    scope: Option<String>,
+    #[arg(long, hide = true)]
+    since: Option<String>,
+    #[arg(long, hide = true)]
+    changed_since: Option<String>,
+    #[arg(long, hide = true)]
+    include_summary: bool,
+    #[arg(long, hide = true)]
+    include_skeleton: bool,
+}
+
+#[cfg(feature = "inference")]
+impl SearchFlags {
+    fn format(&self) -> OutputFormat {
+        match (self.format, self.pretty) {
+            (Some(format), _) => format,
+            (None, true) => OutputFormat::Pretty,
+            (None, false) => OutputFormat::Json,
+        }
+    }
+
+    /// Legacy flags parse so they fail with the same message as the MCP option.
+    fn reject_unsupported(&self) -> Result<(), retrieval::SearchFailure> {
+        [
+            ("scope", self.scope.is_some()),
+            ("since", self.since.is_some()),
+            ("changed_since", self.changed_since.is_some()),
+            ("include_summary", self.include_summary),
+            ("include_skeleton", self.include_skeleton),
+        ]
+        .into_iter()
+        .find(|(_, set)| *set)
+        .map_or(Ok(()), |(name, _)| Err(retrieval::reject_option(name)))
+    }
+
+    fn into_options(self) -> retrieval::SearchOptions {
+        retrieval::SearchOptions {
+            limit: self.top_n,
+            min_score: self.min_score,
+            languages: self.lang,
+            directories: self.dir,
+            include_snippet: self.include_snippet,
+            explain: self.explain,
+        }
+    }
 }
 
 #[cfg(feature = "inference")]
@@ -250,14 +340,25 @@ fn run() -> Result<(), Box<dyn Error>> {
         #[cfg(feature = "inference")]
         Command::Search {
             query,
-            limit,
+            options,
             scope,
         } => {
-            let request = retrieval::SearchRequest { query, limit };
-            request.validate()?;
+            options.reject_unsupported()?;
+            let format = options.format();
+            let options = options.into_options();
+            retrieval::validate_query(&query)?;
+            let filter = options.validate()?;
             let scope = retrieval::SearchScope::from(scope).resolve()?;
             let session = retrieval::SearchSession::open(&scope)?;
-            write_report(&session.search(&scope, &request)?)
+            let report = session.search(&scope, &query, &options)?;
+            if report.hits.is_empty() {
+                eprintln!("cidx: {}", report.empty_reason(&filter));
+            }
+            match format {
+                OutputFormat::Json => write_report(&report),
+                OutputFormat::Pretty => write_text(&report.pretty()),
+                OutputFormat::Compact => write_text(&report.compact()),
+            }
         }
         #[cfg(feature = "inference")]
         Command::Mcp { scope } => mcp::serve(scope.into()),
@@ -350,6 +451,12 @@ fn write_report(report: &impl Serialize) -> Result<(), Box<dyn Error>> {
     let mut stdout = io::stdout().lock();
     serde_json::to_writer_pretty(&mut stdout, report)?;
     writeln!(stdout)?;
+    Ok(())
+}
+
+#[cfg(feature = "inference")]
+fn write_text(text: &str) -> Result<(), Box<dyn Error>> {
+    io::stdout().lock().write_all(text.as_bytes())?;
     Ok(())
 }
 

@@ -1,9 +1,9 @@
 #[cfg(any(feature = "inference", test))]
 mod search;
+#[cfg(any(feature = "inference", test))]
+pub(crate) use search::{CandidateQuery, SnapshotReader};
 #[cfg(feature = "inference")]
-pub(crate) use search::{
-    indexed_postgres, indexed_sqlite, resolve_sqlite_search_path, search_postgres, search_sqlite,
-};
+pub(crate) use search::{read_postgres, read_sqlite, resolve_sqlite_search_path};
 
 use std::{
     error::Error,
@@ -18,7 +18,7 @@ use postgres::{Client, Config, NoTls};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::Serialize;
 
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 const SQLITE_APPLICATION_ID: i32 = i32::from_be_bytes(*b"CIRS");
 const POSTGRES_FORMAT_ID: &str = "cidx-rust";
 const POSTGRES_MIGRATION_LOCK: i64 = i64::from_be_bytes(*b"CIDXRUST");
@@ -26,8 +26,10 @@ const POSTGRES_MIGRATION_LOCK: i64 = i64::from_be_bytes(*b"CIDXRUST");
 const SQLITE_METADATA_MIGRATION: &str =
     include_str!("../migrations/0001_index_metadata.sqlite.sql");
 const SQLITE_EMBEDDINGS_MIGRATION: &str = include_str!("../migrations/0002_embeddings.sqlite.sql");
+const SQLITE_LEXICAL_MIGRATION: &str = include_str!("../migrations/0003_lexical.sqlite.sql");
 const POSTGRES_METADATA_MIGRATION: &str = include_str!("../migrations/0001_index_metadata.pg.sql");
 const POSTGRES_EMBEDDINGS_MIGRATION: &str = include_str!("../migrations/0002_embeddings.pg.sql");
+const POSTGRES_LEXICAL_MIGRATION: &str = include_str!("../migrations/0003_lexical.pg.sql");
 
 #[derive(Serialize)]
 pub(super) struct InitReport {
@@ -73,7 +75,95 @@ pub(super) struct IndexedEmbedding {
     pub(super) title: String,
     pub(super) start_line: Option<usize>,
     pub(super) end_line: Option<usize>,
+    pub(super) symbol: Option<String>,
+    pub(super) content: String,
     pub(super) embedding: Vec<f32>,
+}
+
+#[cfg(any(feature = "inference", test))]
+impl IndexedEmbedding {
+    /// Terms from the path, declaration and title, which outrank body terms.
+    fn name_terms(&self) -> Vec<String> {
+        let path = (self.kind == "chunk").then_some(self.key.as_str());
+        [path, self.symbol.as_deref(), Some(self.title.as_str())]
+            .into_iter()
+            .flatten()
+            .flat_map(crate::lexical::terms)
+            .collect()
+    }
+
+    fn body_terms(&self) -> Vec<String> {
+        crate::lexical::terms(&self.content)
+    }
+
+    /// Name and body terms within the shared limits, names first, so SQLite and PostgreSQL
+    /// index the same terms.
+    fn keyword_terms(&self) -> (Vec<String>, Vec<String>) {
+        let mut budget = (MAX_INDEXED_TERMS, MAX_INDEXED_TERM_BYTES);
+        let mut fits = |term: &String| {
+            let fit = budget.0 > 0 && term.len() < budget.1;
+            if fit {
+                budget = (budget.0 - 1, budget.1 - term.len() - 1);
+            }
+            fit
+        };
+        let names = self
+            .name_terms()
+            .into_iter()
+            .take_while(&mut fits)
+            .collect();
+        let body = self
+            .body_terms()
+            .into_iter()
+            .take_while(&mut fits)
+            .collect();
+        (names, body)
+    }
+}
+
+/// PostgreSQL's highest tsvector position. Both backends keep at most this many terms per chunk.
+#[cfg(any(feature = "inference", test))]
+const MAX_INDEXED_TERMS: usize = TSVECTOR_MAX_POSITION;
+/// Keeps a chunk's term text, with separators, well under PostgreSQL's 1 MiB tsvector limit.
+#[cfg(any(feature = "inference", test))]
+const MAX_INDEXED_TERM_BYTES: usize = 512 * 1024;
+
+/// One FTS5 token per indexed root. Matching it keeps keyword lookups inside the root through
+/// the full-text index, while the UNINDEXED `root` column stays the exact filter.
+#[cfg(any(feature = "inference", test))]
+fn keyword_scope(root: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("root{:x}", Sha256::digest(root.as_bytes()))
+}
+
+#[cfg(any(feature = "inference", test))]
+const TSVECTOR_MAX_POSITION: usize = 16_383;
+#[cfg(any(feature = "inference", test))]
+const TSVECTOR_MAX_POSITIONS_PER_LEXEME: usize = 255;
+
+/// Builds tsvector input text directly so PostgreSQL's parser cannot re-split code terms.
+#[cfg(any(feature = "inference", test))]
+fn tsvector_literal(names: &[String], body: &[String]) -> String {
+    let mut positions: std::collections::BTreeMap<&str, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let labelled = names
+        .iter()
+        .map(|term| (term, "A"))
+        .chain(body.iter().map(|term| (term, "")));
+    for (index, (term, label)) in labelled.enumerate().take(TSVECTOR_MAX_POSITION) {
+        let entry = positions.entry(term).or_default();
+        if entry.len() < TSVECTOR_MAX_POSITIONS_PER_LEXEME {
+            entry.push(format!("{}{label}", index + 1));
+        }
+    }
+    positions
+        .into_iter()
+        .map(|(term, positions)| {
+            let escaped = term.replace('\\', "\\\\").replace('\'', "''");
+            format!("'{escaped}':{}", positions.join(","))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(any(feature = "inference", test))]
@@ -190,11 +280,17 @@ fn open_sqlite(path: &Path) -> Result<Connection, Box<dyn Error>> {
 
 fn migrate_sqlite(transaction: &Connection) -> Result<(), Box<dyn Error>> {
     match sqlite_state(transaction)? {
-        SqliteState::Empty => {
-            transaction.execute_batch(SQLITE_METADATA_MIGRATION)?;
-            transaction.execute_batch(SQLITE_EMBEDDINGS_MIGRATION)?;
-        }
-        SqliteState::Owned(1) => transaction.execute_batch(SQLITE_EMBEDDINGS_MIGRATION)?,
+        SqliteState::Empty => transaction.execute_batch(
+            &[
+                SQLITE_METADATA_MIGRATION,
+                SQLITE_EMBEDDINGS_MIGRATION,
+                SQLITE_LEXICAL_MIGRATION,
+            ]
+            .concat(),
+        )?,
+        SqliteState::Owned(1) => transaction
+            .execute_batch(&[SQLITE_EMBEDDINGS_MIGRATION, SQLITE_LEXICAL_MIGRATION].concat())?,
+        SqliteState::Owned(2) => transaction.execute_batch(SQLITE_LEXICAL_MIGRATION)?,
         SqliteState::Owned(version) => check_version("SQLite", version)?,
     }
     match sqlite_state(transaction)? {
@@ -205,9 +301,12 @@ fn migrate_sqlite(transaction: &Connection) -> Result<(), Box<dyn Error>> {
     }
     transaction
         .prepare(
-            "SELECT r.backend, r.fingerprint, r.dimensions, e.kind, e.key,
-                    e.ordinal, e.title, e.start_line, e.end_line, e.embedding
-             FROM repositories r JOIN embeddings e ON e.root = r.root LIMIT 0",
+            "SELECT r.backend, r.fingerprint, r.dimensions, r.lexical, e.kind, e.key,
+                    e.ordinal, e.title, e.start_line, e.end_line, e.symbol, e.content,
+                    e.embedding, t.names, t.body, t.scope
+             FROM repositories r JOIN embeddings e ON e.root = r.root
+             JOIN embedding_terms t ON (t.root, t.kind, t.key, t.ordinal)
+                 = (e.root, e.kind, e.key, e.ordinal) LIMIT 0",
         )
         .map_err(|_| io::Error::other("incomplete SQLite snapshot schema"))?;
     Ok(())
@@ -287,24 +386,32 @@ fn migrate_postgres(client: &mut Client) -> Result<(), Box<dyn Error>> {
         return Err(io::Error::other("PostgreSQL schema does not belong to cidx").into());
     }
     let version: i32 = metadata.try_get(1)?;
-    if version == 1 {
-        transaction
-            .batch_execute(POSTGRES_EMBEDDINGS_MIGRATION)
-            .map_err(|error| {
-                let message = error
-                    .as_db_error()
-                    .map_or("migration failed", |db| db.message());
-                io::Error::other(format!(
-                    "could not migrate the PostgreSQL index to embeddings: {message}"
-                ))
-            })?;
-    } else {
-        check_version("PostgreSQL", version)?;
+    let pending: &[(&str, &str)] = match version {
+        1 => &[
+            ("embeddings", POSTGRES_EMBEDDINGS_MIGRATION),
+            ("keyword search", POSTGRES_LEXICAL_MIGRATION),
+        ],
+        2 => &[("keyword search", POSTGRES_LEXICAL_MIGRATION)],
+        version => {
+            check_version("PostgreSQL", version)?;
+            &[]
+        }
+    };
+    for (purpose, migration) in pending {
+        transaction.batch_execute(migration).map_err(|error| {
+            let message = error
+                .as_db_error()
+                .map_or("migration failed", |db| db.message());
+            io::Error::other(format!(
+                "could not migrate the PostgreSQL index to {purpose}: {message}"
+            ))
+        })?;
     }
     transaction
         .prepare(
-            "SELECT r.backend, r.fingerprint, r.dimensions, e.kind, e.key,
-                    e.ordinal, e.title, e.start_line, e.end_line, e.embedding
+            "SELECT r.backend, r.fingerprint, r.dimensions, r.lexical, e.kind, e.key,
+                    e.ordinal, e.title, e.start_line, e.end_line, e.symbol, e.content,
+                    e.terms, e.embedding
              FROM cidx_rust.repositories r JOIN cidx_rust.embeddings e ON e.root = r.root LIMIT 0",
         )
         .map_err(|_| io::Error::other("incomplete PostgreSQL snapshot schema"))?;
@@ -349,7 +456,10 @@ pub(super) fn check_sqlite_model(
     let stored: Option<(String, String, i32)> = match sqlite_state(&connection)? {
         SqliteState::Empty | SqliteState::Owned(1) => None,
         SqliteState::Owned(version) => {
-            check_version("SQLite", version)?;
+            // Version 2 has the same identity columns and upgrades when the snapshot is written.
+            if version != 2 {
+                check_version("SQLite", version)?;
+            }
             connection
                 .query_row(
                     "SELECT backend, fingerprint, dimensions FROM repositories WHERE root = ?1",
@@ -431,12 +541,25 @@ pub(super) fn write_sqlite(
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     identity.require_match((&backend, &fingerprint, width), dimensions)?;
+    transaction.execute(
+        "UPDATE repositories SET lexical = 1 WHERE root = ?1",
+        [root],
+    )?;
+    let scope = keyword_scope(root);
+    transaction.execute(
+        "DELETE FROM embedding_terms WHERE embedding_terms MATCH ?1 AND root = ?2",
+        rusqlite::params![format!("scope : \"{scope}\""), root],
+    )?;
     transaction.execute("DELETE FROM embeddings WHERE root = ?1", [root])?;
     {
         let mut insert = transaction.prepare(
             "INSERT INTO embeddings
-             (root, kind, key, ordinal, title, start_line, end_line, embedding)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             (root, kind, key, ordinal, title, start_line, end_line, symbol, content, embedding)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )?;
+        let mut insert_terms = transaction.prepare(
+            "INSERT INTO embedding_terms (names, body, scope, root, kind, key, ordinal)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )?;
         for row in rows {
             let bytes: Vec<u8> = row
@@ -444,15 +567,28 @@ pub(super) fn write_sqlite(
                 .iter()
                 .flat_map(|value| value.to_le_bytes())
                 .collect();
+            let ordinal = i64::try_from(row.ordinal)?;
             insert.execute(rusqlite::params![
                 root,
                 row.kind,
                 row.key,
-                i64::try_from(row.ordinal)?,
+                ordinal,
                 row.title,
                 row.start_line.map(i64::try_from).transpose()?,
                 row.end_line.map(i64::try_from).transpose()?,
+                row.symbol,
+                row.content,
                 bytes,
+            ])?;
+            let (names, body) = row.keyword_terms();
+            insert_terms.execute(rusqlite::params![
+                names.join(" "),
+                body.join(" "),
+                scope,
+                root,
+                row.kind,
+                row.key,
+                ordinal,
             ])?;
         }
     }
@@ -461,7 +597,7 @@ pub(super) fn write_sqlite(
     Ok(())
 }
 
-#[cfg(feature = "inference")]
+#[cfg(any(feature = "inference", test))]
 pub(super) fn write_postgres(
     connection: &str,
     root: &str,
@@ -493,15 +629,21 @@ pub(super) fn write_postgres(
         (stored.try_get(0)?, stored.try_get(1)?, stored.try_get(2)?),
         dimensions,
     )?;
+    transaction.execute(
+        "UPDATE cidx_rust.repositories SET lexical = true WHERE root = $1",
+        &[&root],
+    )?;
     transaction.execute("DELETE FROM cidx_rust.embeddings WHERE root = $1", &[&root])?;
     let insert = transaction.prepare(
         "INSERT INTO cidx_rust.embeddings
-         (root, kind, key, ordinal, title, start_line, end_line, embedding)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::text::public.vector)",
+         (root, kind, key, ordinal, title, start_line, end_line, symbol, content, terms, embedding)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text::tsvector,
+                 $11::text::public.vector)",
     )?;
     for row in rows {
         let components: Vec<_> = row.embedding.iter().map(f32::to_string).collect();
         let vector = format!("[{}]", components.join(","));
+        let (names, body) = row.keyword_terms();
         transaction.execute(
             &insert,
             &[
@@ -512,6 +654,9 @@ pub(super) fn write_postgres(
                 &row.title,
                 &row.start_line.map(i64::try_from).transpose()?,
                 &row.end_line.map(i64::try_from).transpose()?,
+                &row.symbol,
+                &row.content,
+                &tsvector_literal(&names, &body),
                 &vector,
             ],
         )?;
@@ -547,6 +692,62 @@ mod snapshot_tests {
     use super::*;
 
     #[test]
+    fn writes_weighted_tsvector_text_without_reparsing_terms() {
+        let terms = |items: &[&str]| {
+            items
+                .iter()
+                .map(|item| (*item).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            tsvector_literal(&terms(&["src", "it's"]), &terms(&["a\\b", "src"])),
+            "'a\\\\b':3 'it''s':2A 'src':1A,4"
+        );
+        let repeated = terms(&["x"; TSVECTOR_MAX_POSITION + 10]);
+        let literal = tsvector_literal(&[], &repeated);
+        assert_eq!(
+            literal.split(',').count(),
+            TSVECTOR_MAX_POSITIONS_PER_LEXEME
+        );
+        let distinct: Vec<String> = (0..TSVECTOR_MAX_POSITION + 10)
+            .map(|index| format!("t{index}"))
+            .collect();
+        let literal = tsvector_literal(&[], &distinct);
+        assert_eq!(literal.split(' ').count(), TSVECTOR_MAX_POSITION);
+        assert!(literal.contains(&format!(":{TSVECTOR_MAX_POSITION}")));
+        assert!(tsvector_literal(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn caps_indexed_terms_by_count_and_bytes_with_names_first() {
+        let row = |title: &str, content: String| IndexedEmbedding {
+            kind: "chunk",
+            key: "a.rs".into(),
+            ordinal: 0,
+            title: title.into(),
+            start_line: Some(1),
+            end_line: Some(1),
+            symbol: None,
+            content,
+            embedding: vec![1.0],
+        };
+        let many = (0..MAX_INDEXED_TERMS + 10)
+            .map(|index| format!("t{index}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let (names, body) = row("title", many).keyword_terms();
+        assert_eq!(names, ["rs", "title"]);
+        assert_eq!(names.len() + body.len(), MAX_INDEXED_TERMS);
+        assert_eq!(body[0], "t0");
+
+        let long_terms = format!("{} ", "x".repeat(60)).repeat(MAX_INDEXED_TERMS);
+        let (names, body) = row("title", long_terms).keyword_terms();
+        let bytes: usize = names.iter().chain(&body).map(|term| term.len() + 1).sum();
+        assert!(bytes <= MAX_INDEXED_TERM_BYTES);
+        assert!(body.len() < MAX_INDEXED_TERMS - names.len());
+    }
+
+    #[test]
     fn upgrades_metadata_and_preserves_snapshots_after_rejected_updates() {
         let scratch = tempfile::tempdir().unwrap();
         let path = scratch.path().join("index.db");
@@ -567,6 +768,8 @@ mod snapshot_tests {
             title: title.into(),
             start_line: Some(1),
             end_line: Some(2),
+            symbol: None,
+            content: String::new(),
             embedding,
         };
         let root = "/fixture";

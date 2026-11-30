@@ -30,7 +30,7 @@ The queries come from the TypeScript eval sets `eval/dataset.json` and `eval/cro
 - `index`, reported once for the run: `indexed_files` counts the files in the index or results inventory. In live mode, `eligible_files` counts the checkout files that the indexer's walker admits and that contain more than whitespace, and `unindexed_eligible_files` lists those the index lacks. A non-empty list means the index covers only part of the checkout, such as an index built from the labeled files alone, so the command prints `PARTIAL INDEX` and exits non-zero unless `--allow-partial` is passed. A results file has no checkout, so `eligible_files` is null there and only labeled coverage is checked.
 - `latency`: `cold_ms` is the run's first query. A kind's slice reports it only when the run's first query is of that kind, and it is null when that query has no `latency_ms`. `warm_median_ms` and `warm_p95_ms` cover the slice's other queries. The p95 uses the nearest rank. In live mode the cold time includes resolving the index and loading the model.
 
-`--k` takes comma-separated cutoffs and defaults to `1,5,10`. Live search returns at most 50 files, so live cutoffs must be 50 or less.
+`--k` takes comma-separated cutoffs and defaults to `1,5,10`. Live search returns at most 50 results and the eval drops commit results from them, so live cutoffs must be 50 or less and a run can rank fewer than 50 files. Live mode reads the index inventory from the same snapshot checks as search, so a snapshot written before keyword search fails with the reindex error until `cidx index` rewrites it.
 
 ## Check out the corpus
 

@@ -431,19 +431,19 @@ fn search(_: &Dataset, _: EvalArgs, _: u32) -> Result<Run, Box<dyn Error>> {
 
 #[cfg(feature = "inference")]
 fn search(dataset: &Dataset, args: EvalArgs, limit: u32) -> Result<Run, Box<dyn Error>> {
-    use crate::retrieval::{SearchRequest, SearchScope, SearchSession};
+    use crate::{
+        ranking::EntryKind,
+        retrieval::{SearchOptions, SearchScope, SearchSession, validate_query},
+    };
     use std::time::Instant;
 
-    let requests: Vec<_> = dataset
-        .queries
-        .iter()
-        .map(|query| SearchRequest {
-            query: query.query.clone(),
-            limit,
-        })
-        .collect();
-    for request in &requests {
-        request.validate()?;
+    let options = SearchOptions {
+        limit,
+        ..SearchOptions::default()
+    };
+    options.validate()?;
+    for query in &dataset.queries {
+        validate_query(&query.query)?;
     }
     let cold_start = Instant::now();
     let scope = SearchScope {
@@ -454,18 +454,23 @@ fn search(dataset: &Dataset, args: EvalArgs, limit: u32) -> Result<Run, Box<dyn 
     }
     .resolve()?;
     let session = SearchSession::open(&scope)?;
-    let mut queries = Vec::with_capacity(requests.len());
-    for (query, request) in dataset.queries.iter().zip(requests) {
+    let mut queries = Vec::with_capacity(dataset.queries.len());
+    for query in &dataset.queries {
         let start = if queries.is_empty() {
             cold_start
         } else {
             Instant::now()
         };
-        let report = session.search(&scope, &request)?;
+        let report = session.search(&scope, &query.query, &options)?;
         let latency_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
         queries.push(QueryRun {
             id: query.id.clone(),
-            ranked_paths: report.hits.into_iter().map(|hit| hit.path).collect(),
+            ranked_paths: report
+                .hits
+                .into_iter()
+                .filter(|hit| hit.kind == EntryKind::File)
+                .map(|hit| hit.path)
+                .collect(),
             latency_ms,
         });
     }
