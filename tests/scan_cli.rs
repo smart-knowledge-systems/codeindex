@@ -38,6 +38,9 @@ fn walks_and_scans_without_returning_credentials() {
     write(root, "Makefile", "all:\n\t@echo ok\n");
 
     write(root, ".env", "PASSWORD=example");
+    for path in [".ssh/config", ".aws/config", "deploy/.kube/config"] {
+        write(root, path, "Host example\n");
+    }
     write(root, "binary.ts", b"\0\xff");
     write(root, "large.rs", vec![b'x'; 512 * 1024 + 1]);
     let sample = format!("gh{}_{}", "p", "a".repeat(36));
@@ -80,8 +83,11 @@ fn walks_and_scans_without_returning_credentials() {
     assert_eq!(
         report["skipped"],
         serde_json::json!([
+            {"path": ".aws", "reason": "credential_filename"},
             {"path": ".env", "reason": "credential_filename"},
+            {"path": ".ssh", "reason": "credential_filename"},
             {"path": "binary.ts", "reason": "binary_or_invalid_utf8"},
+            {"path": "deploy/.kube", "reason": "credential_filename"},
             {"path": "large.rs", "reason": "too_large"},
             {"path": "sensitive.js", "reason": "credential_content", "rules": ["github-token"]}
         ])
