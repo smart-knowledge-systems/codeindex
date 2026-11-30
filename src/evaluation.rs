@@ -150,13 +150,6 @@ fn is_relative_path(path: &str) -> bool {
         && !Path::new(path).is_absolute()
 }
 
-fn is_revision_prefix(revision: &str) -> bool {
-    (4..=64).contains(&revision.len())
-        && revision
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 fn live_limit(k: &BTreeSet<u32>) -> io::Result<u32> {
     let deepest = k.last().copied().unwrap_or_default();
     if deepest > LIVE_RESULT_LIMIT {
@@ -167,8 +160,7 @@ fn live_limit(k: &BTreeSet<u32>) -> io::Result<u32> {
     Ok(deepest.max(RECIPROCAL_RANK_LIMIT))
 }
 
-/// Fails unless the checkout containing `path` is at the dataset's revision,
-/// given as a full commit ID or a prefix that is unique in that checkout.
+/// Fails unless the checkout containing `path` is at the dataset's full commit ID.
 fn checkout_revision(path: &Path, revision: &str) -> io::Result<String> {
     let head = crate::commits::resolve_commit(path, "HEAD")?.ok_or_else(|| {
         io::Error::other(format!(
@@ -176,23 +168,19 @@ fn checkout_revision(path: &Path, revision: &str) -> io::Result<String> {
             path.display()
         ))
     })?;
-    match crate::commits::resolve_commit(path, revision)? {
-        Some(labeled) if labeled == head => Ok(head),
-        Some(labeled) => Err(io::Error::other(format!(
-            "{} is checked out at {head}, but the dataset labels {labeled}",
+    if head != revision {
+        return Err(io::Error::other(format!(
+            "{} is checked out at {head}, but the dataset labels {revision}",
             path.display()
-        ))),
-        None => Err(io::Error::other(format!(
-            "dataset revision {revision} is unknown or ambiguous in {}, which is checked out at {head}",
-            path.display()
-        ))),
+        )));
     }
+    Ok(head)
 }
 
 impl Dataset {
     fn validate(&self) -> io::Result<()> {
         if self.corpus.repo.trim().is_empty()
-            || !is_revision_prefix(&self.corpus.revision)
+            || !crate::commits::is_object_id(self.corpus.revision.as_bytes())
             || self.queries.is_empty()
         {
             return Err(io::Error::other(
@@ -517,8 +505,10 @@ mod tests {
         }
     }
 
+    const FIXTURE_REVISION: &str = "1234567890abcdef1234567890abcdef12345678";
+
     fn fixture() -> (serde_json::Value, serde_json::Value) {
-        let corpus = serde_json::json!({"repo": "fixture", "revision": "1234567"});
+        let corpus = serde_json::json!({"repo": "fixture", "revision": FIXTURE_REVISION});
         (
             serde_json::json!({
                 "corpus": corpus,
@@ -581,8 +571,13 @@ mod tests {
                 "requires a corpus",
             ),
             (
-                "short revision",
-                |d, _| d.corpus.revision = "123".into(),
+                "abbreviated revision",
+                |d, _| d.corpus.revision.truncate(12),
+                "requires a corpus",
+            ),
+            (
+                "uppercase revision",
+                |d, _| d.corpus.revision.make_ascii_uppercase(),
                 "requires a corpus",
             ),
             ("no queries", |d, _| d.queries.clear(), "requires a corpus"),
@@ -612,7 +607,7 @@ mod tests {
             ),
             (
                 "corpus mismatch",
-                |_, r| r.corpus.revision = "7654321".into(),
+                |_, r| r.corpus.revision = "7".repeat(40),
                 "different corpora",
             ),
             (

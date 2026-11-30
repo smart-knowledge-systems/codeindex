@@ -94,7 +94,7 @@ fn git(args: &[&str], configure_directory: impl FnOnce(&mut Command)) -> io::Res
     })
 }
 
-fn is_object_id(id: &[u8]) -> bool {
+pub(super) fn is_object_id(id: &[u8]) -> bool {
     matches!(id.len(), 40 | 64)
         && id
             .iter()

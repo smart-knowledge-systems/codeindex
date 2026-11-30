@@ -7,7 +7,7 @@ fn offline_scores_rankings_and_fails_incomplete_coverage_unless_allowed() {
     let scratch = tempfile::tempdir().unwrap();
     let dataset = scratch.path().join("dataset.json");
     let results = scratch.path().join("results.json");
-    let corpus = json!({"repo": "fixture", "revision": "1234567"});
+    let corpus = json!({"repo": "fixture", "revision": "1234567890abcdef1234567890abcdef12345678"});
     fs::write(
         &dataset,
         json!({
@@ -102,7 +102,7 @@ fn git(root: &Path, args: &[&str]) -> String {
 }
 
 #[test]
-fn live_eval_requires_the_checkout_at_the_labeled_revision() {
+fn live_eval_requires_the_checkout_at_the_labeled_commit_id() {
     let scratch = tempfile::tempdir().unwrap();
     let corpus = scratch.path().join("corpus");
     fs::create_dir(&corpus).unwrap();
@@ -143,11 +143,8 @@ fn live_eval_requires_the_checkout_at_the_labeled_revision() {
 
     let stale = live(&labeled);
     assert!(stale.contains(&format!("checked out at {head}")), "{stale}");
-    let unknown = live("deadbeef");
-    assert!(unknown.contains("unknown or ambiguous"), "{unknown}");
-    let prefix = live(&head[..12]);
-    assert!(
-        !prefix.contains("checked out at") && !prefix.contains("unknown or ambiguous"),
-        "{prefix}"
-    );
+    let abbreviated = live(&head[..12]);
+    assert!(abbreviated.contains("requires a corpus"), "{abbreviated}");
+    let current = live(&head);
+    assert!(!current.contains("checked out at"), "{current}");
 }
