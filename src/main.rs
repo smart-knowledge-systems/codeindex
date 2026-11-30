@@ -318,15 +318,12 @@ fn run() -> Result<(), Box<dyn Error>> {
             let format = options.format();
             let options = options.into_options();
             retrieval::validate_query(&query)?;
-            options.validate()?;
+            let filter = options.validate()?;
             let scope = retrieval::SearchScope::from(scope).resolve()?;
             let session = retrieval::SearchSession::open(&scope)?;
             let report = session.search(&scope, &query, &options)?;
             if report.hits.is_empty() {
-                eprintln!(
-                    "cidx: no results scored at least {}. Lower --min-score or widen the filters",
-                    options.min_score
-                );
+                eprintln!("cidx: {}", report.empty_reason(&filter));
             }
             match format {
                 OutputFormat::Json => write_report(&report),

@@ -42,6 +42,9 @@ pub(crate) struct SearchReport {
     pub(crate) truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) explain: Option<QueryPlan>,
+    /// Ranked results that the minimum score removed.
+    #[serde(skip)]
+    pub(crate) below_min_score: usize,
 }
 
 #[cfg(feature = "inference")]
@@ -165,10 +168,10 @@ pub(crate) fn run_query(
         plan: &plan,
         filter,
     })?;
-    let ranked: Vec<_> = ranking::rank(candidates, plan.keyword_weight, &plan.symbols)
-        .into_iter()
-        .filter(|entry| entry.score >= options.min_score)
-        .collect();
+    let (ranked, below): (Vec<_>, Vec<_>) =
+        ranking::rank(candidates, plan.keyword_weight, &plan.symbols)
+            .into_iter()
+            .partition(|entry| entry.score >= options.min_score);
     let limit = options.limit as usize;
     let truncated = ranked.len() > limit;
     let mut hits = Vec::with_capacity(limit.min(ranked.len()));
@@ -197,10 +200,22 @@ pub(crate) fn run_query(
         hits,
         truncated,
         explain: options.explain.then_some(plan),
+        below_min_score: below.len(),
     })
 }
 
 impl SearchReport {
+    /// Names the cause of an empty result without blaming a cutoff or filter that removed nothing.
+    pub(crate) fn empty_reason(&self, filter: &PathFilter) -> &'static str {
+        if self.below_min_score > 0 {
+            "no results reached --min-score. Lower it to see weaker matches"
+        } else if !filter.is_empty() {
+            "no indexed files match the --lang and --dir filters"
+        } else {
+            "the index holds no files or commits for this directory"
+        }
+    }
+
     /// One `path:line:score` line per hit, or `hash:score` for a commit.
     pub(crate) fn compact(&self) -> String {
         self.hits.iter().fold(String::new(), |mut output, hit| {

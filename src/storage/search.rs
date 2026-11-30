@@ -731,6 +731,26 @@ mod tests {
             paths(&search("how does ranking work", &strict).unwrap()),
             ["docs/guide.md"]
         );
+
+        let unfiltered = PathFilter::default();
+        let cutoff = SearchOptions {
+            min_score: 2.0,
+            ..SearchOptions::default()
+        };
+        let empty = search("how does ranking work", &cutoff).unwrap();
+        assert!(empty.hits.is_empty());
+        assert!(empty.empty_reason(&unfiltered).contains("--min-score"));
+        let proto = SearchOptions {
+            languages: vec!["proto".into()],
+            ..SearchOptions::default()
+        };
+        let empty = search("how does ranking work", &proto).unwrap();
+        assert!(empty.hits.is_empty());
+        assert!(
+            empty
+                .empty_reason(&proto.validate().unwrap())
+                .contains("filters")
+        );
     }
 
     const SAME_NAME_ROOT: &str = "/same-name";
