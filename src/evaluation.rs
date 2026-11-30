@@ -111,6 +111,15 @@ enum Coverage {
     },
 }
 
+/// How much of the checkout the index holds. Labeled coverage alone misses an index
+/// built from only the labeled files.
+#[derive(Serialize)]
+struct Inventory {
+    indexed_files: Option<usize>,
+    eligible_files: Option<usize>,
+    unindexed_eligible_files: Vec<String>,
+}
+
 #[derive(Serialize)]
 struct Latency {
     cold_ms: Option<f64>,
@@ -132,6 +141,7 @@ struct Metrics {
 struct Report<'a> {
     corpus: &'a Corpus,
     checkout_revision: Option<String>,
+    index: Inventory,
     overall: Metrics,
     nl: Metrics,
     ident: Metrics,
@@ -309,6 +319,34 @@ fn coverage<'a>(
     }
 }
 
+fn inventory(indexed: Option<&BTreeSet<String>>, eligible: Option<&BTreeSet<String>>) -> Inventory {
+    Inventory {
+        indexed_files: indexed.map(BTreeSet::len),
+        eligible_files: eligible.map(BTreeSet::len),
+        unindexed_eligible_files: eligible
+            .into_iter()
+            .flatten()
+            .filter(|path| indexed.is_none_or(|indexed| !indexed.contains(*path)))
+            .cloned()
+            .collect(),
+    }
+}
+
+/// Files the indexer would store chunks for, found with the indexer's own walker.
+fn eligible_files(root: &Path) -> Result<BTreeSet<String>, Box<dyn Error>> {
+    let root = crate::walker::ScanRoot::open(root)?;
+    let mut files = BTreeSet::new();
+    root.visit(|path, source| {
+        // Chunking skips whitespace, so such a file has no rows in a complete index.
+        if !source.trim().is_empty() {
+            files.insert(path.to_owned());
+        }
+        Ok(())
+    })?;
+    root.ensure_current()?;
+    Ok(files)
+}
+
 fn latency(cold_ms: Option<f64>, warm: impl Iterator<Item = f64>) -> Latency {
     let mut warm: Vec<_> = warm.collect();
     warm.sort_by(f64::total_cmp);
@@ -443,18 +481,24 @@ pub(crate) fn run(args: EvalArgs) -> Result<(), Box<dyn Error>> {
     dataset.validate()?;
     let k: BTreeSet<_> = args.k.iter().copied().collect();
     let allow_partial = args.allow_partial;
-    let (run, observed_revision): (Run, _) = match args.results.clone() {
-        Some(path) => (read_json(&path)?, None),
+    let (run, observed_revision, eligible): (Run, _, _) = match args.results.clone() {
+        Some(path) => (read_json(&path)?, None, None),
         None => {
             let limit = live_limit(&k)?;
             let checkout = args.path.clone().unwrap_or_else(|| PathBuf::from("."));
             let revision = checkout_revision(&checkout, &dataset.corpus.revision)?;
-            (search(&dataset, args, limit)?, Some(revision))
+            let eligible = eligible_files(&checkout)?;
+            (
+                search(&dataset, args, limit)?,
+                Some(revision),
+                Some(eligible),
+            )
         }
     };
 
     let pairs = run.paired_queries(&dataset)?;
     let indexed = run.indexed_files.as_ref();
+    let index = inventory(indexed, eligible.as_ref());
     let overall = metrics(&pairs, indexed, &k, None);
     match &overall.coverage {
         Coverage::Unknown { .. } => {
@@ -471,10 +515,18 @@ pub(crate) fn run(args: EvalArgs) -> Result<(), Box<dyn Error>> {
         }
         Coverage::Complete { .. } => {}
     }
-    let complete = matches!(overall.coverage, Coverage::Complete { .. });
+    if let (Some(eligible), [_, ..]) = (index.eligible_files, &*index.unindexed_eligible_files) {
+        eprintln!(
+            "cidx eval: PARTIAL INDEX. {} of {eligible} eligible checkout files are not indexed.",
+            index.unindexed_eligible_files.len()
+        );
+    }
+    let complete = matches!(overall.coverage, Coverage::Complete { .. })
+        && index.unindexed_eligible_files.is_empty();
     crate::write_report(&Report {
         corpus: &dataset.corpus,
         checkout_revision: observed_revision,
+        index,
         overall,
         nl: metrics(&pairs, indexed, &k, Some(Kind::Nl)),
         ident: metrics(&pairs, indexed, &k, Some(Kind::Ident)),
@@ -715,6 +767,32 @@ mod tests {
             empty.coverage,
             Coverage::Unknown { labeled_files: 0 }
         ));
+    }
+
+    #[test]
+    fn inventory_lists_eligible_files_missing_from_the_index() {
+        let indexed = BTreeSet::from(["a.rs".into(), "stale.rs".into()]);
+        let eligible = BTreeSet::from(["a.rs".into(), "b.rs".into()]);
+        let live = inventory(Some(&indexed), Some(&eligible));
+        assert_eq!(
+            (live.indexed_files, live.eligible_files),
+            (Some(2), Some(2))
+        );
+        assert_eq!(live.unindexed_eligible_files, ["b.rs"]);
+        let offline = inventory(Some(&indexed), None);
+        assert!(offline.eligible_files.is_none() && offline.unindexed_eligible_files.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn eligible_files_follow_the_index_walker() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.rs"), "fn a() {}").unwrap();
+        std::fs::write(root.path().join("blank.rs"), " \n").unwrap();
+        std::fs::write(root.path().join("ignored.rs"), "fn ignored() {}").unwrap();
+        std::fs::write(root.path().join(".gitignore"), "ignored.rs\n").unwrap();
+        let files = eligible_files(root.path()).unwrap();
+        assert_eq!(files, BTreeSet::from(["a.rs".into()]));
     }
 
     #[test]

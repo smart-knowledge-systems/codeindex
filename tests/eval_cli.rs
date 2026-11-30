@@ -50,6 +50,10 @@ fn offline_scores_rankings_and_fails_incomplete_coverage_unless_allowed() {
     assert_eq!(output.stdout, strict.stdout);
     assert!(String::from_utf8_lossy(&output.stderr).contains("PARTIAL INDEX"));
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["index"],
+        json!({"indexed_files": 3, "eligible_files": null, "unindexed_eligible_files": []})
+    );
     assert_eq!(report["overall"]["coverage"]["status"], "partial");
     assert_eq!(
         report["overall"]["coverage"]["missing_files"],
