@@ -158,8 +158,9 @@ fn stronger(left: &Ranked, right: &Ranked) -> Ordering {
         .then_with(|| left.ordinal.cmp(&right.ordinal))
 }
 
-/// Scores each chunk as `(1 - w) * max(cosine, 0) + w * keyword / max_keyword`, then keeps
-/// the strongest chunk per file or commit so extra chunks add no advantage.
+/// Scores each chunk as `(1 - w) * max(cosine, 0) + w * keyword / max_keyword`, with `w` set to 0
+/// for files or commits that no keyword matched, then keeps the strongest chunk per file or commit
+/// so extra chunks add no advantage.
 pub(crate) fn rank(
     candidates: Vec<Candidate>,
     keyword_weight: f64,
@@ -187,7 +188,9 @@ pub(crate) fn rank(
                 .unwrap_or_default();
             let exact_symbol =
                 candidate.kind == EntryKind::File && is_exact_symbol(candidate, targets, &declared);
-            score(candidate, maximum, keyword_weight, exact_symbol)
+            // Without any keyword match the cosine keeps its full scale.
+            let weight = if maximum > 0.0 { keyword_weight } else { 0.0 };
+            score(candidate, maximum, weight, exact_symbol)
         })
         .collect();
     chunks.sort_by(stronger);
@@ -387,6 +390,10 @@ mod tests {
         assert!((code[0].score - (0.3 * 0.4 + 0.7)).abs() < 1e-12);
         assert!((code[0].components.keyword - 1.0).abs() < 1e-12);
         assert!((code[1].components.keyword).abs() < 1e-12);
+
+        let semantic_only = rank(vec![candidate("semantic.rs", 0, 0.8, 0.0)], 0.7, &[]);
+        assert!((semantic_only[0].score - 0.8).abs() < 1e-12);
+        assert!(semantic_only[0].components.keyword_weight.abs() < 1e-12);
     }
 
     #[test]

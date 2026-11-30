@@ -720,7 +720,7 @@ mod tests {
                 .terms
                 .contains(&"ranking".to_owned())
         );
-        assert_eq!(detailed.compact(), "src/rank.rs:1:0.800\n");
+        assert_eq!(detailed.compact(), "src/rank.rs:1:1.000\n");
         assert!(detailed.pretty().contains("[explain] semantic=1.000"));
 
         let strict = SearchOptions {
