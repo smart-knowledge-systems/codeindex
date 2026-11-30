@@ -221,7 +221,22 @@ pub(crate) fn named(target: Target<'_>, name: &str) -> Result<RepositoryStatus, 
         .ok_or_else(|| io::Error::other(format!("repository '{name}' is not registered")).into())
 }
 
-pub(crate) fn register(target: Target<'_>, repo: &Repository) -> Result<(), Box<dyn Error>> {
+pub(super) fn lock_postgres_root(
+    tx: &mut postgres::Transaction<'_>,
+    root: &str,
+) -> Result<(), postgres::Error> {
+    tx.query_one(
+        "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1, 0))",
+        &[&root],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn register(
+    target: Target<'_>,
+    repo: &Repository,
+    force: bool,
+) -> Result<(), Box<dyn Error>> {
     validate_name(&repo.name)?;
     let inserted = match target {
         Target::Sqlite(path) => {
@@ -239,11 +254,28 @@ pub(crate) fn register(target: Target<'_>, repo: &Repository) -> Result<(), Box<
         Target::Postgres(connection) => {
             let mut client = connect_postgres(connection)?;
             super::migrate_postgres(&mut client)?;
-            client.execute(
+            let mut tx = client.transaction()?;
+            tx.batch_execute("SET LOCAL search_path = pg_catalog")?;
+            lock_postgres_root(&mut tx, &repo.root)?;
+            if !force
+                && tx
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM cidx_rust.repositories WHERE root = $1)",
+                        &[&repo.root],
+                    )?
+                    .try_get::<_, bool>(0)?
+            {
+                return Err(io::Error::other(
+                    "a PostgreSQL snapshot already exists at this root and its writing host is unknown. Use repo add --force to register it",
+                ).into());
+            }
+            let inserted = tx.execute(
                 "INSERT INTO cidx_rust.repository_registry (name, root, host, added_at) VALUES ($1, $2, $3, $4)
                  ON CONFLICT DO NOTHING",
                 &[&repo.name, &repo.root, &repo.host, &repo.added_at],
-            )? != 0
+            )? != 0;
+            tx.commit()?;
+            inserted
         }
     };
     if !inserted {
@@ -414,8 +446,26 @@ pub(super) mod tests {
             host: "foreign".into(),
             added_at: 2000,
         };
-        register(target, &local).unwrap();
-        register(target, &remote).unwrap();
+        match target {
+            Target::Sqlite(_) => register(target, &local, false).unwrap(),
+            Target::Postgres(_) => {
+                let error = register(target, &local, false).unwrap_err();
+                assert!(error.to_string().contains("writing host is unknown"));
+                assert!(named(target, &local.name).is_err());
+                register(target, &local, true).unwrap();
+                register(
+                    target,
+                    &Repository {
+                        name: "registry-no-snapshot".into(),
+                        root: "/registry-no-snapshot".into(),
+                        ..local.clone()
+                    },
+                    false,
+                )
+                .unwrap();
+            }
+        }
+        register(target, &remote, true).unwrap();
         let edges = crate::cross_repo::report(target, 1).unwrap();
         assert_eq!(edges["total"], 1);
         assert_eq!(edges["edges"][0]["target_repo"], "registry-remote");
@@ -426,7 +476,8 @@ pub(super) mod tests {
                 &Repository {
                     root: unregistered.into(),
                     ..local.clone()
-                }
+                },
+                true,
             )
             .is_err()
         );
@@ -436,7 +487,8 @@ pub(super) mod tests {
                 &Repository {
                     name: "alias".into(),
                     ..local.clone()
-                }
+                },
+                true,
             )
             .is_err()
         );
@@ -473,7 +525,7 @@ pub(super) mod tests {
         assert!(remove(target, &local.name, &host, Removal::Purge).is_err());
         assert!(snapshot(root).is_some());
 
-        register(target, &local).unwrap();
+        register(target, &local, true).unwrap();
         let out = tempfile::tempdir().unwrap();
         let out_path = out.path().join("checkpoint.db");
         let exclude = ignore::gitignore::Gitignore::empty();

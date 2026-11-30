@@ -1089,6 +1089,7 @@ pub(super) fn write_postgres(
     migrate_postgres(&mut client)?;
     let mut transaction = client.transaction()?;
     transaction.batch_execute("SET LOCAL search_path = pg_catalog")?;
+    registry::lock_postgres_root(&mut transaction, root)?;
     let owner = transaction.query_opt(
         "SELECT host FROM cidx_rust.repository_registry WHERE root = $1 FOR SHARE",
         &[&root],

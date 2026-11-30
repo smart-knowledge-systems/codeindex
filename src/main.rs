@@ -555,6 +555,9 @@ enum RepoCommand {
         path: PathBuf,
         #[arg(long)]
         name: Option<String>,
+        /// Allow registering a PostgreSQL snapshot whose writing host is unknown.
+        #[arg(long)]
+        force: bool,
     },
     Remove {
         name: String,
@@ -636,7 +639,7 @@ fn run_repo(target: storage::Target<'_>, command: RepoCommand) -> Result<(), Box
     use storage::registry::{self, Removal, Repository};
 
     match command {
-        RepoCommand::Add { path, name } => {
+        RepoCommand::Add { path, name, force } => {
             let root = walker::ScanRoot::open(&path)?;
             let inside = commits::git_pinned(&root, &["rev-parse", "--is-inside-work-tree"])?;
             if !inside.status.success() || inside.stdout != b"true\n" {
@@ -658,7 +661,7 @@ fn run_repo(target: storage::Target<'_>, command: RepoCommand) -> Result<(), Box
                 added_at: timestamp::now_ms(),
             };
             root.ensure_current()?;
-            registry::register(target, &repository)?;
+            registry::register(target, &repository, force)?;
             write_report(&repository)
         }
         RepoCommand::List => write_report(
