@@ -184,31 +184,81 @@ pub(crate) fn expand(terms: &[String]) -> Vec<String> {
     expanded
 }
 
-/// Declared names the query may refer to exactly, with their original case.
-fn symbol_candidates(query: &str) -> Vec<String> {
+/// Qualifiers that name the current scope rather than a declaration.
+const RECEIVERS: &[&str] = &["self", "Self", "this", "super", "crate"];
+const MAX_SYMBOL_TARGETS: usize = 16;
+
+/// A declared name the query states exactly, such as `open` in `SearchSession::open`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct SymbolTarget {
+    /// The last name in the token, with its original case.
+    pub(crate) name: String,
+    /// Names written before it, which must match an enclosing declaration or path segment.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) qualifiers: Vec<String>,
+}
+
+impl std::fmt::Display for SymbolTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for qualifier in &self.qualifiers {
+            write!(f, "{qualifier}::")?;
+        }
+        f.write_str(&self.name)
+    }
+}
+
+/// Code-shaped tokens become symbol targets. A lone token also counts when it holds an
+/// underscore, such as `__init__`, but a lone prose word does not.
+fn symbol_targets(query: &str) -> Vec<SymbolTarget> {
     let tokens: Vec<&str> = query_tokens(query).collect();
     let single = tokens.len() == 1;
-    let mut symbols: Vec<String> = Vec::new();
+    let mut targets: Vec<SymbolTarget> = Vec::new();
     for token in tokens {
-        if !(single || is_identifier(token)) {
+        if !(is_identifier(token) || single && token.contains('_')) {
             continue;
         }
-        for word in words(token) {
-            let word = word.to_owned();
-            if usable(&word) && !symbols.contains(&word) {
-                symbols.push(word);
-            }
+        let names: Vec<&str> = words(token).filter(|word| usable(word)).collect();
+        let Some((name, qualifiers)) = names.split_last() else {
+            continue;
+        };
+        let target = SymbolTarget {
+            name: (*name).to_owned(),
+            qualifiers: qualifiers
+                .iter()
+                .filter(|qualifier| !RECEIVERS.contains(qualifier))
+                .map(|qualifier| (*qualifier).to_owned())
+                .collect(),
+        };
+        if !targets.contains(&target) {
+            targets.push(target);
         }
     }
-    symbols
+    targets.truncate(MAX_SYMBOL_TARGETS);
+    targets
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct QueryPlan {
     pub(crate) terms: Vec<String>,
-    pub(crate) symbols: Vec<String>,
+    pub(crate) symbols: Vec<SymbolTarget>,
     pub(crate) identifier_density: f64,
     pub(crate) keyword_weight: f64,
+}
+
+impl QueryPlan {
+    /// Every declared name the symbol route reads, including qualifiers so ranking can see
+    /// which files declare them.
+    pub(crate) fn symbol_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = Vec::new();
+        for target in &self.symbols {
+            for name in target.qualifiers.iter().chain([&target.name]) {
+                if !names.contains(&name.as_str()) {
+                    names.push(name);
+                }
+            }
+        }
+        names
+    }
 }
 
 pub(crate) fn plan(query: &str) -> QueryPlan {
@@ -222,7 +272,7 @@ pub(crate) fn plan(query: &str) -> QueryPlan {
             .into_iter()
             .take(MAX_QUERY_TERMS)
             .collect(),
-        symbols: symbol_candidates(query),
+        symbols: symbol_targets(query),
         identifier_density,
         keyword_weight: keyword_weight(identifier_density),
     }
@@ -324,7 +374,15 @@ mod tests {
     #[test]
     fn plans_terms_symbols_and_weight_from_one_query() {
         let plan = plan("where does SearchSession::open delete the index");
-        assert_eq!(plan.symbols, ["SearchSession", "open"]);
+        assert_eq!(
+            plan.symbols,
+            [SymbolTarget {
+                name: "open".into(),
+                qualifiers: vec!["SearchSession".into()],
+            }]
+        );
+        assert_eq!(plan.symbols[0].to_string(), "SearchSession::open");
+        assert_eq!(plan.symbol_names(), ["SearchSession", "open"]);
         assert_eq!(
             plan.terms,
             [
@@ -343,8 +401,21 @@ mod tests {
             ]
         );
         assert!((plan.identifier_density - 1.0 / 6.0).abs() < 1e-9);
-        assert_eq!(super::plan("Chunker").symbols, ["Chunker"]);
-        assert!(super::plan("the code for chunker").symbols.is_empty());
+        let names = |query: &str| {
+            super::plan(query)
+                .symbols
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert!(names("ranking").is_empty());
+        assert!(names("Chunker").is_empty());
+        assert!(names("the code for chunker").is_empty());
+        assert_eq!(names("search_sqlite"), ["search_sqlite"]);
+        assert_eq!(names("__init__"), ["__init__"]);
+        assert_eq!(names("parseCommit"), ["parseCommit"]);
+        assert_eq!(names("self.write_sqlite()"), ["write_sqlite"]);
+        assert_eq!(names("lexical::plan"), ["lexical::plan"]);
 
         let long: Vec<String> = (0..100).map(|index| format!("word{index}")).collect();
         let capped = super::plan(&format!("delete {}", long.join(" ")));

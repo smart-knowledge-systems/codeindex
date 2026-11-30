@@ -137,7 +137,7 @@ struct Row {
 }
 
 impl Row {
-    fn candidate(self, kind: EntryKind, exact_symbol: bool) -> Result<Candidate, Box<dyn Error>> {
+    fn candidate(self, kind: EntryKind, symbol: Option<&str>) -> Result<Candidate, Box<dyn Error>> {
         let cosine = self
             .score
             .filter(|score| score.is_finite())
@@ -161,7 +161,7 @@ impl Row {
             lines,
             cosine,
             keyword,
-            exact_symbol,
+            symbol: symbol.map(str::to_owned),
         })
     }
 }
@@ -177,7 +177,7 @@ fn stored_kind(kind: EntryKind) -> &'static str {
 fn collect_pool(
     rows: impl Iterator<Item = Result<Row, Box<dyn Error>>>,
     kind: EntryKind,
-    exact_symbol: bool,
+    symbol: Option<&str>,
     filter: &PathFilter,
     pool: usize,
     output: &mut Vec<Candidate>,
@@ -191,7 +191,7 @@ fn collect_pool(
         if kind == EntryKind::File && !filter.includes(&row.key) {
             continue;
         }
-        output.push(row.candidate(kind, exact_symbol)?);
+        output.push(row.candidate(kind, symbol)?);
         taken += 1;
     }
     Ok(())
@@ -301,7 +301,7 @@ impl SqliteReader<'_> {
         &self,
         sql: &str,
         params: &[&dyn rusqlite::ToSql],
-        (kind, exact_symbol): (EntryKind, bool),
+        (kind, symbol): (EntryKind, Option<&str>),
         filter: &PathFilter,
         pool: usize,
         output: &mut Vec<Candidate>,
@@ -311,7 +311,7 @@ impl SqliteReader<'_> {
         collect_pool(
             rows.map(|row| row.map_err(Box::<dyn Error>::from)),
             kind,
-            exact_symbol,
+            symbol,
             filter,
             pool,
             output,
@@ -340,7 +340,7 @@ impl SnapshotReader for SqliteReader<'_> {
             self.pool(
                 SQLITE_SEMANTIC,
                 rusqlite::params![root, vector, stored],
-                (kind, false),
+                (kind, None),
                 filter,
                 semantic_pool,
                 &mut output,
@@ -349,18 +349,18 @@ impl SnapshotReader for SqliteReader<'_> {
                 self.pool(
                     SQLITE_KEYWORD,
                     rusqlite::params![root, vector, expression, stored],
-                    (kind, false),
+                    (kind, None),
                     filter,
                     keyword_pool,
                     &mut output,
                 )?;
             }
         }
-        for symbol in &query.plan.symbols {
+        for symbol in query.plan.symbol_names() {
             self.pool(
                 SQLITE_SYMBOL,
                 rusqlite::params![root, vector, symbol],
-                (EntryKind::File, true),
+                (EntryKind::File, Some(symbol)),
                 filter,
                 SYMBOL_POOL,
                 &mut output,
@@ -435,7 +435,7 @@ impl PostgresReader<'_, '_> {
         &mut self,
         sql: &str,
         params: &[&(dyn postgres::types::ToSql + Sync)],
-        (kind, exact_symbol): (EntryKind, bool),
+        (kind, symbol): (EntryKind, Option<&str>),
         filter: &PathFilter,
         pool: usize,
         output: &mut Vec<Candidate>,
@@ -451,7 +451,7 @@ impl PostgresReader<'_, '_> {
             collect_pool(
                 rows.iter().map(postgres_row),
                 kind,
-                exact_symbol,
+                symbol,
                 filter,
                 wanted,
                 output,
@@ -482,7 +482,7 @@ impl SnapshotReader for PostgresReader<'_, '_> {
             self.pool(
                 POSTGRES_SEMANTIC,
                 &[&root, &vector, &stored],
-                (kind, false),
+                (kind, None),
                 filter,
                 semantic_pool,
                 &mut output,
@@ -491,18 +491,18 @@ impl SnapshotReader for PostgresReader<'_, '_> {
                 self.pool(
                     POSTGRES_KEYWORD,
                     &[&root, &vector, &stored, expression],
-                    (kind, false),
+                    (kind, None),
                     filter,
                     keyword_pool,
                     &mut output,
                 )?;
             }
         }
-        for symbol in &query.plan.symbols {
+        for symbol in query.plan.symbol_names() {
             self.pool(
                 POSTGRES_SYMBOL,
-                &[&root, &vector, symbol],
-                (EntryKind::File, true),
+                &[&root, &vector, &symbol],
+                (EntryKind::File, Some(symbol)),
                 filter,
                 SYMBOL_POOL,
                 &mut output,
@@ -747,9 +747,24 @@ mod tests {
                 embedding,
             )
         };
+        let method = |key: &str, ordinal, symbol, embedding| {
+            chunk(
+                key,
+                ordinal,
+                (1, 1),
+                Some(symbol),
+                "fn open() {}",
+                embedding,
+            )
+        };
         (0..SYMBOL_POOL + 50)
             .map(|index| declaration(&format!("a/{index:03}.rs"), [0.0, 1.0]))
             .chain([declaration("z/defines.rs", [1.0, 0.0])])
+            .chain((0..5).map(|index| method(&format!("m/{index}.rs"), 0, "open", [0.6, 0.8])))
+            .chain([
+                method("z/session.rs", 0, "SearchSession", [0.0, 1.0]),
+                method("z/session.rs", 1, "open", [0.0, 1.0]),
+            ])
             .collect()
     }
 
@@ -759,6 +774,15 @@ mod tests {
         let report = search("open_index", &SearchOptions::default()).unwrap();
         assert_eq!(report.hits[0].path, "z/defines.rs");
         assert!(report.hits[0].score >= 1.0);
+        let qualified = search("SearchSession::open", &SearchOptions::default()).unwrap();
+        assert_eq!(
+            (
+                qualified.hits[0].path.as_str(),
+                qualified.hits[0].start_line
+            ),
+            ("z/session.rs", Some(1))
+        );
+        assert!(qualified.hits[1..].iter().all(|hit| hit.score < 1.0));
     }
 
     fn sqlite_search(

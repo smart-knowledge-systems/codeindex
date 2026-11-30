@@ -1,11 +1,16 @@
 //! Fuses semantic, keyword and exact-symbol candidates into ranked files and commits.
 
-use std::{cmp::Ordering, collections::HashMap};
+use std::{
+    cmp::Ordering,
+    collections::{HashMap, HashSet},
+};
 
 use serde::Serialize;
 
-/// Added to a file whose declaration name the query states exactly, so it sorts above every
-/// fused score, which is at most 1.
+use crate::lexical::{self, SymbolTarget};
+
+/// Added to a file whose declaration name the query states exactly, so it sorts at or above
+/// every fused score, which is at most 1.
 pub(crate) const EXACT_SYMBOL_BONUS: f64 = 1.0;
 /// Commit subjects are short and lack citations, so they stay below comparable file matches.
 pub(crate) const COMMIT_WEIGHT: f64 = 0.5;
@@ -29,7 +34,8 @@ pub(crate) struct Candidate {
     pub(crate) cosine: f64,
     /// Backend keyword score, higher is better, or 0 when the keyword channel missed it.
     pub(crate) keyword: f64,
-    pub(crate) exact_symbol: bool,
+    /// The declared name when the exact-symbol channel returned this chunk.
+    pub(crate) symbol: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -63,7 +69,9 @@ fn merge(candidates: Vec<Candidate>) -> Vec<Candidate> {
             Some(&index) => {
                 let existing = &mut merged[index];
                 existing.keyword = existing.keyword.max(candidate.keyword);
-                existing.exact_symbol |= candidate.exact_symbol;
+                if existing.symbol.is_none() {
+                    existing.symbol = candidate.symbol;
+                }
             }
             None => {
                 positions.insert(identity, merged.len());
@@ -74,7 +82,42 @@ fn merge(candidates: Vec<Candidate>) -> Vec<Candidate> {
     merged
 }
 
-fn score(candidate: &Candidate, keyword_max: f64, keyword_weight: f64) -> Ranked {
+/// Files that declare each name returned by the exact-symbol channel.
+fn declarations(candidates: &[Candidate]) -> HashSet<(&str, &str)> {
+    candidates
+        .iter()
+        .filter_map(|candidate| Some((candidate.key.as_str(), candidate.symbol.as_deref()?)))
+        .collect()
+}
+
+/// Whether a chunk declares a targeted name. A qualified target such as `Session::open` also
+/// needs the qualifier declared in the same file or named by a path segment, so only the most
+/// specific of many same-name declarations earns the bonus.
+fn is_exact_symbol(
+    candidate: &Candidate,
+    targets: &[SymbolTarget],
+    declared: &HashSet<(&str, &str)>,
+) -> bool {
+    let Some(symbol) = candidate.symbol.as_deref() else {
+        return false;
+    };
+    let path_terms = || lexical::terms(&candidate.key);
+    targets.iter().any(|target| {
+        target.name == symbol
+            && (target.qualifiers.is_empty()
+                || target.qualifiers.iter().any(|qualifier| {
+                    declared.contains(&(candidate.key.as_str(), qualifier.as_str()))
+                        || path_terms().contains(&qualifier.to_lowercase())
+                }))
+    })
+}
+
+fn score(
+    candidate: &Candidate,
+    keyword_max: f64,
+    keyword_weight: f64,
+    exact_symbol: bool,
+) -> Ranked {
     let keyword = if keyword_max > 0.0 {
         (candidate.keyword / keyword_max).clamp(0.0, 1.0)
     } else {
@@ -84,7 +127,7 @@ fn score(candidate: &Candidate, keyword_max: f64, keyword_weight: f64) -> Ranked
     let fused = (1.0 - keyword_weight) * semantic.max(0.0) + keyword_weight * keyword;
     let (score, commit_weight) = match candidate.kind {
         EntryKind::File => (
-            fused + f64::from(u8::from(candidate.exact_symbol)) * EXACT_SYMBOL_BONUS,
+            fused + f64::from(u8::from(exact_symbol)) * EXACT_SYMBOL_BONUS,
             None,
         ),
         EntryKind::Commit => (fused * COMMIT_WEIGHT, Some(COMMIT_WEIGHT)),
@@ -100,7 +143,7 @@ fn score(candidate: &Candidate, keyword_max: f64, keyword_weight: f64) -> Ranked
             semantic,
             keyword,
             keyword_weight,
-            exact_symbol: candidate.exact_symbol,
+            exact_symbol,
             commit_weight,
         },
     }
@@ -117,8 +160,13 @@ fn stronger(left: &Ranked, right: &Ranked) -> Ordering {
 
 /// Scores each chunk as `(1 - w) * max(cosine, 0) + w * keyword / max_keyword`, then keeps
 /// the strongest chunk per file or commit so extra chunks add no advantage.
-pub(crate) fn rank(candidates: Vec<Candidate>, keyword_weight: f64) -> Vec<Ranked> {
+pub(crate) fn rank(
+    candidates: Vec<Candidate>,
+    keyword_weight: f64,
+    targets: &[SymbolTarget],
+) -> Vec<Ranked> {
     let candidates = merge(candidates);
+    let declared = declarations(&candidates);
     let keyword_max = |kind| {
         candidates
             .iter()
@@ -137,7 +185,9 @@ pub(crate) fn rank(candidates: Vec<Candidate>, keyword_weight: f64) -> Vec<Ranke
                 .iter()
                 .find_map(|(kind, maximum)| (*kind == candidate.kind).then_some(*maximum))
                 .unwrap_or_default();
-            score(candidate, maximum, keyword_weight)
+            let exact_symbol =
+                candidate.kind == EntryKind::File && is_exact_symbol(candidate, targets, &declared);
+            score(candidate, maximum, keyword_weight, exact_symbol)
         })
         .collect();
     chunks.sort_by(stronger);
@@ -298,7 +348,24 @@ mod tests {
             lines: Some((1, 1)),
             cosine,
             keyword,
-            exact_symbol: false,
+            symbol: None,
+        }
+    }
+
+    fn target(name: &str, qualifiers: &[&str]) -> SymbolTarget {
+        SymbolTarget {
+            name: name.into(),
+            qualifiers: qualifiers
+                .iter()
+                .map(|&qualifier| qualifier.into())
+                .collect(),
+        }
+    }
+
+    fn declaring(key: &str, ordinal: i64, cosine: f64, symbol: &str) -> Candidate {
+        Candidate {
+            symbol: Some(symbol.into()),
+            ..candidate(key, ordinal, cosine, 0.0)
         }
     }
 
@@ -313,9 +380,9 @@ mod tests {
             candidate("keyword.rs", 0, 0.4, 12.0),
             candidate("keyword.rs", 0, 0.4, 0.0),
         ];
-        let prose = rank(candidates.clone(), 0.2);
+        let prose = rank(candidates.clone(), 0.2, &[]);
         assert_eq!(order(&prose), ["semantic.rs", "keyword.rs"]);
-        let code = rank(candidates, 0.7);
+        let code = rank(candidates, 0.7, &[]);
         assert_eq!(order(&code), ["keyword.rs", "semantic.rs"]);
         assert!((code[0].score - (0.3 * 0.4 + 0.7)).abs() < 1e-12);
         assert!((code[0].components.keyword - 1.0).abs() < 1e-12);
@@ -329,7 +396,7 @@ mod tests {
             .collect::<Vec<_>>();
         many.push(candidate("large.rs", 7, 0.6, 0.0));
         many.push(candidate("small.rs", 0, 0.61, 0.0));
-        let ranked = rank(many, 0.2);
+        let ranked = rank(many, 0.2, &[]);
         assert_eq!(order(&ranked), ["small.rs", "large.rs"]);
         assert_eq!(ranked[1].ordinal, 7);
         assert_eq!(ranked[1].title, "large.rs#7");
@@ -337,8 +404,7 @@ mod tests {
 
     #[test]
     fn exact_symbols_rank_first_and_commits_stay_bounded() {
-        let mut defining = candidate("defines.rs", 3, 0.1, 0.0);
-        defining.exact_symbol = true;
+        let defining = declaring("defines.rs", 3, 0.1, "open_index");
         let commit = Candidate {
             kind: EntryKind::Commit,
             lines: None,
@@ -347,12 +413,39 @@ mod tests {
         let ranked = rank(
             vec![candidate("other.rs", 0, 0.9, 5.0), commit, defining],
             0.5,
+            &[target("open_index", &[])],
         );
         assert_eq!(order(&ranked), ["defines.rs", "other.rs", "abc123"]);
         assert!(ranked[0].score > 1.0);
         assert!((ranked[2].score - COMMIT_WEIGHT).abs() < 1e-12);
         assert_eq!(ranked[2].components.commit_weight, Some(COMMIT_WEIGHT));
-        assert!(rank(Vec::new(), 0.5).is_empty());
+        assert!(rank(Vec::new(), 0.5, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_qualified_symbol_rewards_only_the_matching_declaration() {
+        let mut candidates: Vec<Candidate> = (0..5)
+            .map(|index| declaring(&format!("decoy{index}.rs"), 0, 0.9, "open"))
+            .collect();
+        candidates.push(declaring("src/session.rs", 0, 0.2, "SearchSession"));
+        candidates.push(declaring("src/session.rs", 1, 0.3, "open"));
+        candidates.push(declaring("src/lexical.rs", 0, 0.1, "plan"));
+        candidates.push(declaring("src/other.rs", 0, 0.8, "plan"));
+        let ranked = rank(
+            candidates,
+            0.5,
+            &[
+                target("open", &["SearchSession"]),
+                target("plan", &["lexical"]),
+            ],
+        );
+        let exact: Vec<(&str, i64)> = ranked
+            .iter()
+            .filter(|entry| entry.components.exact_symbol)
+            .map(|entry| (entry.key.as_str(), entry.ordinal))
+            .collect();
+        assert_eq!(exact, [("src/session.rs", 1), ("src/lexical.rs", 0)]);
+        assert_eq!(order(&ranked)[..2], ["src/session.rs", "src/lexical.rs"]);
     }
 
     #[test]

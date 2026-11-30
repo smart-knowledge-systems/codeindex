@@ -165,7 +165,7 @@ pub(crate) fn run_query(
         plan: &plan,
         filter,
     })?;
-    let ranked: Vec<_> = ranking::rank(candidates, plan.keyword_weight)
+    let ranked: Vec<_> = ranking::rank(candidates, plan.keyword_weight, &plan.symbols)
         .into_iter()
         .filter(|entry| entry.score >= options.min_score)
         .collect();
@@ -222,7 +222,11 @@ impl SearchReport {
                 plan.identifier_density,
                 plan.keyword_weight,
                 plan.terms.join(","),
-                plan.symbols.join(","),
+                plan.symbols
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
             );
         }
         for hit in &self.hits {
