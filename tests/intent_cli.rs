@@ -123,15 +123,21 @@ impl Fixture {
         }
     }
 
+    fn scoped_command(&self, mut process: Command, args: &[&str]) -> Command {
+        process
+            .env("CIDX_DATA_DIR", "/nonexistent/cidx-test-data")
+            .args(args)
+            .arg("--path")
+            .arg(&self.root)
+            .arg("--db")
+            .arg(&self.db);
+        process
+    }
+
     fn run(&self, args: &[&str]) -> Output {
-        let mut all = args.to_vec();
-        all.extend([
-            "--path",
-            self.root.to_str().unwrap(),
-            "--db",
-            self.db.to_str().unwrap(),
-        ]);
-        cidx(&all)
+        self.scoped_command(command(env!("CARGO_BIN_EXE_cidx")), args)
+            .output()
+            .unwrap()
     }
 
     fn set_summary(&self, path: &str, summary: &str) {
@@ -247,6 +253,51 @@ fn intent_writes_agents_md_that_drift_compares_with_the_index() {
         serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
     assert_eq!(statuses(&saved), pairs(&[("src/store", "stale")]));
     assert!(saved["sections"][0]["similarity"].as_f64().unwrap() < 0.7);
+}
+
+#[test]
+fn drift_refuses_an_explicit_directory() {
+    let fixture = Fixture::new(true);
+    let path = fixture.root.to_str().unwrap();
+    let stderr = failure(&fixture.run(&["drift", "--agents-md", path]));
+    assert!(stderr.contains(path), "{stderr}");
+    assert!(stderr.contains("expected a regular file"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn drift_refuses_an_explicit_fifo_without_blocking() {
+    use std::{io::Read, process::Stdio, sync::mpsc, thread, time::Duration};
+
+    let fixture = Fixture::new(true);
+    let fifo = fixture.root.join("pipe.md");
+    assert!(command("mkfifo").arg(&fifo).status().unwrap().success());
+    let path = fifo.to_str().unwrap();
+    let mut child = fixture
+        .scoped_command(
+            command(env!("CARGO_BIN_EXE_cidx")),
+            &["drift", "--agents-md", path],
+        )
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let (result, received) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut text = String::new();
+        let read = stderr.read_to_string(&mut text).map(|_| text);
+        result.send(read).unwrap();
+    });
+    let diagnostic = received.recv_timeout(Duration::from_secs(10));
+    if diagnostic.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().unwrap();
+    reader.join().unwrap();
+    let stderr = diagnostic.expect("drift blocked on a FIFO").unwrap();
+    assert!(!status.success());
+    assert!(stderr.contains(path), "{stderr}");
+    assert!(stderr.contains("expected a regular file"), "{stderr}");
 }
 
 #[cfg(unix)]
