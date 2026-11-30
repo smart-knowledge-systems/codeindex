@@ -2203,6 +2203,15 @@ pub(crate) mod shared_checks {
     /// Prunes only the selected root unless every root is in scope, removes a root whose
     /// directory is gone, and keeps one whose parent directory is gone too.
     pub(crate) fn check_prune(target: Target<'_>, orphan_chunk: impl FnOnce()) {
+        let all_local = PruneScope {
+            root: None,
+            host: &|| panic!("unregistered roots do not need a host identity"),
+            include_unregistered: false,
+            include_other_hosts: false,
+        };
+        let previously_skipped = prune(target, all_local, true, |_| RootPresence::Present)
+            .unwrap()
+            .skipped_unregistered;
         let model = identity("one");
         let snapshots: [(&str, &[&str]); 3] = [
             ("/gone", &["a.rs", "b.rs"]),
@@ -2240,8 +2249,8 @@ pub(crate) mod shared_checks {
             target,
             PruneScope {
                 root: Some("/present"),
-                host: "fixture",
-                include_unregistered: true,
+                host: &|| panic!("unregistered roots do not need a host identity"),
+                include_unregistered: false,
                 include_other_hosts: false,
             },
             false,
@@ -2253,11 +2262,15 @@ pub(crate) mod shared_checks {
         let present = snapshot("/present").unwrap();
         assert_eq!((present.chunks, present.files.len()), (1, 1));
 
+        let local = prune(target, all_local, false, presence).unwrap();
+        assert!(local.is_clean());
+        assert_eq!(local.skipped_unregistered, previously_skipped + 3);
+
         let planned = prune(
             target,
             PruneScope {
                 root: None,
-                host: "fixture",
+                host: &|| panic!("unregistered roots do not need a host identity"),
                 include_unregistered: true,
                 include_other_hosts: false,
             },
@@ -2274,7 +2287,7 @@ pub(crate) mod shared_checks {
             target,
             PruneScope {
                 root: None,
-                host: "fixture",
+                host: &|| panic!("unregistered roots do not need a host identity"),
                 include_unregistered: true,
                 include_other_hosts: false,
             },
@@ -2296,7 +2309,7 @@ pub(crate) mod shared_checks {
                 target,
                 PruneScope {
                     root: None,
-                    host: "fixture",
+                    host: &|| panic!("unregistered roots do not need a host identity"),
                     include_unregistered: true,
                     include_other_hosts: false
                 },

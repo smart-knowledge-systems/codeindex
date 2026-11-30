@@ -23,7 +23,7 @@ pub(crate) enum RootPresence {
 #[derive(Clone, Copy)]
 pub(crate) struct PruneScope<'a> {
     pub(crate) root: Option<&'a str>,
-    pub(crate) host: &'a str,
+    pub(crate) host: &'a dyn Fn() -> io::Result<String>,
     pub(crate) include_unregistered: bool,
     pub(crate) include_other_hosts: bool,
 }
@@ -33,6 +33,7 @@ pub(crate) struct PruneScope<'a> {
 pub(crate) struct PruneReport {
     pub(crate) dry_run: bool,
     pub(crate) all_roots: bool,
+    pub(crate) skipped_unregistered: usize,
     /// Indexed roots whose directory no longer exists.
     pub(crate) roots: Vec<String>,
     /// Indexed roots kept because their parent directory is missing too.
@@ -69,6 +70,35 @@ fn classify(
         }
     }
     (dead, unreachable)
+}
+
+fn select_roots(
+    scope: PruneScope<'_>,
+    candidates: Vec<(String, Option<String>)>,
+) -> io::Result<(Vec<String>, usize)> {
+    let mut local_host = None;
+    let mut selected = Vec::new();
+    let mut skipped = 0;
+    for (root, owner) in candidates {
+        let include = match owner {
+            None if scope.root.is_some() || scope.include_unregistered => true,
+            None => {
+                skipped += 1;
+                false
+            }
+            Some(_) if scope.include_other_hosts => true,
+            Some(owner) => {
+                if local_host.is_none() {
+                    local_host = Some((scope.host)()?);
+                }
+                local_host.as_deref() == Some(owner.as_str())
+            }
+        };
+        if include {
+            selected.push(root);
+        }
+    }
+    Ok((selected, skipped))
 }
 
 /// Removes the scoped roots whose directory is missing, then the scoped rows that no stored
@@ -114,26 +144,30 @@ fn prune_sqlite(
          DELETE FROM temp.dead_roots;
          DELETE FROM temp.scope_roots;",
     )?;
-    transaction.execute(
-        "INSERT INTO temp.scope_roots
-         SELECT root FROM (
-             SELECT root FROM repository_registry
-             UNION SELECT root FROM repositories WHERE ?3
-             UNION SELECT root FROM embeddings WHERE ?3
-             UNION SELECT root FROM files WHERE ?3
-             UNION SELECT root FROM edges WHERE ?3
-             UNION SELECT root FROM embedding_terms WHERE ?3
-         ) AS candidates
-         WHERE (?1 IS NULL OR candidates.root = ?1)
-           AND COALESCE((SELECT host = ?2 OR ?4 FROM repository_registry rr
-                         WHERE rr.root = candidates.root), ?3)",
-        rusqlite::params![
-            scope.root,
-            scope.host,
-            scope.include_unregistered,
-            scope.include_other_hosts
-        ],
-    )?;
+    let candidates = transaction
+        .prepare(
+            "SELECT candidates.root, rr.host FROM (
+                 SELECT root FROM repository_registry
+                 UNION SELECT root FROM repositories
+                 UNION SELECT root FROM embeddings WHERE ?2
+                 UNION SELECT root FROM files WHERE ?2
+                 UNION SELECT root FROM edges WHERE ?2
+                 UNION SELECT root FROM embedding_terms WHERE ?2
+             ) AS candidates LEFT JOIN repository_registry rr ON rr.root = candidates.root
+             WHERE (?1 IS NULL OR candidates.root = ?1)",
+        )?
+        .query_map(
+            rusqlite::params![scope.root, !all || scope.include_unregistered],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?
+        .collect::<Result<_, _>>()?;
+    let (scoped, skipped_unregistered) = select_roots(scope, candidates)?;
+    {
+        let mut insert = transaction.prepare("INSERT INTO temp.scope_roots (root) VALUES (?1)")?;
+        for root in &scoped {
+            insert.execute([root])?;
+        }
+    }
     let roots: Vec<String> = transaction
         .prepare(
             "SELECT root FROM repositories
@@ -202,6 +236,7 @@ fn prune_sqlite(
     Ok(PruneReport {
         dry_run,
         all_roots: all,
+        skipped_unregistered,
         roots: dead,
         unreachable,
         embeddings: embeddings as u64,
@@ -239,28 +274,22 @@ fn prune_postgres(
     require_current_version("PostgreSQL", metadata.try_get(1)?)?;
     let all = scope.root.is_none();
     transaction.batch_execute("LOCK TABLE cidx_rust.repository_registry IN SHARE MODE")?;
-    let scoped: Vec<String> = transaction
+    let candidates = transaction
         .query(
-            "SELECT candidates.root FROM (
+            "SELECT candidates.root, rr.host FROM (
                  SELECT root FROM cidx_rust.repository_registry
-                 UNION SELECT root FROM cidx_rust.repositories WHERE $3
-                 UNION SELECT root FROM cidx_rust.embeddings WHERE $3
-                 UNION SELECT root FROM cidx_rust.files WHERE $3
-                 UNION SELECT root FROM cidx_rust.edges WHERE $3
-             ) AS candidates
-             WHERE ($1::text IS NULL OR candidates.root = $1)
-               AND COALESCE((SELECT host = $2 OR $4 FROM cidx_rust.repository_registry rr
-                             WHERE rr.root = candidates.root), $3)",
-            &[
-                &scope.root,
-                &scope.host,
-                &scope.include_unregistered,
-                &scope.include_other_hosts,
-            ],
+                 UNION SELECT root FROM cidx_rust.repositories
+                 UNION SELECT root FROM cidx_rust.embeddings WHERE $2
+                 UNION SELECT root FROM cidx_rust.files WHERE $2
+                 UNION SELECT root FROM cidx_rust.edges WHERE $2
+             ) AS candidates LEFT JOIN cidx_rust.repository_registry rr ON rr.root = candidates.root
+             WHERE ($1::text IS NULL OR candidates.root = $1)",
+            &[&scope.root, &(!all || scope.include_unregistered)],
         )?
         .iter()
-        .map(|row| row.try_get(0))
-        .collect::<Result<_, _>>()?;
+        .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+        .collect::<Result<_, postgres::Error>>()?;
+    let (scoped, skipped_unregistered) = select_roots(scope, candidates)?;
     let roots: Vec<String> = transaction
         .query(
             "SELECT root FROM cidx_rust.repositories WHERE root = ANY($1)
@@ -309,6 +338,7 @@ fn prune_postgres(
     Ok(PruneReport {
         dry_run,
         all_roots: all,
+        skipped_unregistered,
         roots: dead,
         unreachable,
         embeddings,

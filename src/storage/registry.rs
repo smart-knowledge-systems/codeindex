@@ -457,7 +457,7 @@ pub(super) mod tests {
             target,
             PruneScope {
                 root: None,
-                host: &host,
+                host: &|| Ok(host.clone()),
                 include_unregistered: false,
                 include_other_hosts: false,
             },
@@ -502,7 +502,7 @@ pub(super) mod tests {
                 .snapshot
                 .is_none()
         );
-        let db = Connection::open(&out_path).unwrap();
+        let db = rusqlite::Connection::open(&out_path).unwrap();
         let bytes: Vec<u8> = db
             .query_row(
                 "SELECT embedding FROM embeddings WHERE kind = 'commit'",
@@ -517,7 +517,7 @@ pub(super) mod tests {
         assert!(snapshot(foreign).is_some());
         assert!(snapshot(unregistered).is_some());
         if let Target::Sqlite(path) = target {
-            let db = Connection::open(path).unwrap();
+            let db = rusqlite::Connection::open(path).unwrap();
             let count: i64 = db
                 .query_row(
                     "SELECT count(*) FROM embedding_terms WHERE root = ?1",

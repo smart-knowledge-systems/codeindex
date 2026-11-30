@@ -1027,10 +1027,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             } else {
                 storage::Target::Sqlite(&db)
             };
-            let host = storage::registry::host()?;
             let scope = storage::PruneScope {
                 root: (!all_roots).then_some(key.as_str()),
-                host: &host,
+                host: &storage::registry::host,
                 include_unregistered,
                 include_other_hosts,
             };
@@ -1486,8 +1485,19 @@ fn root_presence(root: &str) -> storage::RootPresence {
 }
 
 fn prune_text(report: &storage::PruneReport) -> String {
+    let skipped = if report.skipped_unregistered == 0 {
+        String::new()
+    } else {
+        format!(
+            "Skipped {} unregistered roots. Use --include-unregistered to examine them.\n",
+            report.skipped_unregistered
+        )
+    };
     if report.is_clean() {
-        return "Nothing to prune.\n".to_owned();
+        if skipped.is_empty() {
+            return "Nothing to prune.\n".to_owned();
+        }
+        return skipped;
     }
     let verb = if report.dry_run {
         "Would remove"
@@ -1503,6 +1513,7 @@ fn prune_text(report: &storage::PruneReport) -> String {
             "{verb} the snapshot of missing directory {root}\n"
         ));
     }
+    output.push_str(&skipped);
     output
 }
 
