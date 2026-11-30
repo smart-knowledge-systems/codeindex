@@ -156,7 +156,13 @@ pub(super) fn redact_subject(subject: &str) -> String {
         while let Some(overlap) = spans.next_if(|next| next.start <= span.end) {
             span.end = span.end.max(overlap.end);
         }
-        redacted.push_str(&subject[cursor..span.start]);
+        let Some(before) = subject.get(cursor..span.start) else {
+            return "[REDACTED]".into();
+        };
+        if !subject.is_char_boundary(span.end) {
+            return "[REDACTED]".into();
+        }
+        redacted.push_str(before);
         redacted.push_str("[REDACTED]");
         cursor = span.end;
     }
@@ -171,12 +177,14 @@ fn sensitive_assignment(
     target: ScanTarget,
 ) -> Option<Range<usize>> {
     let input = &input[..input.floor_char_boundary(input.len().min(MAX_ASSIGNMENT_BYTES))];
+    let value_input = trim_value_start(input, target);
+    let leading = input.len() - value_input.len();
     let direct = assignment_value(key, separator, input, target);
     if separator != ":" {
         return direct;
     }
-    let annotated = TYPED_VALUE.find(input).and_then(|matched| {
-        let offset = matched.end();
+    let annotated = TYPED_VALUE.find(value_input).and_then(|matched| {
+        let offset = leading + matched.end();
         let remainder = &input[offset..];
         if remainder.is_empty() || remainder.starts_with(['=', '>']) {
             return None;
@@ -194,20 +202,34 @@ fn sensitive_assignment(
     }
 }
 
+fn trim_value_start(input: &str, target: ScanTarget) -> &str {
+    input.trim_start_matches(|ch: char| {
+        ch.is_whitespace() && (target == ScanTarget::CommitSubject || !matches!(ch, '\r' | '\n'))
+    })
+}
+
 fn assignment_value(
     key: &str,
     separator: &str,
     input: &str,
     target: ScanTarget,
 ) -> Option<Range<usize>> {
+    let value_input = trim_value_start(input, target);
+    let leading = input.len() - value_input.len();
+    let input = value_input;
     let quote = input
         .as_bytes()
         .first()
         .copied()
         .filter(|byte| matches!(byte, b'"' | b'\'' | b'`'));
-    let start = usize::from(quote.is_some());
+    let start = leading + usize::from(quote.is_some());
     let value = match quote {
         Some(quote) => quoted_value(&input[1..], quote),
+        None if target == ScanTarget::CommitSubject
+            && key.to_ascii_lowercase().ends_with("passphrase") =>
+        {
+            input.trim_end()
+        }
         None if target == ScanTarget::CommitSubject => {
             input.split_whitespace().next().unwrap_or_default()
         }
@@ -434,6 +456,17 @@ mod tests {
         );
         assert!(!redact_subject(&single_padding).contains(value.trim_end_matches('=')));
         assert_eq!(rules_in(&single_padding), ["keyword-assignment"]);
+    }
+
+    #[test]
+    fn redaction_offsets_account_for_unicode_whitespace() {
+        let value = ["fixture", "8Value", "€"].concat();
+        let subject = format!("set password:\u{a0}{value}");
+        assert_eq!(redact_subject(&subject), "set password:\u{a0}[REDACTED]");
+        let annotated = format!("set password: &str =\u{a0}\"{value}\"; done");
+        let redacted = redact_subject(&annotated);
+        assert!(!redacted.contains(&value));
+        assert!(redacted.ends_with("; done"));
     }
 
     #[test]
