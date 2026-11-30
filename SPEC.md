@@ -8,7 +8,7 @@ Use native Tree-sitter grammars. Extract named function and type declarations wi
 
 Split long declarations at AST boundaries such as statements, match arms, and field groups. Use the declaration signature as the document title for continuation windows when it fits the budget. Keep the source range contiguous and account for context in the measured prompt. Use the configured document tokenizer, including its prompt and special tokens, to measure each input. If a single AST leaf exceeds the limit, split at valid UTF-8 boundaries and measure again. Keep each chunk linked to its enclosing symbol and source span for citations and aggregation.
 
-Incremental updates replace a changed file's chunks and edges together and remove them for deleted or newly excluded files. A successful traversal records coverage for the revision and rules it used. Status and health checks use that record to report missing files and incomplete runs. Directory summaries and commit history remain separate retrieval signals linked to indexed files. Git ingestion redacts detected credentials in commit subjects before making the subjects available to the CLI or indexer.
+Incremental updates replace a changed file's chunks and edges together and remove them for deleted or newly excluded files. A successful traversal records coverage for the revision and rules it used. Status and health checks use that record to report missing files and incomplete runs. Directory summaries and commit history remain separate retrieval signals linked to indexed files. Git ingestion redacts detected credentials in commit subjects before making the subjects available to the CLI and future indexer.
 
 ## Retrieval
 
