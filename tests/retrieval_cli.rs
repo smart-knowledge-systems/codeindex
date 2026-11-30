@@ -97,8 +97,12 @@ fn validates_search_inputs_and_keeps_the_mcp_scope_fixed() {
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
     );
     let tools = result(&output, 2);
-    assert_eq!(tools["tools"][0]["name"], "search");
-    assert_eq!(tools["tools"][0]["annotations"]["readOnlyHint"], true);
+    let tools = tools["tools"].as_array().unwrap();
+    assert!(
+        tools
+            .iter()
+            .all(|tool| tool["annotations"]["readOnlyHint"] == true)
+    );
 
     send(
         &mut child,
@@ -140,6 +144,112 @@ fn validates_search_inputs_and_keeps_the_mcp_scope_fixed() {
         output.recv_timeout(Duration::from_secs(10)),
         Err(mpsc::RecvTimeoutError::Disconnected),
     );
+    assert!(child.0.wait().unwrap().success());
+    reader.join().unwrap();
+}
+
+#[test]
+fn shares_search_option_validation_between_the_cli_and_both_mcp_tools() {
+    let scratch = tempfile::tempdir().unwrap();
+    let missing_model = scratch.path().join("model-not-installed");
+    let binary = env!("CARGO_BIN_EXE_cidx");
+    let cli = |flags: &[&str]| {
+        let output = Command::new(binary)
+            .args(["search", "parse source"])
+            .args(flags)
+            .arg("--model-dir")
+            .arg(&missing_model)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{flags:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let cases = [
+        (
+            &["--min-score", "3"][..],
+            json!({"min_score": 3.0}),
+            "minimum score must be between 0 and 2",
+        ),
+        (
+            &["--top-n", "0"][..],
+            json!({"limit": 0}),
+            "search limit must be between 1 and 50",
+        ),
+        (
+            &["--dir", "src,../x"][..],
+            json!({"dir": ["src", "../x"]}),
+            "directories must be relative",
+        ),
+        (
+            &["--lang", "r s"][..],
+            json!({"lang": ["r s"]}),
+            "languages must be names",
+        ),
+    ];
+    for (flags, _, message) in &cases {
+        let diagnostic = cli(flags);
+        assert!(diagnostic.contains(message), "{diagnostic}");
+    }
+    assert!(cli(&["--format", "compact", "--pretty"]).contains("cannot be used with"));
+    let aliases = cli(&[
+        "--limit", "5", "--json", "--lang", "rust,md", "--dir", "src",
+    ]);
+    assert!(!aliases.contains("unexpected argument"), "{aliases}");
+    assert!(!aliases.contains("must be"), "{aliases}");
+
+    let (mut child, output, reader) = initialize(
+        Command::new(binary)
+            .args(["mcp", "--path"])
+            .arg(scratch.path())
+            .arg("--model-dir")
+            .arg(&missing_model),
+    );
+    send(
+        &mut child,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    );
+    let tools = result(&output, 2);
+    let mut names: Vec<&str> = tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["batchSearch", "search"]);
+    let mut id = 3;
+    let mut call = |name: &str, arguments: Value| {
+        send(
+            &mut child,
+            json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}
+            }),
+        );
+        let reply = result(&output, id);
+        id += 1;
+        assert_eq!(reply["isError"], true, "{reply}");
+        reply["content"][0]["text"].as_str().unwrap().to_owned()
+    };
+    for (_, options, message) in &cases {
+        let mut search = options.clone();
+        search["query"] = json!("parse source");
+        assert!(call("search", search).contains(message));
+        let mut batch = options.clone();
+        batch["queries"] = json!(["parse source", "parse source"]);
+        assert!(call("batchSearch", batch).contains(message));
+    }
+    let too_many = vec!["q"; 11];
+    for queries in [json!([]), json!(too_many), json!(["ok", " "])] {
+        let message = call("batchSearch", json!({ "queries": queries }));
+        assert!(
+            message.contains("between 1 and 10 queries")
+                || message.contains("search query must contain text"),
+            "{message}"
+        );
+    }
+
+    drop(child.0.stdin.take());
     assert!(child.0.wait().unwrap().success());
     reader.join().unwrap();
 }
