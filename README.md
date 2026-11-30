@@ -12,7 +12,29 @@ The first window uses the declaration name as `document_title`. Continuation win
 
 Byte ranges are zero-based with exclusive ends. Line ranges are one-based and inclusive. `declaration_start_byte` groups windows from the same declaration. Nested declaration windows can overlap. The report's `has_syntax_errors` and each window's `declaration_has_syntax_errors` identify parser recovery. A budget too small for a source character and its document prompt fails the command.
 
-Gemlet finds the tokenizer in the local Ollama or Hugging Face model cache. Use `--model-dir <path>` to choose a store or snapshot, or `--tokenizer <path>` to supply only the tokenizer JSON. The command does not load inference weights or require MLX.
+Gemlet uses the tokenizer from the verified cidx cache or a local Ollama or Hugging Face cache. Use `--model-dir <path>` to choose a store or snapshot, or `--tokenizer <path>` to supply only the tokenizer JSON. The command does not load inference weights or require MLX.
+
+## Model cache
+
+```sh
+cidx model fetch [--name NAME] [--version VERSION] [--base-url URL]
+cidx model status
+cidx model verify
+```
+
+`fetch` defaults to `embeddinggemma-2/1` and requests `https://cdn.fugl.dev/models/<name>/<version>/manifest.json`. Set `--base-url` or `CIDX_MODEL_BASE_URL` to the URL prefix before `<name>/<version>`. The flag takes precedence. Use HTTPS or an HTTP loopback address for a local fixture. Weights are pending publication and the default CDN hostname is not live yet.
+
+The manifest is a JSON object with a nonempty `files` array. Each entry gives the file's slash-separated relative `path`, byte `size`, and 64-character hexadecimal `sha256`. This manifest describes one empty file.
+
+```json
+{"files":[{"path":"example.bin","size":0,"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}]}
+```
+
+Serve files relative to the manifest, using an Ollama store or Hugging Face snapshot layout that Gemlet can load. The manifest is limited to 1 MiB and each path to 1024 bytes. Path components use ASCII letters, digits, periods, underscores, or hyphens and cannot be `.` or `..`. Names and versions begin with a lowercase ASCII letter or digit and use the same character set in lowercase. The root names `manifest.json` and `.verified` are reserved.
+
+Verified versions are cached under `<data-dir>/models/<name>/<version>`. The data directory defaults to `$XDG_DATA_HOME/cidx` or `~/.local/share/cidx` on Linux and `~/Library/Application Support/cidx` on macOS. Set `CIDX_DATA_DIR` to override it. `status` and `verify` report each cached version's path and integrity as JSON. `verify` also exits unsuccessfully if any cached version fails its checks. Remove the directory of a corrupt version reported by `status` and run `fetch` again to recover it. If a fetch was killed, you can remove its leftover `.fetch-*` directory once all fetches have stopped.
+
+Without `--model-dir`, chunking, indexing, and CLI and MCP search use the verified default cidx model when present and look in Ollama or Hugging Face caches when absent. A failed cache verification stops model loading. Pass the path from `model fetch` to `--model-dir` to select another compatible version.
 
 ## Repository scan
 

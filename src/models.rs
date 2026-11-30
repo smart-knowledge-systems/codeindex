@@ -1,0 +1,467 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env, fs,
+    io::{self, Read, Write},
+    net::IpAddr,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::{
+    ambient_authority,
+    fs::{Dir, File, OpenOptions},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tempfile::{Builder, NamedTempFile};
+use ureq::{
+    Agent,
+    http::{StatusCode, Uri},
+};
+
+pub(crate) const DEFAULT_NAME: &str = "embeddinggemma-2";
+pub(crate) const DEFAULT_VERSION: &str = "1";
+const DEFAULT_BASE_URL: &str = "https://cdn.fugl.dev/models";
+const MANIFEST_FILE: &str = "manifest.json";
+const VERIFIED_MARKER: &str = ".verified";
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+
+#[derive(Deserialize)]
+struct Manifest {
+    files: Vec<ModelFile>,
+}
+
+#[derive(Deserialize)]
+struct ModelFile {
+    path: String,
+    size: u64,
+    sha256: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ModelStatus {
+    name: String,
+    version: String,
+    path: PathBuf,
+    pub(crate) verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+pub(crate) struct Cache {
+    data_dir: PathBuf,
+}
+
+impl Cache {
+    pub(crate) fn from_env() -> io::Result<Self> {
+        let data_dir = match env::var_os("CIDX_DATA_DIR") {
+            Some(path) if path.is_empty() => return Err(invalid("CIDX_DATA_DIR is empty")),
+            Some(path) => PathBuf::from(path),
+            None => platform_data_dir()?.join("cidx"),
+        };
+        Ok(Self {
+            data_dir: std::path::absolute(data_dir)?,
+        })
+    }
+
+    pub(crate) fn fetch(
+        &self,
+        name: &str,
+        version: &str,
+        base_url: Option<String>,
+    ) -> io::Result<ModelStatus> {
+        if !valid_id(name) || !valid_id(version) {
+            return Err(invalid("invalid model name or version"));
+        }
+        fs::create_dir_all(&self.data_dir)?;
+        let data = Dir::open_ambient_dir(&self.data_dir, ambient_authority())?;
+        let models = open_or_create_dir(&data, "models")?;
+        let model = open_or_create_dir(&models, name)?;
+        let model_path = self.data_dir.join("models").join(name);
+        let path = model_path.join(version);
+        if let Some(existing) = open_optional_dir(&model, version)? {
+            verify_dir(&existing)?;
+            return Ok(model_status(name, version, path, Ok(())));
+        }
+
+        let remote = Remote::new(base_url, name, version)?;
+        let mut manifest_bytes = Vec::new();
+        remote
+            .get(MANIFEST_FILE)?
+            .take(MAX_MANIFEST_BYTES + 1)
+            .read_to_end(&mut manifest_bytes)?;
+        let manifest = Manifest::parse(&manifest_bytes)?;
+
+        let stage = Builder::new().prefix(".fetch-").tempdir_in(&model_path)?;
+        for file in &manifest.files {
+            let destination = stage.path().join(&file.path);
+            let parent = destination.parent().expect("file path has a parent");
+            fs::create_dir_all(parent)?;
+            let mut temp = NamedTempFile::new_in(parent)?;
+            file.check(remote.get(&file.path)?, temp.as_file_mut())?;
+            temp.as_file().sync_all()?;
+            temp.persist(destination).map_err(|err| err.error)?;
+        }
+
+        let mut marker = fs::File::create_new(stage.path().join(VERIFIED_MARKER))?;
+        marker.write_all(&manifest_bytes)?;
+        marker.sync_all()?;
+        let stage_name = stage
+            .path()
+            .file_name()
+            .expect("staging directory has a name");
+        verify_dir(&model.open_dir_nofollow(stage_name)?)?;
+        // Publish the complete tree in one rename. A concurrent winner is verified below.
+        if let Err(err) = model.rename(stage_name, &model, version) {
+            let Some(existing) = open_optional_dir(&model, version)? else {
+                return Err(err);
+            };
+            verify_dir(&existing)?;
+        }
+        Ok(model_status(name, version, path, Ok(())))
+    }
+
+    pub(crate) fn status(&self) -> io::Result<Vec<ModelStatus>> {
+        let Some(models) = self.open_models()? else {
+            return Ok(Vec::new());
+        };
+        let mut reports = Vec::new();
+        for name in ids(&models)? {
+            let model = models.open_dir_nofollow(&name)?;
+            for version in ids(&model)? {
+                let path = self.data_dir.join("models").join(&name).join(&version);
+                let result = model
+                    .open_dir_nofollow(&version)
+                    .and_then(|dir| verify_dir(&dir));
+                reports.push(model_status(&name, &version, path, result));
+            }
+        }
+        Ok(reports)
+    }
+
+    fn open_models(&self) -> io::Result<Option<Dir>> {
+        match Dir::open_ambient_dir(&self.data_dir, ambient_authority()) {
+            Ok(data) => open_optional_dir(&data, "models"),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+pub(crate) fn default_model_dir() -> io::Result<Option<PathBuf>> {
+    let cache = Cache::from_env()?;
+    let Some(models) = cache.open_models()? else {
+        return Ok(None);
+    };
+    let Some(model) = open_optional_dir(&models, DEFAULT_NAME)? else {
+        return Ok(None);
+    };
+    let Some(version) = open_optional_dir(&model, DEFAULT_VERSION)? else {
+        return Ok(None);
+    };
+    verify_dir(&version).map_err(|err| {
+        invalid(format!(
+            "cached model {DEFAULT_NAME}/{DEFAULT_VERSION} failed verification: {err}"
+        ))
+    })?;
+    Ok(Some(
+        cache
+            .data_dir
+            .join("models")
+            .join(DEFAULT_NAME)
+            .join(DEFAULT_VERSION),
+    ))
+}
+
+fn platform_data_dir() -> io::Result<PathBuf> {
+    #[cfg(not(target_os = "macos"))]
+    if let Some(path) = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        return Ok(path);
+    }
+    let home = env::home_dir()
+        .ok_or_else(|| invalid("home directory is unavailable; set CIDX_DATA_DIR"))?;
+    if cfg!(target_os = "macos") {
+        Ok(home.join("Library/Application Support"))
+    } else {
+        Ok(home.join(".local/share"))
+    }
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+fn valid_id(id: &str) -> bool {
+    id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+}
+
+fn valid_path_component(component: &str) -> bool {
+    !matches!(component, "" | "." | "..")
+        && component
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+fn ids(dir: &Dir) -> io::Result<Vec<String>> {
+    let mut ids = Vec::new();
+    for entry in dir.entries()? {
+        if let Ok(name) = entry?.file_name().into_string()
+            && valid_id(&name)
+        {
+            ids.push(name);
+        }
+    }
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+fn open_optional_dir(dir: &Dir, path: &str) -> io::Result<Option<Dir>> {
+    match dir.open_dir_nofollow(path) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn open_or_create_dir(dir: &Dir, name: &str) -> io::Result<Dir> {
+    match dir.create_dir(name) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+    dir.open_dir_nofollow(name)
+}
+
+fn open_regular(dir: &Dir, path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        // Check the file type without blocking on a named pipe.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = dir.open_with(path, &options)?;
+    if !file.metadata()?.is_file() {
+        return Err(invalid("expected a regular cache file"));
+    }
+    Ok(file)
+}
+
+fn model_status(name: &str, version: &str, path: PathBuf, result: io::Result<()>) -> ModelStatus {
+    ModelStatus {
+        name: name.to_owned(),
+        version: version.to_owned(),
+        path,
+        verified: result.is_ok(),
+        error: result.err().map(|err| err.to_string()),
+    }
+}
+
+impl Manifest {
+    fn parse(bytes: &[u8]) -> io::Result<Self> {
+        if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err(invalid("model manifest exceeds 1 MiB"));
+        }
+        let manifest: Self = serde_json::from_slice(bytes)?;
+        if manifest.files.is_empty() {
+            return Err(invalid("model manifest has no files"));
+        }
+        let mut paths = BTreeSet::new();
+        for file in &manifest.files {
+            let mut components = file.path.split('/');
+            let first = components.next().unwrap_or_default();
+            if file.path.len() > 1024
+                || !valid_path_component(first)
+                || [VERIFIED_MARKER, MANIFEST_FILE]
+                    .iter()
+                    .any(|name| first.eq_ignore_ascii_case(name))
+                || !components.all(valid_path_component)
+            {
+                return Err(invalid(format!("invalid manifest path {:?}", file.path)));
+            }
+            if !paths.insert(file.path.as_str()) {
+                return Err(invalid(format!("duplicate manifest path {:?}", file.path)));
+            }
+            if file.sha256.len() != 64 || !file.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(invalid(format!("invalid SHA-256 for {}", file.path)));
+            }
+        }
+        for path in &paths {
+            if Path::new(path)
+                .ancestors()
+                .skip(1)
+                .any(|parent| parent.to_str().is_some_and(|parent| paths.contains(parent)))
+            {
+                return Err(invalid(format!(
+                    "manifest file has a file as its parent: {path}"
+                )));
+            }
+        }
+        Ok(manifest)
+    }
+}
+
+impl ModelFile {
+    fn check(&self, mut reader: impl Read, mut output: impl Write) -> io::Result<()> {
+        let mut digest = Sha256::new();
+        let mut remaining = self.size;
+        let mut buf = [0; 64 * 1024];
+        loop {
+            let limit = buf
+                .len()
+                .min(remaining.saturating_add(1).try_into().unwrap_or(usize::MAX));
+            let count = reader.read(&mut buf[..limit]).map_err(|err| {
+                io::Error::new(err.kind(), format!("could not read {}: {err}", self.path))
+            })?;
+            if count == 0 {
+                break;
+            }
+            remaining = remaining.checked_sub(count as u64).ok_or_else(|| {
+                invalid(format!(
+                    "size mismatch for {} (expected {} bytes)",
+                    self.path, self.size
+                ))
+            })?;
+            digest.update(&buf[..count]);
+            output.write_all(&buf[..count])?;
+        }
+        if remaining != 0 {
+            return Err(invalid(format!(
+                "size mismatch for {} (expected {} bytes)",
+                self.path, self.size
+            )));
+        }
+        if !format!("{:x}", digest.finalize()).eq_ignore_ascii_case(&self.sha256) {
+            return Err(invalid(format!("SHA-256 mismatch for {}", self.path)));
+        }
+        Ok(())
+    }
+}
+
+fn verify_dir(root: &Dir) -> io::Result<()> {
+    let mut bytes = Vec::new();
+    open_regular(root, Path::new(VERIFIED_MARKER))
+        .map_err(|err| {
+            io::Error::new(err.kind(), format!("could not open verified marker: {err}"))
+        })?
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    let manifest = Manifest::parse(&bytes)?;
+    let mut files = BTreeMap::new();
+    let mut directories = BTreeSet::new();
+    for file in &manifest.files {
+        let path = Path::new(&file.path);
+        files.insert(path, file);
+        directories.extend(
+            path.ancestors()
+                .skip(1)
+                .filter(|p| !p.as_os_str().is_empty()),
+        );
+    }
+    let mut pending = vec![(PathBuf::new(), root.try_clone()?)];
+    // Gemlet discovers files by name, so every entry it could reach must be verified.
+    while let Some((prefix, dir)) = pending.pop() {
+        for entry in dir.entries()? {
+            let name = entry?.file_name();
+            let path = prefix.join(&name);
+            if path == Path::new(VERIFIED_MARKER) {
+                continue;
+            }
+            if directories.remove(path.as_path()) {
+                pending.push((path, dir.open_dir_nofollow(name)?));
+            } else if let Some(file) = files.remove(path.as_path()) {
+                file.check(open_regular(&dir, Path::new(&name))?, io::sink())?;
+            } else {
+                return Err(invalid("cached model contains an unlisted entry"));
+            }
+        }
+    }
+    if let Some(path) = files.keys().next() {
+        return Err(invalid(format!(
+            "cached model is missing {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+struct Remote {
+    version_url: String,
+    agent: Agent,
+}
+
+impl Remote {
+    fn new(base_url: Option<String>, name: &str, version: &str) -> io::Result<Self> {
+        let base_url = match (base_url, env::var("CIDX_MODEL_BASE_URL")) {
+            (Some(url), _) | (None, Ok(url)) => url,
+            (None, Err(env::VarError::NotPresent)) => DEFAULT_BASE_URL.to_owned(),
+            (None, Err(env::VarError::NotUnicode(_))) => {
+                return Err(invalid("CIDX_MODEL_BASE_URL must use UTF-8"));
+            }
+        };
+        let uri: Uri = base_url
+            .parse()
+            .map_err(|_| invalid("invalid model base URL"))?;
+        let host = uri
+            .host()
+            .filter(|host| !host.is_empty())
+            .ok_or_else(|| invalid("model base URL needs a host"))?;
+        if uri.query().is_some()
+            || base_url.contains('#')
+            || uri.authority().is_some_and(|a| a.as_str().contains('@'))
+        {
+            return Err(invalid(
+                "model base URL must omit credentials, query, and fragment",
+            ));
+        }
+        let https = uri.scheme_str() == Some("https");
+        let loopback = host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+        if !(https || uri.scheme_str() == Some("http") && loopback) {
+            return Err(invalid(
+                "model base URL requires HTTPS or a loopback HTTP address",
+            ));
+        }
+        let agent = Agent::config_builder()
+            .max_redirects(0)
+            .https_only(https)
+            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_recv_response(Some(Duration::from_secs(30)))
+            .timeout_per_read(Some(Duration::from_secs(30)));
+        let agent = if https { agent } else { agent.proxy(None) };
+        Ok(Self {
+            agent: agent.build().into(),
+            version_url: format!("{}/{name}/{version}", base_url.trim_end_matches('/')),
+        })
+    }
+
+    fn get(&self, path: &str) -> io::Result<impl Read + use<>> {
+        let response = self
+            .agent
+            .get(format!("{}/{path}", self.version_url))
+            .call()
+            .map_err(|err| match err {
+                ureq::Error::StatusCode(status) => {
+                    io::Error::other(format!("HTTP {status} fetching {path}"))
+                }
+                _ => io::Error::other(format!("HTTP request failed for {path}")),
+            })?;
+        if response.status() != StatusCode::OK {
+            return Err(io::Error::other(format!(
+                "HTTP {} fetching {path}",
+                response.status().as_u16()
+            )));
+        }
+        Ok(response.into_body().into_reader())
+    }
+}

@@ -5,6 +5,7 @@ mod index_input;
 mod mcp;
 #[cfg(feature = "inference")]
 mod model;
+mod models;
 #[cfg(any(feature = "inference", test))]
 mod retrieval;
 mod secrets;
@@ -73,6 +74,11 @@ enum Command {
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=1000))]
         limit: u32,
     },
+    /// Fetch and inspect locally cached embedding models.
+    Model {
+        #[command(subcommand)]
+        command: ModelCommand,
+    },
     /// Find indexed Rust files by semantic similarity.
     #[cfg(feature = "inference")]
     Search {
@@ -90,6 +96,24 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum ModelCommand {
+    /// Download and verify a model version.
+    Fetch {
+        #[arg(long, default_value = models::DEFAULT_NAME)]
+        name: String,
+        #[arg(long, default_value = models::DEFAULT_VERSION)]
+        version: String,
+        /// Override CIDX_MODEL_BASE_URL and the default CDN URL.
+        #[arg(long)]
+        base_url: Option<String>,
+    },
+    /// List cached versions and their verification results.
+    Status,
+    /// Verify all cached versions and fail if any is invalid.
+    Verify,
+}
+
 #[cfg(feature = "inference")]
 #[derive(Args)]
 struct SearchArgs {
@@ -102,7 +126,7 @@ struct SearchArgs {
     /// Use the local PostgreSQL socket configured in CIDX_DATABASE_URL.
     #[arg(long)]
     postgres: bool,
-    /// Locate the matching model in an Ollama store or Hugging Face snapshot.
+    /// Choose a model directory instead of discovering one.
     #[arg(long)]
     model_dir: Option<PathBuf>,
 }
@@ -124,7 +148,7 @@ struct TokenizerOptions {
     /// Use a standalone EmbeddingGemma 2 tokenizer JSON.
     #[arg(long, conflicts_with = "model_dir")]
     tokenizer: Option<PathBuf>,
-    /// Locate the tokenizer in an Ollama store or Hugging Face snapshot.
+    /// Choose the tokenizer's model directory instead of discovering one.
     #[arg(long)]
     model_dir: Option<PathBuf>,
     /// Token budget per chunk, including the document prompt.
@@ -133,11 +157,17 @@ struct TokenizerOptions {
 }
 
 impl TokenizerOptions {
-    fn load(&self) -> gemlet::Result<FullTokenizer> {
-        match &self.tokenizer {
-            Some(path) => FullTokenizer::from_file(path),
-            None => FullTokenizer::load(self.model_dir.as_deref()),
+    fn load(&self) -> Result<FullTokenizer, Box<dyn Error>> {
+        if let Some(path) = &self.tokenizer {
+            return Ok(FullTokenizer::from_file(path)?);
         }
+        let cached = match self.model_dir {
+            Some(_) => None,
+            None => models::default_model_dir()?,
+        };
+        Ok(FullTokenizer::load(
+            self.model_dir.as_deref().or(cached.as_deref()),
+        )?)
     }
 }
 
@@ -196,6 +226,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         Command::Commits { path, limit } => write_report(&commits::recent(&path, limit as usize)?),
         Command::Scan { path } => write_report(&walker::scan(&path)?),
+        Command::Model { command } => run_model(command),
         #[cfg(feature = "inference")]
         Command::Search {
             query,
@@ -210,6 +241,26 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         #[cfg(feature = "inference")]
         Command::Mcp { scope } => mcp::serve(scope.into()),
+    }
+}
+
+fn run_model(command: ModelCommand) -> Result<(), Box<dyn Error>> {
+    let cache = models::Cache::from_env()?;
+    match command {
+        ModelCommand::Fetch {
+            name,
+            version,
+            base_url,
+        } => write_report(&cache.fetch(&name, &version, base_url)?),
+        ModelCommand::Status => write_report(&cache.status()?),
+        ModelCommand::Verify => {
+            let reports = cache.status()?;
+            write_report(&reports)?;
+            if reports.iter().any(|report| !report.verified) {
+                return Err(io::Error::other("cached model verification failed").into());
+            }
+            Ok(())
+        }
     }
 }
 

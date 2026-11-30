@@ -1,0 +1,253 @@
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+
+const VERSION: &str = "embeddinggemma-2/1";
+const TOKENIZER: &[u8] = include_bytes!("fixtures/word-level-tokenizer.json");
+const WEIGHTS: &[u8] = b"synthetic weights";
+
+struct Server {
+    addr: SocketAddr,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Server {
+    fn start(manifest: Value, files: &[(&str, &[u8], usize)]) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let manifest = serde_json::to_vec(&manifest).unwrap();
+        let length = manifest.len();
+        let routes: Vec<_> = [("manifest.json".to_owned(), manifest, length)]
+            .into_iter()
+            .chain(
+                files
+                    .iter()
+                    .map(|(path, bytes, length)| ((*path).to_owned(), bytes.to_vec(), *length)),
+            )
+            .collect();
+        let worker = thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = BufReader::new(&mut stream);
+                let mut line = String::new();
+                if request.read_line(&mut line).unwrap() == 0 {
+                    return;
+                }
+                let target = line.split_whitespace().nth(1).unwrap().to_owned();
+                loop {
+                    line.clear();
+                    if request.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                if let Some((_, body, length)) = routes
+                    .iter()
+                    .find(|(path, _, _)| target == format!("/models/{VERSION}/{path}"))
+                {
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                    stream.write_all(body).unwrap();
+                } else {
+                    stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .unwrap();
+                }
+            }
+        });
+        Self {
+            addr,
+            worker: Some(worker),
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}/models", self.addr)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = TcpStream::connect(self.addr);
+        self.worker.take().unwrap().join().unwrap();
+    }
+}
+
+fn descriptor(path: &str, bytes: &[u8]) -> Value {
+    json!({
+        "path": path,
+        "size": bytes.len(),
+        "sha256": format!("{:x}", Sha256::digest(bytes))
+    })
+}
+
+fn cidx(data: &TempDir) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cidx"));
+    command
+        .env("CIDX_DATA_DIR", data.path())
+        .env_remove("CIDX_MODEL_BASE_URL");
+    command
+}
+
+fn model(data: &TempDir, subcommand: &str) -> Output {
+    cidx(data).args(["model", subcommand]).output().unwrap()
+}
+
+fn version_path(data: &TempDir) -> PathBuf {
+    data.path().join("models").join(VERSION)
+}
+
+fn report(output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|err| panic!("{err}: {}", String::from_utf8_lossy(&output.stderr)))
+}
+
+#[test]
+fn fetch_verify_and_use_the_default_model_cache() {
+    let data = tempfile::tempdir().unwrap();
+    let server = Server::start(
+        json!({"files": [
+            descriptor("tokenizer.json", TOKENIZER),
+            descriptor("nested/weights", WEIGHTS)
+        ]}),
+        &[
+            ("tokenizer.json", TOKENIZER, TOKENIZER.len()),
+            ("nested/weights", WEIGHTS, WEIGHTS.len()),
+        ],
+    );
+    let output = cidx(&data)
+        .env("CIDX_MODEL_BASE_URL", server.base_url())
+        .args(["model", "fetch"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    let fetched = report(&output);
+    assert_eq!(fetched["name"], "embeddinggemma-2");
+    assert_eq!(fetched["version"], "1");
+    assert_eq!(fetched["verified"], true);
+    assert_eq!(
+        Path::new(fetched["path"].as_str().unwrap()),
+        version_path(&data)
+    );
+    assert_eq!(
+        fs::read(version_path(&data).join("nested/weights")).unwrap(),
+        WEIGHTS
+    );
+
+    drop(server);
+    assert_eq!(report(&model(&data, "fetch")), fetched);
+    for operation in ["status", "verify"] {
+        let output = model(&data, operation);
+        assert!(output.status.success(), "{:?}", output);
+        assert_eq!(report(&output), json!([fetched]));
+    }
+
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/chunks.rs");
+    let chunks = || cidx(&data).arg("chunks").arg(&source).output().unwrap();
+    assert_eq!(
+        report(&chunks())["tokenizer_sha256"],
+        format!("{:x}", Sha256::digest(TOKENIZER))
+    );
+
+    fs::write(
+        version_path(&data).join("nested/weights"),
+        b"changed weights!!",
+    )
+    .unwrap();
+    let status = model(&data, "status");
+    assert!(status.status.success());
+    assert_eq!(report(&status)[0]["verified"], false);
+    let verify = model(&data, "verify");
+    assert!(!verify.status.success());
+    assert_eq!(report(&verify)[0]["verified"], false);
+    let chunks = chunks();
+    assert!(!chunks.status.success());
+    assert!(String::from_utf8_lossy(&chunks.stderr).contains("cached model"));
+}
+
+#[test]
+fn refuses_bad_or_interrupted_downloads() {
+    let full = descriptor("nested/weights", WEIGHTS);
+    let mut wrong_digest = full.clone();
+    wrong_digest["sha256"] = json!("0".repeat(64));
+    let mut wrong_size = full.clone();
+    wrong_size["size"] = json!(WEIGHTS.len() - 1);
+    let mut small_body = full.clone();
+    small_body["size"] = json!(WEIGHTS.len() + 1);
+    let mut escape = full.clone();
+    escape["path"] = json!("../escape");
+    let mut absolute = full.clone();
+    absolute["path"] = json!("/escape");
+
+    for (file, content, advertised_size, diagnostic) in [
+        (wrong_digest, WEIGHTS, WEIGHTS.len(), "SHA-256 mismatch"),
+        (wrong_size, WEIGHTS, WEIGHTS.len(), "size mismatch"),
+        (small_body, WEIGHTS, WEIGHTS.len(), "size mismatch"),
+        (escape, WEIGHTS, WEIGHTS.len(), "invalid manifest path"),
+        (absolute, WEIGHTS, WEIGHTS.len(), "invalid manifest path"),
+        (full, &WEIGHTS[..2], WEIGHTS.len(), "could not read"),
+    ] {
+        let data = tempfile::tempdir().unwrap();
+        let server = Server::start(
+            json!({"files": [descriptor("tokenizer.json", TOKENIZER), file]}),
+            &[
+                ("tokenizer.json", TOKENIZER, TOKENIZER.len()),
+                ("nested/weights", content, advertised_size),
+            ],
+        );
+        let output = cidx(&data)
+            .env("CIDX_MODEL_BASE_URL", "invalid")
+            .args(["model", "fetch", "--base-url", &server.base_url()])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(diagnostic),
+            "{:?}",
+            output
+        );
+        assert_eq!(report(&model(&data, "status")), json!([]));
+        assert!(!version_path(&data).exists());
+        assert_eq!(
+            fs::read_dir(version_path(&data).parent().unwrap())
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn verification_rejects_symlinks_to_matching_model_bytes() {
+    let data = tempfile::tempdir().unwrap();
+    let version = version_path(&data);
+    fs::create_dir_all(&version).unwrap();
+    let outside = data.path().join("outside");
+    fs::write(&outside, WEIGHTS).unwrap();
+    std::os::unix::fs::symlink(&outside, version.join("weights")).unwrap();
+    fs::write(
+        version.join(".verified"),
+        json!({"files": [descriptor("weights", WEIGHTS)]}).to_string(),
+    )
+    .unwrap();
+
+    let output = model(&data, "verify");
+    assert!(!output.status.success());
+    assert_eq!(report(&output)[0]["verified"], false);
+}

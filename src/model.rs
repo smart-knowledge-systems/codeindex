@@ -10,8 +10,12 @@ const DIMENSIONS: usize = 768;
 pub(crate) fn load(
     model_dir: Option<&Path>,
 ) -> Result<(FullEmbedder, IndexIdentity), Box<dyn Error>> {
+    let cached = match model_dir {
+        Some(_) => None,
+        None => crate::models::default_model_dir()?,
+    };
     let options = FullOptions {
-        model_dir,
+        model_dir: model_dir.or(cached.as_deref()),
         ..FullOptions::default()
     };
     let device = device_identity(options.backend)?;
