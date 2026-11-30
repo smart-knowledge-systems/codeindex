@@ -1,5 +1,6 @@
 mod chunks;
 mod commits;
+mod cross_repo;
 mod evaluation;
 mod freshness;
 mod graph;
@@ -19,6 +20,8 @@ mod models;
 mod ranking;
 #[cfg(any(feature = "inference", test))]
 mod retrieval;
+#[cfg(any(feature = "inference", test))]
+mod retrieval_scope;
 mod secrets;
 mod source;
 mod storage;
@@ -64,6 +67,9 @@ enum Command {
     Index {
         #[arg(default_value = ".")]
         path: PathBuf,
+        /// Select a registered repository by name.
+        #[arg(long, conflicts_with_all = ["path", "dry_run"])]
+        repo: Option<String>,
         /// Analyze index inputs locally.
         #[arg(long)]
         dry_run: bool,
@@ -83,6 +89,9 @@ enum Command {
     Update {
         #[arg(default_value = ".")]
         path: PathBuf,
+        /// Select a registered repository by name.
+        #[arg(long, conflicts_with = "path")]
+        repo: Option<String>,
         /// Repository-relative files to consider instead of every file.
         #[arg(long, num_args = 1..)]
         files: Vec<String>,
@@ -102,11 +111,23 @@ enum Command {
     Status {
         #[arg(default_value = ".")]
         path: PathBuf,
+        /// Select a registered repository by name.
+        #[arg(long, conflicts_with = "path")]
+        repo: Option<String>,
         #[command(flatten)]
         store: StoreArgs,
         /// Print JSON instead of text.
         #[arg(long)]
         json: bool,
+    },
+    /// Register and inspect repositories in one index.
+    Repo {
+        #[command(subcommand)]
+        command: RepoCommand,
+        #[arg(long, global = true, conflicts_with = "postgres")]
+        db: Option<PathBuf>,
+        #[arg(long, global = true)]
+        postgres: bool,
     },
     /// Run index health policies and fail when a required one fails.
     Check {
@@ -158,6 +179,12 @@ enum Command {
         /// Prune every root in the index, removing those whose directory is gone.
         #[arg(long)]
         all_roots: bool,
+        /// Also prune snapshots that have no registry entry.
+        #[arg(long)]
+        include_unregistered: bool,
+        /// Also prune roots owned by other hosts. Paths are checked on this machine.
+        #[arg(long)]
+        include_other_hosts: bool,
         /// Report what would be removed without removing it.
         #[arg(long)]
         dry_run: bool,
@@ -212,11 +239,47 @@ enum Command {
         #[command(flatten)]
         scope: SearchArgs,
     },
-    /// Serve semantic search for one indexed root over MCP stdio.
+    /// Find results for several queries with shared options.
+    #[cfg(feature = "inference")]
+    BatchSearch {
+        #[arg(required = true, num_args = 1..=10)]
+        queries: Vec<String>,
+        #[command(flatten)]
+        options: SearchFlags,
+        #[command(flatten)]
+        scope: SearchArgs,
+    },
+    /// Find files indexed since a date, with optional semantic ranking.
+    #[cfg(feature = "inference")]
+    SearchChanged {
+        query: Option<String>,
+        #[command(flatten)]
+        options: SearchFlags,
+        #[command(flatten)]
+        scope: SearchArgs,
+    },
+    /// Serve semantic search and graph tools over MCP stdio.
     #[cfg(feature = "inference")]
     Mcp {
         #[command(flatten)]
         scope: SearchArgs,
+    },
+    /// List definitions of a symbol and files that consume it across registered repositories.
+    Xref {
+        symbol: String,
+        #[arg(long, value_enum, default_value = "table")]
+        format: XrefFormat,
+        #[arg(long, default_value_t = graph::query::DEFAULT_LIMIT)]
+        limit: usize,
+        #[command(flatten)]
+        store: StoreArgs,
+    },
+    /// Summarize name-only dependency edges between registered repositories.
+    CrossRepo {
+        #[arg(long, default_value_t = graph::query::DEFAULT_LIMIT)]
+        limit: usize,
+        #[command(flatten)]
+        store: StoreArgs,
     },
     /// Draw the repository's file import graph from the index.
     Graph {
@@ -327,6 +390,12 @@ enum Command {
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
+enum XrefFormat {
+    Table,
+    Json,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
 enum GraphFormat {
     Mermaid,
     Dot,
@@ -420,6 +489,27 @@ enum ModelCommand {
     Verify,
 }
 
+#[derive(Subcommand)]
+enum RepoCommand {
+    Add {
+        path: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    Remove {
+        name: String,
+    },
+    List,
+    Status {
+        name: Option<String>,
+    },
+    Purge {
+        name: String,
+        #[arg(long)]
+        force: bool,
+    },
+}
+
 #[derive(Args)]
 struct StoreArgs {
     /// SQLite index path (default: .cidx-rust.db under the selected directory).
@@ -433,6 +523,90 @@ struct StoreArgs {
 impl StoreArgs {
     fn locate(&self, path: &Path) -> Result<location::Location, Box<dyn Error>> {
         location::Location::open(path, self.db.as_deref(), self.postgres)
+    }
+}
+
+fn with_store<T>(
+    db: Option<&Path>,
+    postgres: bool,
+    run: impl FnOnce(storage::Target<'_>) -> Result<T, Box<dyn Error>>,
+) -> Result<T, Box<dyn Error>> {
+    if postgres {
+        run(storage::Target::Postgres(&location::database_url()?))
+    } else {
+        run(storage::Target::Sqlite(db.unwrap_or_else(|| {
+            Path::new(location::DEFAULT_SQLITE_NAME)
+        })))
+    }
+}
+
+fn repository_path(
+    path: PathBuf,
+    name: Option<&str>,
+    db: Option<&Path>,
+    postgres: bool,
+) -> Result<PathBuf, Box<dyn Error>> {
+    let Some(name) = name else { return Ok(path) };
+    if db.is_none() && !postgres {
+        return Err(io::Error::other("--repo requires --db or --postgres").into());
+    }
+    with_store(db, postgres, |target| {
+        Ok(storage::registry::named(target, name)?
+            .repository
+            .root
+            .into())
+    })
+}
+
+fn run_repo(target: storage::Target<'_>, command: RepoCommand) -> Result<(), Box<dyn Error>> {
+    use storage::registry::{self, Removal, Repository};
+
+    match command {
+        RepoCommand::Add { path, name } => {
+            let root = walker::ScanRoot::open(&path)?;
+            let inside = commits::git_pinned(&root, &["rev-parse", "--is-inside-work-tree"])?;
+            if !inside.status.success() || inside.stdout != b"true\n" {
+                return Err(
+                    io::Error::other("repository path must be inside a Git worktree").into(),
+                );
+            }
+            let name = name
+                .or_else(|| root.path().file_name()?.to_str().map(str::to_owned))
+                .ok_or_else(|| io::Error::other("use --name to name this repository"))?;
+            let repository = Repository {
+                name,
+                root: root
+                    .path()
+                    .to_str()
+                    .ok_or_else(|| io::Error::other("the repository root must be valid UTF-8"))?
+                    .to_owned(),
+                host: registry::host()?,
+                added_at: timestamp::now_ms(),
+            };
+            root.ensure_current()?;
+            registry::register(target, &repository)?;
+            write_report(&repository)
+        }
+        RepoCommand::List => write_report(
+            &registry::repositories(target)?
+                .into_iter()
+                .map(|status| status.repository)
+                .collect::<Vec<_>>(),
+        ),
+        RepoCommand::Status { name: Some(name) } => write_report(&registry::named(target, &name)?),
+        RepoCommand::Status { name: None } => write_report(&registry::repositories(target)?),
+        RepoCommand::Purge { force: false, .. } => {
+            Err(io::Error::other("repo purge requires --force").into())
+        }
+        RepoCommand::Remove { name } => {
+            let root = registry::remove(target, &name, &registry::host()?, Removal::Unregister)?;
+            write_report(&serde_json::json!({ "name": name, "root": root }))
+        }
+        RepoCommand::Purge { name, force: true } => {
+            let action = Removal::Purge;
+            let root = registry::remove(target, &name, &registry::host()?, action)?;
+            write_report(&serde_json::json!({ "name": name, "root": root }))
+        }
     }
 }
 
@@ -491,7 +665,8 @@ struct SearchFlags {
     /// Alias for --format json.
     #[arg(long)]
     json: bool,
-    #[arg(long, hide = true)]
+    /// Search project, all registered repositories, or comma-separated repository names.
+    #[arg(long)]
     scope: Option<String>,
     #[arg(long, hide = true)]
     since: Option<String>,
@@ -519,7 +694,6 @@ impl SearchFlags {
     /// Legacy flags parse so they fail with the same message as the MCP option.
     fn reject_unsupported(&self) -> Result<(), retrieval::SearchFailure> {
         [
-            ("scope", self.scope.is_some()),
             ("since", self.since.is_some()),
             ("include_skeleton", self.include_skeleton),
         ]
@@ -528,7 +702,7 @@ impl SearchFlags {
         .map_or(Ok(()), |(name, _)| Err(retrieval::reject_option(name)))
     }
 
-    fn into_options(self, now: i64) -> Result<retrieval::SearchOptions, retrieval::SearchFailure> {
+    fn into_options(self, now: i64) -> Result<retrieval::SearchOptions, Box<dyn Error>> {
         let changed_since = self
             .changed_since
             .map(|since| timestamp::parse_since(&since, now))
@@ -543,6 +717,7 @@ impl SearchFlags {
             explain: self.explain,
             include_summary: self.include_summary,
             changed_since,
+            scope: retrieval_scope::Scope::parse(self.scope.as_deref())?,
         })
     }
 }
@@ -637,6 +812,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         Command::Index {
             path,
+            repo,
             dry_run,
             db,
             postgres,
@@ -648,17 +824,20 @@ fn run() -> Result<(), Box<dyn Error>> {
                 let tokenizer = tokenizer.load()?;
                 return write_report(&index_input::preview(&path, &tokenizer, max_tokens)?);
             }
+            let path = repository_path(path, repo.as_deref(), db.as_deref(), postgres)?;
             write_index(path, db, postgres, replace_model, tokenizer)
         }
         #[cfg(feature = "inference")]
         Command::Update {
             path,
+            repo,
             files,
             commit,
             store,
             model_dir,
             max_tokens,
         } => {
+            let path = repository_path(path, repo.as_deref(), store.db.as_deref(), store.postgres)?;
             let location = store.locate(&path)?;
             let request = index_input::UpdateRequest {
                 files,
@@ -669,7 +848,13 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         #[cfg(not(feature = "inference"))]
         Command::Update { .. } => Err(embedding_unavailable()),
-        Command::Status { path, store, json } => {
+        Command::Status {
+            path,
+            repo,
+            store,
+            json,
+        } => {
+            let path = repository_path(path, repo.as_deref(), store.db.as_deref(), store.postgres)?;
             let report = health::status(&store.locate(&path)?)?;
             if json {
                 write_report(&report)
@@ -677,6 +862,11 @@ fn run() -> Result<(), Box<dyn Error>> {
                 write_text(&report.text())
             }
         }
+        Command::Repo {
+            command,
+            db,
+            postgres,
+        } => with_store(db.as_deref(), postgres, |target| run_repo(target, command)),
         Command::Check {
             path,
             store,
@@ -729,6 +919,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             path,
             store,
             all_roots,
+            include_unregistered,
+            include_other_hosts,
             dry_run,
             json,
         } => {
@@ -744,10 +936,12 @@ fn run() -> Result<(), Box<dyn Error>> {
             } else {
                 storage::Target::Sqlite(&db)
             };
-            let scope = if all_roots {
-                storage::PruneScope::AllRoots
-            } else {
-                storage::PruneScope::Root(&key)
+            let host = storage::registry::host()?;
+            let scope = storage::PruneScope {
+                root: (!all_roots).then_some(key.as_str()),
+                host: &host,
+                include_unregistered,
+                include_other_hosts,
             };
             let report = storage::prune(target, scope, dry_run, root_presence)?;
             if json {
@@ -781,45 +975,67 @@ fn run() -> Result<(), Box<dyn Error>> {
             query,
             options,
             scope,
+        } => run_search(query, options, scope),
+        #[cfg(feature = "inference")]
+        Command::SearchChanged {
+            query,
+            options,
+            scope,
+        } => {
+            if options.changed_since.is_none() {
+                return Err(retrieval::SearchFailure::InvalidQuery(
+                    "search-changed requires --changed-since",
+                )
+                .into());
+            }
+            run_search(query, options, scope)
+        }
+        #[cfg(feature = "inference")]
+        Command::BatchSearch {
+            queries,
+            options,
+            scope,
         } => {
             options.reject_unsupported()?;
             let format = options.format();
             let options = options.into_options(timestamp::now_ms())?;
-            let Some(query) = query else {
-                let since = options
-                    .changed_since
-                    .ok_or(retrieval::SearchFailure::InvalidQuery(
-                        "search needs a query unless --changed-since lists changed files",
-                    ))?;
-                options.validate()?;
-                let scope = retrieval::SearchScope::from(scope).resolve()?;
-                let report = health::changed(
-                    scope.location(),
-                    since,
-                    options.limit as usize,
-                    options.include_summary,
-                )?;
-                return match format {
-                    OutputFormat::Json => write_report(&report),
-                    OutputFormat::Pretty | OutputFormat::Compact => write_text(&report.text()),
-                };
-            };
-            retrieval::validate_query(&query)?;
-            let filter = options.validate()?;
+            options.validate()?;
+            retrieval::validate_queries(&queries)?;
             let scope = retrieval::SearchScope::from(scope).resolve()?;
+            let roots = scope.roots(&options)?;
             let session = retrieval::SearchSession::open(&scope)?;
-            let report = session.search(&scope, &query, &options)?;
-            if report.hits.is_empty() {
-                eprintln!("cidx: {}", report.empty_reason(&filter));
-            }
+            let results = session.search_batch(&scope, &roots, &queries, &options)?;
             match format {
-                OutputFormat::Json => write_report(&report),
-                OutputFormat::Pretty => write_text(&report.pretty()),
-                OutputFormat::Compact => write_text(&report.compact()),
+                OutputFormat::Json => write_report(&serde_json::json!({ "results": results })),
+                OutputFormat::Pretty | OutputFormat::Compact => {
+                    for result in results {
+                        write_text(&format!("{}\n", result.query))?;
+                        write_search_text(format, &result.report)?;
+                    }
+                    Ok(())
+                }
             }
         }
         #[cfg(feature = "inference")]
         Command::Mcp { scope } => mcp::serve(scope.into()),
+        Command::Xref {
+            symbol,
+            format,
+            limit,
+            store,
+        } => with_store(store.db.as_deref(), store.postgres, |target| {
+            write_text(&cross_repo::xref(
+                target,
+                &symbol,
+                limit,
+                matches!(format, XrefFormat::Json),
+            )?)
+        }),
+        Command::CrossRepo { limit, store } => {
+            with_store(store.db.as_deref(), store.postgres, |target| {
+                write_report(&cross_repo::report(target, limit)?)
+            })
+        }
         Command::Graph {
             format,
             limit,
@@ -944,6 +1160,53 @@ fn run() -> Result<(), Box<dyn Error>> {
                 &graph, &file, direction, depth, limit,
             )?)
         }
+    }
+}
+
+#[cfg(feature = "inference")]
+fn run_search(
+    query: Option<String>,
+    flags: SearchFlags,
+    scope: SearchArgs,
+) -> Result<(), Box<dyn Error>> {
+    flags.reject_unsupported()?;
+    let format = flags.format();
+    let options = flags.into_options(timestamp::now_ms())?;
+    let filter = options.validate()?;
+    if let Some(query) = &query {
+        retrieval::validate_query(query)?;
+    } else if options.changed_since.is_none() {
+        return Err(retrieval::SearchFailure::InvalidQuery(
+            "search needs a query unless --changed-since lists changed files",
+        )
+        .into());
+    }
+    let scope = retrieval::SearchScope::from(scope).resolve()?;
+    let roots = scope.roots(&options)?;
+    let Some(query) = query else {
+        let report = scope.changed(&roots, &options)?;
+        return match format {
+            OutputFormat::Json => write_report(&report),
+            OutputFormat::Pretty | OutputFormat::Compact => write_text(&report.text()),
+        };
+    };
+    let session = retrieval::SearchSession::open(&scope)?;
+    let report = session.search_roots(&scope, &roots, &query, &options)?;
+    if report.hits.is_empty() {
+        eprintln!("cidx: {}", report.empty_reason(&filter));
+    }
+    write_search_text(format, &report)
+}
+
+#[cfg(feature = "inference")]
+fn write_search_text(
+    format: OutputFormat,
+    report: &retrieval::SearchReport,
+) -> Result<(), Box<dyn Error>> {
+    match format {
+        OutputFormat::Json => write_report(report),
+        OutputFormat::Pretty => write_text(&report.pretty()),
+        OutputFormat::Compact => write_text(&report.compact()),
     }
 }
 

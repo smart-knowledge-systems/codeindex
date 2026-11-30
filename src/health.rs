@@ -91,6 +91,8 @@ impl WorkingTree {
 #[derive(Serialize)]
 pub(crate) struct StatusReport {
     pub(crate) root: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) repo: Option<String>,
     pub(crate) backend: &'static str,
     /// The stored schema version, absent when no index exists.
     pub(crate) schema_version: Option<i32>,
@@ -115,13 +117,18 @@ pub(crate) fn status(location: &Location) -> Result<StatusReport, Box<dyn Error>
     let state = storage::read_state(location.target(), &location.key)?;
     let head = commits::head_pinned(&location.root)?;
     let live = LiveTree::walk(&location.root)?;
-    Ok(assess(
+    let mut report = assess(
         &location.key,
         location.target().backend(),
         state.as_ref(),
         head,
         &live,
-    ))
+    );
+    report.repo = storage::registry::repositories(location.target())?
+        .into_iter()
+        .find(|entry| entry.repository.root == location.key)
+        .map(|entry| entry.repository.name);
+    Ok(report)
 }
 
 fn working_tree(
@@ -165,6 +172,10 @@ pub(crate) fn assess(
         (None, _, _) => (
             Condition::NotIndexed,
             "no snapshot for this directory. Run cidx index".to_owned(),
+        ),
+        (Some(snapshot), _, _) if !snapshot.vectors => (
+            Condition::ReindexRequired,
+            "embeddings were redacted from the snapshot. Run cidx index".to_owned(),
         ),
         (Some(snapshot), _, _) if !snapshot.lexical => (
             Condition::ReindexRequired,
@@ -230,6 +241,7 @@ pub(crate) fn assess(
     };
     StatusReport {
         root: root.to_owned(),
+        repo: None,
         backend,
         schema_version: state.map(|state| state.schema_version),
         current_schema_version: SCHEMA_VERSION,
@@ -256,7 +268,11 @@ pub(crate) fn assess(
 impl StatusReport {
     pub(crate) fn text(&self) -> String {
         let mut output = String::new();
-        let _ = writeln!(output, "Repository: {}", self.root);
+        let _ = writeln!(
+            output,
+            "Repository: {}",
+            self.repo.as_deref().unwrap_or(&self.root)
+        );
         let schema = self.schema_version.map_or_else(
             || "no index".to_owned(),
             |version| format!("schema {version}"),
@@ -646,12 +662,21 @@ pub(crate) fn health(location: &Location) -> HealthReport {
 #[derive(Serialize)]
 pub(crate) struct ChangedFile {
     pub(crate) path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) repo: Option<String>,
+    pub(crate) in_project: bool,
+    #[cfg(feature = "inference")]
+    #[serde(skip)]
+    pub(crate) at: i64,
     pub(crate) indexed_at: String,
 }
 
 #[cfg(any(feature = "inference", test))]
 #[derive(Serialize)]
 pub(crate) struct ChangedReport {
+    #[cfg(feature = "inference")]
+    #[serde(skip)]
+    pub(crate) identity: Option<StoredIdentity>,
     pub(crate) since: String,
     pub(crate) files: Vec<ChangedFile>,
     pub(crate) truncated: bool,
@@ -665,7 +690,13 @@ impl ChangedReport {
     pub(crate) fn text(&self) -> String {
         let mut output = String::new();
         for file in &self.files {
-            let _ = writeln!(output, "{}  {}", file.path, file.indexed_at);
+            let repo = file
+                .repo
+                .as_ref()
+                .filter(|_| !file.in_project)
+                .map(|repo| format!("{repo}:"))
+                .unwrap_or_default();
+            let _ = writeln!(output, "{repo}{}  {}", file.path, file.indexed_at);
         }
         for (directory, summary) in self.summaries.iter().flatten() {
             let _ = writeln!(output, "[summary] {directory}: {summary}");
@@ -681,14 +712,15 @@ impl ChangedReport {
 /// Files whose current content was first indexed at or after `since`, newest first, read
 /// without a model.
 pub(crate) fn changed(
-    location: &Location,
+    target: storage::Target<'_>,
+    root: &str,
     since: i64,
     limit: usize,
     include_summary: bool,
 ) -> Result<ChangedReport, Box<dyn Error>> {
     use crate::retrieval::SearchFailure;
 
-    let snapshot = storage::read_state(location.target(), &location.key)?
+    let snapshot = storage::read_state(target, root)?
         .and_then(|state| state.snapshot)
         .ok_or(SearchFailure::MissingSnapshot)?;
     if snapshot.coverage.is_none() {
@@ -704,7 +736,7 @@ pub(crate) fn changed(
     let truncated = files.len() > limit;
     files.truncate(limit);
     let summaries = if include_summary {
-        let stored = storage::read_summaries(location.target(), &location.key)?;
+        let stored = storage::read_summaries(target, root)?;
         // The two reads must describe the same snapshot write.
         if stored.generation != snapshot.generation {
             return Err(SearchFailure::SnapshotChanged.into());
@@ -724,11 +756,17 @@ pub(crate) fn changed(
         None
     };
     Ok(ChangedReport {
+        #[cfg(feature = "inference")]
+        identity: Some(snapshot.identity),
         since: timestamp::format_iso(since),
         files: files
             .into_iter()
             .map(|(path, at)| ChangedFile {
                 path,
+                repo: None,
+                in_project: true,
+                #[cfg(feature = "inference")]
+                at,
                 indexed_at: timestamp::format_iso(at),
             })
             .collect(),
@@ -888,6 +926,7 @@ mod tests {
                     dimensions: 2,
                 },
                 lexical: true,
+                vectors: true,
                 graph: true,
                 edges: Default::default(),
                 summaries: true,
@@ -1081,11 +1120,11 @@ mod tests {
             &write,
         )
         .unwrap();
-        let all = changed(&location, 1_000, 10, false).unwrap();
+        let all = changed(location.target(), &location.key, 1_000, 10, false).unwrap();
         assert_eq!(all.files.len(), 2);
         assert!(all.summaries.is_none());
         assert_eq!(all.since, "1970-01-01T00:00:01.000Z");
-        let limited = changed(&location, 0, 1, true).unwrap();
+        let limited = changed(location.target(), &location.key, 0, 1, true).unwrap();
         assert!(limited.truncated);
         assert_eq!(limited.files[0].path, "old.rs");
         let summaries = limited.summaries.as_ref().unwrap();
@@ -1095,7 +1134,7 @@ mod tests {
             "only the listed files' directories"
         );
         assert!(
-            changed(&location, 1_001, 10, false)
+            changed(location.target(), &location.key, 1_001, 10, false)
                 .unwrap()
                 .files
                 .is_empty()

@@ -398,6 +398,9 @@ pub(crate) fn check_update(
     let state = storage::read_state(location.target(), &location.key)?
         .and_then(|state| state.snapshot)
         .ok_or(SearchFailure::MissingSnapshot)?;
+    if !state.vectors {
+        return Err(SearchFailure::VectorsRedacted.into());
+    }
     if !state.lexical {
         return Err(SearchFailure::ReindexRequired.into());
     }
@@ -436,6 +439,9 @@ pub(crate) fn update(
         .and_then(|state| state.snapshot)
         .ok_or(SearchFailure::MissingSnapshot)?;
     identity.require_stored(&state.identity)?;
+    if !state.vectors {
+        return Err(SearchFailure::VectorsRedacted.into());
+    }
     if !state.lexical {
         return Err(SearchFailure::ReindexRequired.into());
     }
@@ -764,7 +770,9 @@ mod tests {
         rusqlite::Connection::open(db)
             .unwrap()
             .execute_batch(
-                "DROP TABLE directories;
+                "DROP TABLE repository_registry;
+                 ALTER TABLE repositories DROP COLUMN vectors;
+                 DROP TABLE directories;
                  ALTER TABLE repositories DROP COLUMN summaries;
                  PRAGMA user_version = 5;",
             )

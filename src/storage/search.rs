@@ -533,6 +533,15 @@ pub(crate) fn read_sqlite<T>(
             )
             .optional()?
             .ok_or(SearchFailure::MissingSnapshot)?;
+    if version >= 7
+        && !transaction.query_row(
+            "SELECT vectors FROM repositories WHERE root = ?1",
+            [root],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Err(SearchFailure::VectorsRedacted.into());
+    }
     require_snapshot(identity, (&backend, &fingerprint, width), lexical)?;
     let mut reader = SqliteReader {
         transaction,
@@ -1561,6 +1570,7 @@ mod tests {
         );
         crate::storage::shared_checks::check_graph_writes(target);
         crate::storage::shared_checks::check_summary_writes(target);
+        crate::storage::registry::tests::check_registry(target);
         crate::storage::shared_checks::check_prune(target, || {
             let mut client = super::super::connect_postgres(&connection).unwrap();
             client

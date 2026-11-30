@@ -290,6 +290,45 @@ fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
 }
 
 #[test]
+fn cross_repository_references_use_registered_declarations_and_preserve_provenance() {
+    let fixture = Fixture::new(true);
+    let (_other, target) = repository(&[("lib.rs", "pub fn save() {}\n")]);
+    let target = target.to_str().unwrap();
+    let db = fixture.db.to_str().unwrap();
+    for (root, name) in [
+        (fixture.root.to_str().unwrap(), "client"),
+        (target, "library"),
+    ] {
+        json(&cidx(&["repo", "add", root, "--db", db, "--name", name]));
+    }
+    let connection = rusqlite::Connection::open(&fixture.db).unwrap();
+    connection.execute(
+        "INSERT INTO repositories (root, backend, fingerprint, dimensions) VALUES (?1, 'fixture', 'one', 2)",
+        [target],
+    ).unwrap();
+    connection
+        .execute(
+            "INSERT INTO embeddings (root, kind, key, ordinal, title, symbol, embedding)
+         VALUES (?1, 'chunk', 'lib.rs', 0, 'save', 'save', x'0000803f00000000')",
+            [target],
+        )
+        .unwrap();
+    let report = json(&cidx(&["cross-repo", "--db", db]));
+    assert_eq!(report["total"], 1);
+    let edge = &report["edges"][0];
+    assert_eq!(edge["source_file"], "src/cli.rs", "{edge}");
+    assert_eq!(edge["target_repo"], "library");
+    assert_eq!(edge["target_file"], "lib.rs");
+    assert_eq!(edge["provenance"], "cross_repo");
+    let report = json(&cidx(&[
+        "xref", "save", "--db", db, "--format", "json", "--limit", "1",
+    ]));
+    assert_eq!(report["total"], 2);
+    assert_eq!(report["truncated"], true);
+    assert_eq!(report["matches"][0]["match_type"], "definition");
+}
+
+#[test]
 fn answers_graph_questions_within_a_budget() {
     let fixture = Fixture::new(true);
 

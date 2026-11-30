@@ -219,7 +219,7 @@ fn reports_status_and_fails_checks_until_the_index_is_current() {
 
     let health = json(&fixture.run("health", &[]));
     assert_eq!(health["connection_ok"], true);
-    assert_eq!(health["schema_version"], 6);
+    assert_eq!(health["schema_version"], 7);
     assert_eq!(health["files"], 2);
 
     // A partial snapshot fails coverage even when the working tree matches it.
@@ -238,6 +238,67 @@ fn reports_status_and_fails_checks_until_the_index_is_current() {
             .unwrap()
             .contains("2 of 261")
     );
+}
+
+#[cfg(feature = "inference")]
+#[test]
+fn changed_search_merges_registered_roots_with_a_global_result_limit() {
+    let fixture = Fixture::new();
+    let other = Fixture::new();
+    fixture.store(&[("a.rs", "fn a() {}\n")], "rules");
+    let db = fixture.db.to_str().unwrap();
+    let project = fixture.repository.to_str().unwrap();
+    let remote = other.repository.to_str().unwrap();
+    for (path, name) in [(project, "first"), (remote, "second")] {
+        assert!(
+            cidx(&["repo", "add", path, "--db", db, "--name", name])
+                .status
+                .success()
+        );
+    }
+    let conn = rusqlite::Connection::open(&fixture.db).unwrap();
+    conn.execute(
+        "INSERT INTO repositories (root, backend, fingerprint, dimensions, rules_sha256)
+         VALUES (?1, 'fixture', 'one', 2, 'rules')",
+        [remote],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO files (root, path, sha256, chunks, indexed_at)
+         VALUES (?1, 'a.rs', 'file', 1, 2000)",
+        [remote],
+    )
+    .unwrap();
+    let changed = |scope, limit| {
+        cidx(&[
+            "search-changed",
+            "--path",
+            project,
+            "--db",
+            db,
+            "--scope",
+            scope,
+            "--changed-since",
+            "1970-01-01",
+            "--limit",
+            limit,
+        ])
+    };
+    let limited = json(&changed("all", "1"));
+    assert_eq!(limited["files"][0]["repo"], "second", "{limited}");
+    assert_eq!(limited["files"][0]["in_project"], false);
+    assert_eq!(limited["truncated"], true);
+    let named = json(&changed("first", "10"));
+    assert_eq!(named["files"][0]["repo"], "first", "{named}");
+    assert_eq!(named["files"][0]["in_project"], true);
+    conn.execute(
+        "UPDATE repositories SET fingerprint = 'mixed' WHERE root = ?1",
+        [remote],
+    )
+    .unwrap();
+    let refused = changed("first,second", "10");
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("different embedding models"));
 }
 
 #[test]
@@ -260,15 +321,30 @@ fn prunes_only_the_selected_root_unless_all_roots_are_named() {
     let own = json(&fixture.run("prune", &["--dry-run", "--json"]));
     assert_eq!(own["roots"], serde_json::json!([]), "{own}");
 
-    let planned = json(&fixture.run("prune", &["--all-roots", "--dry-run", "--json"]));
+    let planned = json(&fixture.run(
+        "prune",
+        &[
+            "--all-roots",
+            "--include-unregistered",
+            "--dry-run",
+            "--json",
+        ],
+    ));
     assert_eq!(planned["dry_run"], true);
     assert_eq!(planned["roots"], serde_json::json!([gone]));
     assert_eq!(planned["unreachable"], serde_json::json!([unmounted]));
 
     let db = fixture.db.to_str().unwrap();
-    let named = json(&cidx(&["prune", gone, "--db", db, "--json"]));
+    let named = json(&cidx(&[
+        "prune",
+        gone,
+        "--db",
+        db,
+        "--include-unregistered",
+        "--json",
+    ]));
     assert_eq!(named["roots"], serde_json::json!([gone]), "{named}");
-    let clean = fixture.run("prune", &["--all-roots"]);
+    let clean = fixture.run("prune", &["--all-roots", "--include-unregistered"]);
     let text = String::from_utf8_lossy(&clean.stdout);
     assert!(text.starts_with("Nothing to prune.\n"), "{text}");
     assert!(text.contains(unmounted), "{text}");

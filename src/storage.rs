@@ -4,6 +4,8 @@ mod search;
 pub(crate) use search::{CandidateQuery, SnapshotReader};
 #[cfg(feature = "inference")]
 pub(crate) use search::{read_postgres, read_sqlite};
+pub(crate) mod cross_repo;
+pub(crate) mod registry;
 mod state;
 pub(crate) use state::{
     IndexState, SnapshotState, StoredCoverage, StoredFile, StoredIdentity, read_state,
@@ -34,7 +36,7 @@ use postgres::{Client, Config, NoTls};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::Serialize;
 
-pub(crate) const SCHEMA_VERSION: i32 = 6;
+pub(crate) const SCHEMA_VERSION: i32 = 7;
 const SQLITE_APPLICATION_ID: i32 = i32::from_be_bytes(*b"CIRS");
 const POSTGRES_FORMAT_ID: &str = "cidx-rust";
 const POSTGRES_MIGRATION_LOCK: i64 = i64::from_be_bytes(*b"CIDXRUST");
@@ -54,6 +56,12 @@ const POSTGRES_FILE_STATE_MIGRATION: &str = include_str!("../migrations/0004_fil
 const POSTGRES_GRAPH_MIGRATION: &str = include_str!("../migrations/0005_graph.pg.sql");
 const POSTGRES_SUMMARIES_MIGRATION: &str =
     include_str!("../migrations/0006_directory_summaries.pg.sql");
+
+const SQLITE_REGISTRY_MIGRATION: &str =
+    include_str!("../migrations/0007_repository_registry.sqlite.sql");
+
+const POSTGRES_REGISTRY_MIGRATION: &str =
+    include_str!("../migrations/0007_repository_registry.pg.sql");
 
 #[derive(Serialize)]
 pub(super) struct InitReport {
@@ -482,6 +490,7 @@ fn migrate_sqlite(transaction: &Connection) -> Result<(), Box<dyn Error>> {
             SQLITE_FILE_STATE_MIGRATION,
             SQLITE_GRAPH_MIGRATION,
             SQLITE_SUMMARIES_MIGRATION,
+            SQLITE_REGISTRY_MIGRATION,
         ],
         SqliteState::Owned(1) => &[
             SQLITE_EMBEDDINGS_MIGRATION,
@@ -489,20 +498,28 @@ fn migrate_sqlite(transaction: &Connection) -> Result<(), Box<dyn Error>> {
             SQLITE_FILE_STATE_MIGRATION,
             SQLITE_GRAPH_MIGRATION,
             SQLITE_SUMMARIES_MIGRATION,
+            SQLITE_REGISTRY_MIGRATION,
         ],
         SqliteState::Owned(2) => &[
             SQLITE_LEXICAL_MIGRATION,
             SQLITE_FILE_STATE_MIGRATION,
             SQLITE_GRAPH_MIGRATION,
             SQLITE_SUMMARIES_MIGRATION,
+            SQLITE_REGISTRY_MIGRATION,
         ],
         SqliteState::Owned(3) => &[
             SQLITE_FILE_STATE_MIGRATION,
             SQLITE_GRAPH_MIGRATION,
             SQLITE_SUMMARIES_MIGRATION,
+            SQLITE_REGISTRY_MIGRATION,
         ],
-        SqliteState::Owned(4) => &[SQLITE_GRAPH_MIGRATION, SQLITE_SUMMARIES_MIGRATION],
-        SqliteState::Owned(5) => &[SQLITE_SUMMARIES_MIGRATION],
+        SqliteState::Owned(4) => &[
+            SQLITE_GRAPH_MIGRATION,
+            SQLITE_SUMMARIES_MIGRATION,
+            SQLITE_REGISTRY_MIGRATION,
+        ],
+        SqliteState::Owned(5) => &[SQLITE_SUMMARIES_MIGRATION, SQLITE_REGISTRY_MIGRATION],
+        SqliteState::Owned(6) => &[SQLITE_REGISTRY_MIGRATION],
         SqliteState::Owned(version) => {
             check_version("SQLite", version)?;
             &[]
@@ -521,7 +538,7 @@ fn migrate_sqlite(transaction: &Connection) -> Result<(), Box<dyn Error>> {
         .prepare(
             "SELECT r.backend, r.fingerprint, r.dimensions, r.lexical, r.revision, r.rules,
                     r.rules_sha256, r.eligible_files, r.indexed_files, r.indexed_at, r.updated_at,
-                    r.generation, r.max_tokens, r.chunker_version, r.graph, r.summaries,
+                    r.generation, r.max_tokens, r.chunker_version, r.graph, r.summaries, r.vectors,
                     e.kind, e.key, e.ordinal, e.title, e.start_line, e.end_line, e.symbol,
                     e.content, e.committed_at, e.embedding, t.names, t.body, t.scope,
                     f.path, f.sha256, f.chunks, f.indexed_at, f.revision, f.graph_rank,
@@ -531,7 +548,9 @@ fn migrate_sqlite(transaction: &Connection) -> Result<(), Box<dyn Error>> {
              JOIN embedding_terms t ON (t.root, t.kind, t.key, t.ordinal)
                  = (e.root, e.kind, e.key, e.ordinal)
              JOIN files f ON f.root = r.root JOIN edges g ON g.root = r.root
-             JOIN directories d ON d.root = r.root LIMIT 0",
+             JOIN directories d ON d.root = r.root
+             JOIN repository_registry rr ON rr.root = r.root
+             WHERE rr.name IS NOT NULL AND rr.host IS NOT NULL AND rr.added_at IS NOT NULL LIMIT 0",
         )
         .map_err(|_| io::Error::other("incomplete SQLite snapshot schema"))?;
     Ok(())
@@ -618,23 +637,31 @@ fn migrate_postgres(client: &mut Client) -> Result<(), Box<dyn Error>> {
             ("file state", POSTGRES_FILE_STATE_MIGRATION),
             ("graph", POSTGRES_GRAPH_MIGRATION),
             ("directory summaries", POSTGRES_SUMMARIES_MIGRATION),
+            ("repository registry", POSTGRES_REGISTRY_MIGRATION),
         ],
         2 => &[
             ("keyword search", POSTGRES_LEXICAL_MIGRATION),
             ("file state", POSTGRES_FILE_STATE_MIGRATION),
             ("graph", POSTGRES_GRAPH_MIGRATION),
             ("directory summaries", POSTGRES_SUMMARIES_MIGRATION),
+            ("repository registry", POSTGRES_REGISTRY_MIGRATION),
         ],
         3 => &[
             ("file state", POSTGRES_FILE_STATE_MIGRATION),
             ("graph", POSTGRES_GRAPH_MIGRATION),
             ("directory summaries", POSTGRES_SUMMARIES_MIGRATION),
+            ("repository registry", POSTGRES_REGISTRY_MIGRATION),
         ],
         4 => &[
             ("graph", POSTGRES_GRAPH_MIGRATION),
             ("directory summaries", POSTGRES_SUMMARIES_MIGRATION),
+            ("repository registry", POSTGRES_REGISTRY_MIGRATION),
         ],
-        5 => &[("directory summaries", POSTGRES_SUMMARIES_MIGRATION)],
+        5 => &[
+            ("directory summaries", POSTGRES_SUMMARIES_MIGRATION),
+            ("repository registry", POSTGRES_REGISTRY_MIGRATION),
+        ],
+        6 => &[("repository registry", POSTGRES_REGISTRY_MIGRATION)],
         version => {
             check_version("PostgreSQL", version)?;
             &[]
@@ -663,7 +690,9 @@ fn migrate_postgres(client: &mut Client) -> Result<(), Box<dyn Error>> {
              FROM cidx_rust.repositories r JOIN cidx_rust.embeddings e ON e.root = r.root
              JOIN cidx_rust.files f ON f.root = r.root
              JOIN cidx_rust.edges g ON g.root = r.root
-             JOIN cidx_rust.directories d ON d.root = r.root LIMIT 0",
+             JOIN cidx_rust.directories d ON d.root = r.root
+             JOIN cidx_rust.repository_registry rr ON rr.root = r.root
+             WHERE rr.name IS NOT NULL AND rr.host IS NOT NULL AND rr.added_at IS NOT NULL LIMIT 0",
         )
         .map_err(|_| io::Error::other("incomplete PostgreSQL snapshot schema"))?;
     transaction.commit()?;
@@ -823,6 +852,14 @@ pub(super) fn write_sqlite(
     let mut connection = open_sqlite(path)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     migrate_sqlite(&transaction)?;
+    let owner: Option<String> = transaction
+        .query_row(
+            "SELECT host FROM repository_registry WHERE root = ?1",
+            [root],
+            |row| row.get(0),
+        )
+        .optional()?;
+    registry::require_owner(owner.as_deref())?;
     if write.full {
         transaction.execute(
             &format!(
@@ -831,6 +868,22 @@ pub(super) fn write_sqlite(
                 policy.repository_conflict()
             ),
             rusqlite::params![root, identity.backend, identity.fingerprint, dimensions],
+        )?;
+    }
+    let vectors: Option<bool> = transaction
+        .query_row(
+            "SELECT vectors FROM repositories WHERE root = ?1",
+            [root],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if vectors == Some(false) && !write.full {
+        return Err(crate::retrieval::SearchFailure::VectorsRedacted.into());
+    }
+    if write.full {
+        transaction.execute(
+            "UPDATE repositories SET vectors = 1 WHERE root = ?1",
+            [root],
         )?;
     }
     let stored: Option<(String, String, i32, bool, bool, i64)> = transaction
@@ -1015,6 +1068,11 @@ pub(super) fn write_postgres(
     migrate_postgres(&mut client)?;
     let mut transaction = client.transaction()?;
     transaction.batch_execute("SET LOCAL search_path = pg_catalog")?;
+    let owner = transaction.query_opt(
+        "SELECT host FROM cidx_rust.repository_registry WHERE root = $1 FOR SHARE",
+        &[&root],
+    )?;
+    registry::require_owner(owner.as_ref().map(|row| row.get(0)))?;
     if write.full {
         transaction.execute(
             &format!(
@@ -2157,19 +2215,52 @@ pub(crate) mod shared_checks {
             )
         };
 
-        let own = prune(target, PruneScope::Root("/present"), false, presence).unwrap();
+        let own = prune(
+            target,
+            PruneScope {
+                root: Some("/present"),
+                host: "fixture",
+                include_unregistered: true,
+                include_other_hosts: false,
+            },
+            false,
+            presence,
+        )
+        .unwrap();
         assert_eq!(counts(&own), (vec![], vec![], 1, 0));
         assert!(snapshot("/gone").is_some());
         let present = snapshot("/present").unwrap();
         assert_eq!((present.chunks, present.files.len()), (1, 1));
 
-        let planned = prune(target, PruneScope::AllRoots, true, presence).unwrap();
+        let planned = prune(
+            target,
+            PruneScope {
+                root: None,
+                host: "fixture",
+                include_unregistered: true,
+                include_other_hosts: false,
+            },
+            true,
+            presence,
+        )
+        .unwrap();
         assert_eq!(
             counts(&planned),
             (vec!["/gone".into()], vec!["/offline".into()], 2, 2)
         );
         assert!(snapshot("/gone").is_some());
-        let pruned = prune(target, PruneScope::AllRoots, false, presence).unwrap();
+        let pruned = prune(
+            target,
+            PruneScope {
+                root: None,
+                host: "fixture",
+                include_unregistered: true,
+                include_other_hosts: false,
+            },
+            false,
+            presence,
+        )
+        .unwrap();
         assert_eq!(counts(&pruned), counts(&planned));
         assert_eq!(pruned.keyword_rows, planned.keyword_rows);
         assert!(snapshot("/gone").is_none());
@@ -2180,9 +2271,19 @@ pub(crate) mod shared_checks {
         assert!(read_summaries(target, "/offline").is_ok());
         assert!(snapshot("/offline").is_some());
         assert!(
-            prune(target, PruneScope::AllRoots, false, presence)
-                .unwrap()
-                .is_clean()
+            prune(
+                target,
+                PruneScope {
+                    root: None,
+                    host: "fixture",
+                    include_unregistered: true,
+                    include_other_hosts: false
+                },
+                false,
+                presence
+            )
+            .unwrap()
+            .is_clean()
         );
     }
 }
