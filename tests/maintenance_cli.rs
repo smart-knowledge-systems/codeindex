@@ -202,7 +202,7 @@ fn reports_status_and_fails_checks_until_the_index_is_current() {
 
     let health = json(&fixture.run("health", &[]));
     assert_eq!(health["connection_ok"], true);
-    assert_eq!(health["schema_version"], 4);
+    assert_eq!(health["schema_version"], 5);
     assert_eq!(health["files"], 2);
 
     // A partial snapshot fails coverage even when the working tree matches it.

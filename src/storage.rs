@@ -26,7 +26,7 @@ use postgres::{Client, Config, NoTls};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::Serialize;
 
-pub(crate) const SCHEMA_VERSION: i32 = 4;
+pub(crate) const SCHEMA_VERSION: i32 = 5;
 const SQLITE_APPLICATION_ID: i32 = i32::from_be_bytes(*b"CIRS");
 const POSTGRES_FORMAT_ID: &str = "cidx-rust";
 const POSTGRES_MIGRATION_LOCK: i64 = i64::from_be_bytes(*b"CIDXRUST");
@@ -36,10 +36,12 @@ const SQLITE_METADATA_MIGRATION: &str =
 const SQLITE_EMBEDDINGS_MIGRATION: &str = include_str!("../migrations/0002_embeddings.sqlite.sql");
 const SQLITE_LEXICAL_MIGRATION: &str = include_str!("../migrations/0003_lexical.sqlite.sql");
 const SQLITE_FILE_STATE_MIGRATION: &str = include_str!("../migrations/0004_file_state.sqlite.sql");
+const SQLITE_GRAPH_MIGRATION: &str = include_str!("../migrations/0005_graph.sqlite.sql");
 const POSTGRES_METADATA_MIGRATION: &str = include_str!("../migrations/0001_index_metadata.pg.sql");
 const POSTGRES_EMBEDDINGS_MIGRATION: &str = include_str!("../migrations/0002_embeddings.pg.sql");
 const POSTGRES_LEXICAL_MIGRATION: &str = include_str!("../migrations/0003_lexical.pg.sql");
 const POSTGRES_FILE_STATE_MIGRATION: &str = include_str!("../migrations/0004_file_state.pg.sql");
+const POSTGRES_GRAPH_MIGRATION: &str = include_str!("../migrations/0005_graph.pg.sql");
 
 #[derive(Serialize)]
 pub(super) struct InitReport {
@@ -402,14 +404,21 @@ fn migrate_sqlite(transaction: &Connection) -> Result<(), Box<dyn Error>> {
             SQLITE_EMBEDDINGS_MIGRATION,
             SQLITE_LEXICAL_MIGRATION,
             SQLITE_FILE_STATE_MIGRATION,
+            SQLITE_GRAPH_MIGRATION,
         ],
         SqliteState::Owned(1) => &[
             SQLITE_EMBEDDINGS_MIGRATION,
             SQLITE_LEXICAL_MIGRATION,
             SQLITE_FILE_STATE_MIGRATION,
+            SQLITE_GRAPH_MIGRATION,
         ],
-        SqliteState::Owned(2) => &[SQLITE_LEXICAL_MIGRATION, SQLITE_FILE_STATE_MIGRATION],
-        SqliteState::Owned(3) => &[SQLITE_FILE_STATE_MIGRATION],
+        SqliteState::Owned(2) => &[
+            SQLITE_LEXICAL_MIGRATION,
+            SQLITE_FILE_STATE_MIGRATION,
+            SQLITE_GRAPH_MIGRATION,
+        ],
+        SqliteState::Owned(3) => &[SQLITE_FILE_STATE_MIGRATION, SQLITE_GRAPH_MIGRATION],
+        SqliteState::Owned(4) => &[SQLITE_GRAPH_MIGRATION],
         SqliteState::Owned(version) => {
             check_version("SQLite", version)?;
             &[]
@@ -428,13 +437,15 @@ fn migrate_sqlite(transaction: &Connection) -> Result<(), Box<dyn Error>> {
         .prepare(
             "SELECT r.backend, r.fingerprint, r.dimensions, r.lexical, r.revision, r.rules,
                     r.rules_sha256, r.eligible_files, r.indexed_files, r.indexed_at, r.updated_at,
-                    e.kind, e.key, e.ordinal, e.title, e.start_line, e.end_line, e.symbol,
-                    e.content, e.committed_at, e.embedding, t.names, t.body, t.scope,
-                    f.path, f.sha256, f.chunks, f.indexed_at, f.revision
+                    r.graph, e.kind, e.key, e.ordinal, e.title, e.start_line, e.end_line,
+                    e.symbol, e.content, e.committed_at, e.embedding, t.names, t.body, t.scope,
+                    f.path, f.sha256, f.chunks, f.indexed_at, f.revision, f.graph_rank,
+                    g.from_path, g.ordinal, g.kind, g.from_symbol, g.line, g.target, g.qualifier,
+                    g.to_path, g.resolution, g.candidates
              FROM repositories r JOIN embeddings e ON e.root = r.root
              JOIN embedding_terms t ON (t.root, t.kind, t.key, t.ordinal)
                  = (e.root, e.kind, e.key, e.ordinal)
-             JOIN files f ON f.root = r.root LIMIT 0",
+             JOIN files f ON f.root = r.root JOIN edges g ON g.root = r.root LIMIT 0",
         )
         .map_err(|_| io::Error::other("incomplete SQLite snapshot schema"))?;
     Ok(())
@@ -519,12 +530,18 @@ fn migrate_postgres(client: &mut Client) -> Result<(), Box<dyn Error>> {
             ("embeddings", POSTGRES_EMBEDDINGS_MIGRATION),
             ("keyword search", POSTGRES_LEXICAL_MIGRATION),
             ("file state", POSTGRES_FILE_STATE_MIGRATION),
+            ("graph", POSTGRES_GRAPH_MIGRATION),
         ],
         2 => &[
             ("keyword search", POSTGRES_LEXICAL_MIGRATION),
             ("file state", POSTGRES_FILE_STATE_MIGRATION),
+            ("graph", POSTGRES_GRAPH_MIGRATION),
         ],
-        3 => &[("file state", POSTGRES_FILE_STATE_MIGRATION)],
+        3 => &[
+            ("file state", POSTGRES_FILE_STATE_MIGRATION),
+            ("graph", POSTGRES_GRAPH_MIGRATION),
+        ],
+        4 => &[("graph", POSTGRES_GRAPH_MIGRATION)],
         version => {
             check_version("PostgreSQL", version)?;
             &[]
@@ -544,11 +561,14 @@ fn migrate_postgres(client: &mut Client) -> Result<(), Box<dyn Error>> {
         .prepare(
             "SELECT r.backend, r.fingerprint, r.dimensions, r.lexical, r.revision, r.rules,
                     r.rules_sha256, r.eligible_files, r.indexed_files, r.indexed_at, r.updated_at,
-                    e.kind, e.key, e.ordinal, e.title, e.start_line, e.end_line, e.symbol,
-                    e.content, e.committed_at, e.terms, e.embedding,
-                    f.path, f.sha256, f.chunks, f.indexed_at, f.revision
+                    r.graph, e.kind, e.key, e.ordinal, e.title, e.start_line, e.end_line,
+                    e.symbol, e.content, e.committed_at, e.terms, e.embedding,
+                    f.path, f.sha256, f.chunks, f.indexed_at, f.revision, f.graph_rank,
+                    g.from_path, g.ordinal, g.kind, g.from_symbol, g.line, g.target, g.qualifier,
+                    g.to_path, g.resolution, g.candidates
              FROM cidx_rust.repositories r JOIN cidx_rust.embeddings e ON e.root = r.root
-             JOIN cidx_rust.files f ON f.root = r.root LIMIT 0",
+             JOIN cidx_rust.files f ON f.root = r.root
+             JOIN cidx_rust.edges g ON g.root = r.root LIMIT 0",
         )
         .map_err(|_| io::Error::other("incomplete PostgreSQL snapshot schema"))?;
     transaction.commit()?;
