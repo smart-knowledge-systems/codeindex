@@ -13,7 +13,7 @@ use std::{
 #[cfg(unix)]
 use postgres::config::Host;
 use postgres::{Client, Config, NoTls};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::Serialize;
 
 const SCHEMA_VERSION: i32 = 2;
@@ -326,6 +326,8 @@ pub(super) fn check_sqlite_model(
     identity: &IndexIdentity,
     policy: ModelPolicy,
 ) -> Result<(), Box<dyn Error>> {
+    use rusqlite::OptionalExtension;
+
     if policy == ModelPolicy::Replace {
         return Ok(());
     }
