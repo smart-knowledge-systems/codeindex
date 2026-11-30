@@ -1,4 +1,9 @@
-use std::{collections::BTreeSet, error::Error, io, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    io,
+    path::Path,
+};
 
 use gemlet::{FullEmbedder, FullTokenizer, Input};
 use serde::Serialize;
@@ -280,7 +285,46 @@ pub(crate) struct UpdateReport {
     commit_subjects_removed: usize,
     skipped_commit_subjects: usize,
     eligible_files: usize,
+    /// Eligible files that still differ from the snapshot after the update, such as edits
+    /// outside the named files.
+    unprocessed_files: usize,
     revision: Option<String>,
+}
+
+/// The coverage an update leaves, from the file digests its write stores and removes and the
+/// walked files that did not vanish before they could be embedded.
+fn account_write(
+    before: &BTreeMap<String, storage::StoredFile>,
+    stored_coverage: &storage::StoredCoverage,
+    written: &[FileState],
+    removed: &[String],
+    live: &LiveTree,
+    vanished: &BTreeSet<&str>,
+) -> Result<freshness::Accounting, Box<dyn Error>> {
+    let mut after: BTreeMap<String, String> = before
+        .iter()
+        .map(|(path, file)| (path.clone(), file.sha256.clone()))
+        .collect();
+    for path in removed {
+        after.remove(path);
+    }
+    after.extend(
+        written
+            .iter()
+            .map(|file| (file.path.clone(), file.sha256.clone())),
+    );
+    let present: BTreeMap<String, String> = live
+        .files
+        .iter()
+        .filter(|(path, _)| !vanished.contains(path.as_str()))
+        .map(|(path, sha256)| (path.clone(), sha256.clone()))
+        .collect();
+    Ok(freshness::account(
+        before,
+        usize::try_from(stored_coverage.eligible_files)?,
+        &after,
+        &present,
+    ))
 }
 
 /// The files a request names, and what the commit diff could not name.
@@ -412,11 +456,31 @@ pub(crate) fn update(
     }
     let embedded: BTreeSet<&str> = files.iter().map(|file| file.path.as_str()).collect();
     // A file can leave the tree between the hashing walk and the embedding walk.
-    let vanished = wanted
+    let vanished: BTreeSet<&str> = wanted
         .iter()
-        .filter(|path| !embedded.contains(*path) && state.files.contains_key(**path))
-        .map(|path| (*path).to_owned());
-    let removed_files: Vec<String> = plan.remove.iter().cloned().chain(vanished).collect();
+        .filter(|path| !embedded.contains(*path))
+        .copied()
+        .collect();
+    let removed_files: Vec<String> = plan
+        .remove
+        .iter()
+        .map(String::as_str)
+        .chain(
+            vanished
+                .iter()
+                .copied()
+                .filter(|path| state.files.contains_key(*path)),
+        )
+        .map(str::to_owned)
+        .collect();
+    let accounting = account_write(
+        &state.files,
+        &stored_coverage,
+        &files,
+        &removed_files,
+        &live,
+        &vanished,
+    )?;
     let chunks_embedded = rows.len();
 
     let recent = commits::recent_pinned(root, super::RECENT_COMMITS)?;
@@ -452,6 +516,7 @@ pub(crate) fn update(
         commit_subjects_removed: removed_commits.len(),
         skipped_commit_subjects,
         eligible_files: live.report.eligible_files(),
+        unprocessed_files: accounting.reach.unprocessed(),
         revision: revision.clone(),
     };
     let write_set = WriteSet {
@@ -460,7 +525,10 @@ pub(crate) fn update(
         removed_files,
         removed_commits,
         rows,
-        coverage: coverage(revision, &live.report, max_tokens),
+        coverage: Coverage {
+            eligible_files: accounting.eligible_files,
+            ..coverage(revision, &live.report, max_tokens)
+        },
         written_at,
         base_generation: Some(state.generation),
     };
@@ -473,7 +541,7 @@ mod tests {
     use std::process::Command;
 
     use super::*;
-    use crate::storage::shared_checks;
+    use crate::{health, storage::shared_checks};
 
     /// Counts tokens with the synthetic tokenizer and gives every input the same vector.
     struct FixtureModel(FullTokenizer);
@@ -525,8 +593,17 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn updates_named_files_and_commits_against_a_scratch_repository() {
+    /// A scratch repository with `a.rs` and `b.md` committed and fully indexed into a scratch
+    /// SQLite database.
+    struct Indexed {
+        scratch: tempfile::TempDir,
+        repository: std::path::PathBuf,
+        location: Location,
+        model: FixtureModel,
+        identity: IndexIdentity,
+    }
+
+    fn indexed() -> Indexed {
         let scratch = tempfile::tempdir().unwrap();
         let repository = scratch.path().join("repo");
         std::fs::create_dir(&repository).unwrap();
@@ -553,17 +630,39 @@ mod tests {
             1_000,
         )
         .unwrap();
+        Indexed {
+            scratch,
+            repository,
+            location,
+            model,
+            identity,
+        }
+    }
+
+    fn named(paths: &[&str]) -> UpdateRequest {
+        UpdateRequest {
+            files: paths.iter().map(|path| (*path).to_owned()).collect(),
+            ..UpdateRequest::default()
+        }
+    }
+
+    #[test]
+    fn updates_named_files_and_commits_against_a_scratch_repository() {
+        let Indexed {
+            scratch: _scratch,
+            repository,
+            location,
+            model,
+            identity,
+        } = indexed();
         assert_eq!(stored_files(&location), ["a.rs", "b.md"]);
 
         std::fs::write(repository.join("a.rs"), "fn changed() {}\n").unwrap();
         std::fs::write(repository.join("c.rs"), "fn c() {}\n").unwrap();
         std::fs::remove_file(repository.join("b.md")).unwrap();
-        let named = UpdateRequest {
-            files: vec!["a.rs".into(), "missing.rs".into()],
-            ..UpdateRequest::default()
-        };
+        let request = named(&["a.rs", "missing.rs"]);
         let report =
-            serde_json::to_value(update(&location, &model, &identity, &named, 2_000).unwrap())
+            serde_json::to_value(update(&location, &model, &identity, &request, 2_000).unwrap())
                 .unwrap();
         assert_eq!(report["files_embedded"], serde_json::json!(["a.rs"]));
         assert_eq!(report["unknown"], serde_json::json!(["missing.rs"]));
@@ -601,6 +700,96 @@ mod tests {
         let coverage = state.coverage.unwrap();
         assert_eq!(coverage.revision.as_deref(), Some(head.as_str()));
         assert_eq!(coverage.max_tokens, Some(64));
+    }
+
+    /// Runs the shared check policies on a fresh status, with the model check skipped.
+    fn check(location: &Location, max_stale_files: Option<usize>) -> health::CheckReport {
+        let status = health::status(location).unwrap();
+        health::evaluate(
+            &status,
+            &health::ModelCheck::Skipped("the fixture model has no stored counterpart"),
+            &health::CheckOptions { max_stale_files },
+            0,
+        )
+    }
+
+    fn outcome(report: &health::CheckReport, policy: &str) -> health::Outcome {
+        report
+            .results
+            .iter()
+            .find(|result| result.policy == policy)
+            .unwrap()
+            .outcome
+    }
+
+    #[test]
+    fn subset_updates_leave_unrelated_drift_stale_and_keep_a_coverage_gap() {
+        let Indexed {
+            scratch,
+            repository,
+            location,
+            model,
+            identity,
+        } = indexed();
+        std::fs::write(repository.join("a.rs"), "fn changed() {}\n").unwrap();
+        std::fs::write(repository.join("c.rs"), "fn c() {}\n").unwrap();
+        std::fs::write(repository.join("e.md"), "# E\n").unwrap();
+        std::fs::remove_file(repository.join("b.md")).unwrap();
+        update(&location, &model, &identity, &named(&["a.rs"]), 2_000).unwrap();
+
+        let status = health::status(&location).unwrap();
+        assert_eq!(status.state, health::Condition::Stale, "{}", status.reason);
+        let default = check(&location, None);
+        assert!(default.passed, "{}", default.text());
+        assert_eq!(outcome(&default, "coverage"), health::Outcome::Pass);
+        assert_eq!(outcome(&default, "freshness"), health::Outcome::Fail);
+        assert!(check(&location, Some(3)).passed);
+        let strict = check(&location, Some(2));
+        assert!(!strict.passed);
+        assert_eq!(outcome(&strict, "coverage"), health::Outcome::Pass);
+        assert_eq!(outcome(&strict, "freshness"), health::Outcome::Fail);
+
+        // A write that stored one file fewer than the eligible files it recorded.
+        rusqlite::Connection::open(scratch.path().join("index.db"))
+            .unwrap()
+            .execute(
+                "UPDATE repositories SET eligible_files = eligible_files + 1 WHERE root = ?1",
+                [&location.key],
+            )
+            .unwrap();
+        let gap = |location: &Location| {
+            let status = health::status(location).unwrap();
+            assert_eq!(
+                status.state,
+                health::Condition::Partial,
+                "{}",
+                status.reason
+            );
+            let report = check(location, None);
+            assert!(!report.passed, "{}", report.text());
+            assert_eq!(outcome(&report, "coverage"), health::Outcome::Fail);
+        };
+        gap(&location);
+        std::fs::write(repository.join("d.rs"), "fn d() {}\n").unwrap();
+        update(&location, &model, &identity, &named(&["c.rs"]), 3_000).unwrap();
+        gap(&location);
+
+        update(
+            &location,
+            &model,
+            &identity,
+            &UpdateRequest::default(),
+            4_000,
+        )
+        .unwrap();
+        let status = health::status(&location).unwrap();
+        assert_eq!(
+            status.state,
+            health::Condition::Current,
+            "{}",
+            status.reason
+        );
+        assert!(check(&location, Some(0)).passed);
     }
 
     #[test]
