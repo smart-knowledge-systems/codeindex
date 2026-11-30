@@ -1,4 +1,10 @@
-use std::{collections::BTreeMap, error::Error, thread};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    error::Error,
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
 
 use rmcp::{
     ServiceExt,
@@ -10,12 +16,19 @@ use rmcp::{
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
+    freshness, health, index_input,
     models::CacheFailure,
     retrieval::{
-        DEFAULT_LIMIT, DEFAULT_MIN_SCORE, SearchFailure, SearchOptions, SearchScope, SearchSession,
-        reject_option, validate_queries, validate_query,
+        DEFAULT_LIMIT, DEFAULT_MIN_SCORE, ResolvedScope, SearchFailure, SearchOptions, SearchScope,
+        SearchSession, reject_option, validate_queries, validate_query,
     },
+    timestamp,
 };
+
+/// Matches the legacy server: at most five reindexFiles calls in any minute.
+const REINDEX_LIMIT: usize = 5;
+const REINDEX_WINDOW: Duration = Duration::from_secs(60);
+const MAX_REINDEX_PATHS: usize = 50;
 
 /// A list given as an array or, like the legacy tools, as one comma-separated string.
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -51,6 +64,10 @@ struct OptionParameters {
     include_snippet: Option<bool>,
     /// Attach the query plan and each result's ranking components.
     explain: Option<bool>,
+    /// Keep files whose current content was indexed since a duration such as "7d", "2w" or
+    /// "3m", or an ISO 8601 date or UTC time.
+    #[serde(alias = "changedSince")]
+    changed_since: Option<String>,
     /// Keys no field claims. serde cannot deny unknown fields through `flatten`, so the tools
     /// reject these themselves.
     #[serde(flatten)]
@@ -67,16 +84,26 @@ impl OptionParameters {
     }
 }
 
-impl From<OptionParameters> for SearchOptions {
-    fn from(parameters: OptionParameters) -> Self {
-        Self {
-            limit: parameters.limit.unwrap_or(DEFAULT_LIMIT),
-            min_score: parameters.min_score.unwrap_or(DEFAULT_MIN_SCORE),
-            languages: parameters.lang.map(Vec::from).unwrap_or_default(),
-            directories: parameters.dir.map(Vec::from).unwrap_or_default(),
-            include_snippet: parameters.include_snippet.unwrap_or_default(),
-            explain: parameters.explain.unwrap_or_default(),
-        }
+impl OptionParameters {
+    /// Validates the options shared by every search tool, resolving relative times from `now`.
+    fn into_options(self, now: i64) -> Result<SearchOptions, SearchFailure> {
+        self.reject_unknown()?;
+        let changed_since = self
+            .changed_since
+            .map(|since| timestamp::parse_since(&since, now))
+            .transpose()
+            .map_err(SearchFailure::InvalidQuery)?;
+        let options = SearchOptions {
+            limit: self.limit.unwrap_or(DEFAULT_LIMIT),
+            min_score: self.min_score.unwrap_or(DEFAULT_MIN_SCORE),
+            languages: self.lang.map(Vec::from).unwrap_or_default(),
+            directories: self.dir.map(Vec::from).unwrap_or_default(),
+            include_snippet: self.include_snippet.unwrap_or_default(),
+            explain: self.explain.unwrap_or_default(),
+            changed_since,
+        };
+        options.validate()?;
+        Ok(options)
     }
 }
 
@@ -96,20 +123,68 @@ struct BatchParameters {
     options: OptionParameters,
 }
 
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct ChangedParameters {
+    /// Optional search text. Without it the tool lists the changed files, newest first.
+    query: Option<String>,
+    #[serde(flatten)]
+    options: OptionParameters,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ReindexParameters {
+    /// From 1 to 50 repository-relative paths to re-index or, when no longer eligible, remove.
+    paths: Vec<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CheckParameters {
+    /// Working-tree files that may differ from the index before freshness fails. Defaults to 0.
+    #[serde(alias = "maxStaleFiles")]
+    max_stale_files: Option<usize>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct NoParameters {}
+
 enum Work {
-    Search(String),
-    Batch(Vec<String>),
+    Search(String, SearchOptions),
+    Batch(Vec<String>, SearchOptions),
+    /// Changed files since `options.changed_since`, ranked by the query when there is one.
+    Changed(Option<String>, SearchOptions),
+    Reindex(Vec<String>),
+    Status,
+    Check(health::CheckOptions),
+    Health,
 }
 
 struct Job {
     work: Work,
-    options: SearchOptions,
     reply: oneshot::Sender<Result<serde_json::Value, String>>,
 }
 
 #[derive(Clone)]
 struct Server {
     worker: mpsc::Sender<Job>,
+    reindex_calls: Arc<Mutex<VecDeque<Instant>>>,
+}
+
+/// Records a call at `now` unless `limit` calls already fall within `window` before it.
+fn admit(calls: &mut VecDeque<Instant>, now: Instant, limit: usize, window: Duration) -> bool {
+    while calls
+        .front()
+        .is_some_and(|call| now.duration_since(*call) >= window)
+    {
+        calls.pop_front();
+    }
+    if calls.len() >= limit {
+        return false;
+    }
+    calls.push_back(now);
+    true
 }
 
 #[tool_router(server_handler)]
@@ -119,14 +194,14 @@ impl Server {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn search(&self, Parameters(args): Parameters<SearchParameters>) -> CallToolResult {
-        if let Err(error) = args.options.reject_unknown() {
-            return tool_error(error.to_string());
-        }
+        let options = match args.options.into_options(timestamp::now_ms()) {
+            Ok(options) => options,
+            Err(error) => return tool_error(error.to_string()),
+        };
         if let Err(error) = validate_query(&args.query) {
             return tool_error(error.to_string());
         }
-        self.submit(Work::Search(args.query), args.options.into())
-            .await
+        self.submit(Work::Search(args.query, options)).await
     }
 
     #[tool(
@@ -135,41 +210,117 @@ impl Server {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn batch_search(&self, Parameters(args): Parameters<BatchParameters>) -> CallToolResult {
-        if let Err(error) = args.options.reject_unknown() {
-            return tool_error(error.to_string());
-        }
+        let options = match args.options.into_options(timestamp::now_ms()) {
+            Ok(options) => options,
+            Err(error) => return tool_error(error.to_string()),
+        };
         if let Err(error) = validate_queries(&args.queries) {
             return tool_error(error.to_string());
         }
-        self.submit(Work::Batch(args.queries), args.options.into())
-            .await
+        self.submit(Work::Batch(args.queries, options)).await
+    }
+
+    #[tool(
+        name = "searchChanged",
+        description = "Find files whose current content was indexed since changed_since. With a query, ranks only those files like search; without one, lists them newest first.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn search_changed(
+        &self,
+        Parameters(args): Parameters<ChangedParameters>,
+    ) -> CallToolResult {
+        let options = match args.options.into_options(timestamp::now_ms()) {
+            Ok(options) if options.changed_since.is_some() => options,
+            Ok(_) => return tool_error("searchChanged requires changed_since"),
+            Err(error) => return tool_error(error.to_string()),
+        };
+        if let Some(query) = &args.query
+            && let Err(error) = validate_query(query)
+        {
+            return tool_error(error.to_string());
+        }
+        self.submit(Work::Changed(args.query, options)).await
+    }
+
+    #[tool(
+        name = "reindexFiles",
+        description = "Re-embed the named files when their content changed and remove those that are no longer eligible, in one transaction with the configured model. Limited to 5 calls per minute.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn reindex_files(
+        &self,
+        Parameters(args): Parameters<ReindexParameters>,
+    ) -> CallToolResult {
+        if !(1..=MAX_REINDEX_PATHS).contains(&args.paths.len()) {
+            return tool_error("reindexFiles takes between 1 and 50 paths");
+        }
+        if let Err(error) = args
+            .paths
+            .iter()
+            .try_for_each(|path| freshness::normalize_path(path).map(drop))
+        {
+            return tool_error(error);
+        }
+        let admitted = self
+            .reindex_calls
+            .lock()
+            .map(|mut calls| admit(&mut calls, Instant::now(), REINDEX_LIMIT, REINDEX_WINDOW))
+            .unwrap_or(false);
+        if !admitted {
+            return tool_error("rate limit exceeded: at most 5 reindexFiles calls per minute");
+        }
+        self.submit(Work::Reindex(args.paths)).await
+    }
+
+    #[tool(
+        description = "Report the index's coverage, model, schema and staleness against the working tree, including which files changed, were added or were removed since indexing.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn status(&self, Parameters(_): Parameters<NoParameters>) -> CallToolResult {
+        self.submit(Work::Status).await
+    }
+
+    #[tool(
+        description = "Run the index health policies: snapshot present, no reindex required, complete coverage, freshness against the working tree, revision and model match. Returns passed false when a required policy fails.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn check(&self, Parameters(args): Parameters<CheckParameters>) -> CallToolResult {
+        self.submit(Work::Check(health::CheckOptions {
+            max_stale_files: args.max_stale_files.unwrap_or_default(),
+        }))
+        .await
+    }
+
+    #[tool(
+        description = "Report schema version, index connectivity, stored counts and the last index and update times without scanning the working tree.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn health(&self, Parameters(_): Parameters<NoParameters>) -> CallToolResult {
+        self.submit(Work::Health).await
     }
 }
 
 impl Server {
-    async fn submit(&self, work: Work, options: SearchOptions) -> CallToolResult {
-        if let Err(error) = options.validate() {
-            return tool_error(error.to_string());
-        }
+    async fn submit(&self, work: Work) -> CallToolResult {
         let (reply, result) = oneshot::channel();
-        let job = Job {
-            work,
-            options,
-            reply,
-        };
-        match self.worker.try_send(job) {
+        match self.worker.try_send(Job { work, reply }) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
-                return tool_error("search is busy, retry after pending requests finish");
+                return tool_error("the server is busy, retry after pending requests finish");
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                return tool_error("search worker is unavailable");
+                return tool_error("the worker is unavailable");
             }
         }
         match result.await {
             Ok(Ok(value)) => CallToolResult::structured(value),
             Ok(Err(error)) => tool_error(error),
-            Err(_) => tool_error("search worker is unavailable"),
+            Err(_) => tool_error("the worker is unavailable"),
         }
     }
 }
@@ -194,6 +345,98 @@ fn search_diagnostic(error: &(dyn Error + 'static), fallback: &str) -> String {
     fallback.to_owned()
 }
 
+const MODEL_UNAVAILABLE: &str = "could not load the embedding model. Check the local weights, runtime, and the --model-dir launch argument";
+
+/// Loads the model on first use and keeps it for later requests.
+fn session<'a>(
+    session: &'a mut Option<SearchSession>,
+    scope: &ResolvedScope,
+) -> Result<&'a SearchSession, String> {
+    if session.is_none() {
+        let opened = SearchSession::open(scope)
+            .map_err(|error| search_diagnostic(error.as_ref(), MODEL_UNAVAILABLE))?;
+        *session = Some(opened);
+    }
+    Ok(session.as_ref().expect("session was just opened"))
+}
+
+fn json(value: impl serde::Serialize) -> Result<serde_json::Value, Box<dyn Error>> {
+    Ok(serde_json::to_value(value)?)
+}
+
+fn run(
+    work: Work,
+    scope: &ResolvedScope,
+    active: &mut Option<SearchSession>,
+) -> Result<serde_json::Value, String> {
+    let location = scope.location();
+    let fallback = "could not read the configured index";
+    let encoded = match work {
+        Work::Search(query, options) => session(active, scope)?
+            .search(scope, &query, &options)
+            .and_then(json),
+        Work::Batch(queries, options) => session(active, scope)?
+            .search_batch(scope, &queries, &options)
+            .and_then(|results| Ok(serde_json::json!({ "results": json(results)? }))),
+        Work::Changed(None, options) => scope
+            .ensure_current()
+            .map_err(Into::into)
+            .and_then(|()| {
+                let since = options.changed_since.unwrap_or_default();
+                health::changed(location, since, options.limit as usize)
+            })
+            .and_then(json),
+        Work::Changed(Some(query), options) => session(active, scope)?
+            .search(scope, &query, &options)
+            .and_then(json),
+        Work::Reindex(files) => {
+            let request = index_input::UpdateRequest {
+                files,
+                commit: None,
+            };
+            index_input::check_update(location, &request)
+                .map_err(|error| search_diagnostic(error.as_ref(), fallback))?;
+            let active = session(active, scope)?;
+            scope
+                .ensure_current()
+                .map_err(Into::into)
+                .and_then(|()| {
+                    index_input::update(
+                        location,
+                        active.model(),
+                        active.identity(),
+                        gemlet::FullEmbedder::MAX_TOKENS,
+                        &request,
+                        timestamp::now_ms(),
+                    )
+                })
+                .and_then(json)
+        }
+        Work::Status => health::status(location).and_then(json),
+        Work::Check(options) => health::status(location).and_then(|status| {
+            let model = match (&status.model, session(active, scope)) {
+                (None, _) => health::ModelCheck::Skipped("no stored model to compare"),
+                (Some(stored), Ok(active)) => match active.identity().require_stored(stored) {
+                    Ok(()) => health::ModelCheck::Matched,
+                    Err(error) => health::ModelCheck::Mismatched(search_diagnostic(
+                        error.as_ref(),
+                        "the loaded model differs from the index",
+                    )),
+                },
+                (Some(_), Err(error)) => health::ModelCheck::Unavailable(error),
+            };
+            json(health::evaluate(
+                &status,
+                &model,
+                &options,
+                timestamp::now_ms(),
+            ))
+        }),
+        Work::Health => json(health::health(location)),
+    };
+    encoded.map_err(|error| search_diagnostic(error.as_ref(), fallback))
+}
+
 pub(crate) fn serve(scope: SearchScope) -> Result<(), Box<dyn Error>> {
     let scope = scope.resolve()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -202,53 +445,64 @@ pub(crate) fn serve(scope: SearchScope) -> Result<(), Box<dyn Error>> {
     let (worker, mut jobs) = mpsc::channel::<Job>(4);
     // Gemlet's MLX model must be loaded and used on the same thread.
     thread::Builder::new()
-        .name("cidx-search".into())
+        .name("cidx-worker".into())
         .spawn(move || {
-            let mut session = None;
-            while let Some(Job {
-                work,
-                options,
-                reply,
-            }) = jobs.blocking_recv()
-            {
+            let mut active = None;
+            while let Some(Job { work, reply }) = jobs.blocking_recv() {
                 if reply.is_closed() {
                     continue;
                 }
-                let active = match &session {
-                    Some(active) => active,
-                    None => match SearchSession::open(&scope) {
-                        Ok(opened) => session.insert(opened),
-                        Err(error) => {
-                            let _ = reply.send(Err(search_diagnostic(
-                                error.as_ref(),
-                                "could not load the embedding model. Check the local weights, runtime, and the --model-dir launch argument",
-                            )));
-                            continue;
-                        }
-                    },
-                };
-                let encoded = match work {
-                    Work::Search(query) => active
-                        .search(&scope, &query, &options)
-                        .and_then(|report| Ok(serde_json::to_value(report)?)),
-                    Work::Batch(queries) => active
-                        .search_batch(&scope, &queries, &options)
-                        .and_then(|results| {
-                            Ok(serde_json::json!({ "results": serde_json::to_value(results)? }))
-                        }),
-                };
-                let result = encoded.map_err(|error| {
-                    search_diagnostic(error.as_ref(), "could not search the configured index")
-                });
-                let _ = reply.send(result);
+                let _ = reply.send(run(work, &scope, &mut active));
             }
         })?;
     runtime.block_on(async {
-        Server { worker }
-            .serve(stdio_pipes())
-            .await?
-            .waiting()
-            .await?;
+        Server {
+            worker,
+            reindex_calls: Arc::default(),
+        }
+        .serve(stdio_pipes())
+        .await?
+        .waiting()
+        .await?;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admits_a_limited_number_of_calls_per_window() {
+        let start = Instant::now();
+        let mut calls = VecDeque::new();
+        let window = Duration::from_secs(60);
+        for offset in 0..5 {
+            assert!(admit(
+                &mut calls,
+                start + Duration::from_secs(offset),
+                5,
+                window
+            ));
+        }
+        assert!(!admit(
+            &mut calls,
+            start + Duration::from_secs(59),
+            5,
+            window
+        ));
+        assert!(admit(
+            &mut calls,
+            start + Duration::from_secs(60),
+            5,
+            window
+        ));
+        assert!(!admit(
+            &mut calls,
+            start + Duration::from_secs(60),
+            5,
+            window
+        ));
+        assert_eq!(calls.len(), 5);
+    }
 }

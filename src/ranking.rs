@@ -242,11 +242,13 @@ fn split_lists(items: &[String]) -> Vec<&str> {
         .collect()
 }
 
-/// Restricts file results to languages and directory prefixes. Empty lists allow every file.
-#[derive(Debug, Default)]
+/// Restricts file results to languages, directory prefixes and optionally a set of paths. Empty
+/// lists allow every file.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct PathFilter {
     extensions: Vec<String>,
     directories: Vec<String>,
+    paths: Option<std::collections::BTreeSet<String>>,
 }
 
 impl PathFilter {
@@ -295,11 +297,20 @@ impl PathFilter {
         Ok(Self {
             extensions,
             directories: normalized,
+            paths: None,
         })
     }
 
+    /// Also requires each file to be one of `paths`.
+    pub(crate) fn restricted_to(&self, paths: std::collections::BTreeSet<String>) -> Self {
+        Self {
+            paths: Some(paths),
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
-        self.extensions.is_empty() && self.directories.is_empty()
+        self.extensions.is_empty() && self.directories.is_empty() && self.paths.is_none()
     }
 
     pub(crate) fn includes(&self, path: &str) -> bool {
@@ -317,7 +328,7 @@ impl PathFilter {
                 path.strip_prefix(directory.as_str())
                     .is_some_and(|rest| rest.starts_with('/'))
             });
-        language && directory
+        language && directory && self.paths.as_ref().is_none_or(|paths| paths.contains(path))
     }
 }
 

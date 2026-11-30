@@ -1,8 +1,4 @@
-use std::{
-    error::Error,
-    io,
-    path::{Path, PathBuf},
-};
+use std::{error::Error, io, path::Path};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, auto_extension::RawAutoExtension, ffi};
 
@@ -12,7 +8,10 @@ use crate::{
     retrieval::SearchFailure,
 };
 
-use super::{IndexIdentity, SCHEMA_VERSION, SqliteState, check_sqlite_header, sqlite_state};
+use super::{
+    IndexIdentity, SCHEMA_VERSION, SqliteState, check_sqlite_header, resolve_sqlite_search_path,
+    sqlite_state,
+};
 
 const SEMANTIC_POOL: usize = 400;
 const KEYWORD_POOL: usize = 400;
@@ -53,6 +52,10 @@ const SQLITE_SYMBOL: &str = "
 const SQLITE_INDEXED_FILES: &str =
     "SELECT DISTINCT key FROM embeddings WHERE root = ?1 AND kind = 'chunk'";
 
+const SQLITE_CHANGED: &str =
+    "SELECT path, indexed_at FROM files WHERE root = ?1 AND indexed_at >= ?2
+     ORDER BY indexed_at DESC, path COLLATE BINARY";
+
 const SQLITE_CONTENT: &str = "SELECT content FROM embeddings WHERE root = ?1 AND kind = 'chunk' AND key = ?2 AND ordinal = ?3";
 
 #[cfg(any(feature = "inference", test))]
@@ -88,6 +91,10 @@ const POSTGRES_SYMBOL: &str = "
 #[cfg(any(feature = "inference", test))]
 const POSTGRES_INDEXED_FILES: &str =
     "SELECT DISTINCT key FROM cidx_rust.embeddings WHERE root = $1 AND kind = 'chunk'";
+
+#[cfg(any(feature = "inference", test))]
+const POSTGRES_CHANGED: &str = "SELECT path, indexed_at FROM cidx_rust.files
+     WHERE root = $1 AND indexed_at >= $2 ORDER BY indexed_at DESC, path COLLATE \"C\"";
 
 #[cfg(any(feature = "inference", test))]
 const POSTGRES_CONTENT: &str = "SELECT content FROM cidx_rust.embeddings
@@ -140,6 +147,9 @@ pub(crate) trait SnapshotReader {
     fn chunk_content(&mut self, key: &str, ordinal: i64) -> Result<String, Box<dyn Error>>;
     /// Repository-relative paths of every file with at least one stored chunk.
     fn indexed_files(&mut self) -> Result<Vec<String>, Box<dyn Error>>;
+    /// Files whose current content was first indexed at or after `since`, in Unix milliseconds,
+    /// newest first.
+    fn changed_files(&mut self, since: i64) -> Result<Vec<(String, i64)>, Box<dyn Error>>;
 }
 
 struct Row {
@@ -224,12 +234,27 @@ fn validate_query(identity: &IndexIdentity, query: &[f32]) -> Result<i32, Box<dy
     Ok(dimensions)
 }
 
+/// The first schema with keyword search. Later schemas add state that search does not need.
+const LEXICAL_SCHEMA_VERSION: i32 = 3;
+/// The first schema that records file state.
+const FILE_STATE_SCHEMA_VERSION: i32 = 4;
+
 fn check_search_version(backend: &str, version: i32) -> Result<(), Box<dyn Error>> {
-    if (1..SCHEMA_VERSION).contains(&version) {
+    if (1..LEXICAL_SCHEMA_VERSION).contains(&version) {
         return Err(SearchFailure::ReindexRequired.into());
     }
-    super::check_version(backend, version)?;
+    if !(LEXICAL_SCHEMA_VERSION..=SCHEMA_VERSION).contains(&version) {
+        super::check_version(backend, version)?;
+    }
     Ok(())
+}
+
+fn require_coverage(covered: bool) -> Result<(), SearchFailure> {
+    if covered {
+        Ok(())
+    } else {
+        Err(SearchFailure::CoverageRequired)
+    }
 }
 
 fn require_snapshot(
@@ -243,18 +268,6 @@ fn require_snapshot(
         return Err(SearchFailure::ReindexRequired.into());
     }
     Ok(())
-}
-
-pub(crate) fn resolve_sqlite_search_path(path: &Path) -> io::Result<PathBuf> {
-    let path = std::path::absolute(path)?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::other("SQLite index path must name a file"))?;
-    // Canonicalize only the parent so SQLite can still refuse a final symlink.
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::other("SQLite index path must have a parent directory"))?;
-    Ok(parent.canonicalize()?.join(name))
 }
 
 fn open_sqlite_reader(path: &Path) -> Result<Connection, Box<dyn Error>> {
@@ -298,6 +311,7 @@ struct SqliteReader<'a> {
     transaction: rusqlite::Transaction<'a>,
     root: &'a str,
     identity: &'a IndexIdentity,
+    covered: bool,
 }
 
 fn sqlite_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
@@ -399,6 +413,16 @@ impl SnapshotReader for SqliteReader<'_> {
             .query_map([self.root], |row| row.get(0))?
             .collect::<Result<_, _>>()?)
     }
+
+    fn changed_files(&mut self, since: i64) -> Result<Vec<(String, i64)>, Box<dyn Error>> {
+        require_coverage(self.covered)?;
+        let mut statement = self.transaction.prepare(SQLITE_CHANGED)?;
+        Ok(statement
+            .query_map(rusqlite::params![self.root, since], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<Result<_, _>>()?)
+    }
 }
 
 /// Runs `read` against one consistent SQLite snapshot of `root`.
@@ -411,23 +435,44 @@ pub(crate) fn read_sqlite<T>(
     let mut connection = open_sqlite_reader(path)?;
     enable_sqlite_vec(&connection)?;
     let transaction = connection.transaction()?;
-    match sqlite_state(&transaction)? {
-        SqliteState::Owned(version) => check_search_version("SQLite", version)?,
+    let version = match sqlite_state(&transaction)? {
+        SqliteState::Owned(version) => {
+            check_search_version("SQLite", version)?;
+            version
+        }
         SqliteState::Empty => return Err(SearchFailure::MissingSnapshot.into()),
-    }
-    let (backend, fingerprint, width, lexical): (String, String, i32, bool) = transaction
-        .query_row(
-            "SELECT backend, fingerprint, dimensions, lexical FROM repositories WHERE root = ?1",
-            [root],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .optional()?
-        .ok_or(SearchFailure::MissingSnapshot)?;
+    };
+    let covered = if version >= FILE_STATE_SCHEMA_VERSION {
+        "rules_sha256 IS NOT NULL"
+    } else {
+        "0"
+    };
+    let (backend, fingerprint, width, lexical, covered): (String, String, i32, bool, bool) =
+        transaction
+            .query_row(
+                &format!(
+                    "SELECT backend, fingerprint, dimensions, lexical, {covered}
+                     FROM repositories WHERE root = ?1"
+                ),
+                [root],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or(SearchFailure::MissingSnapshot)?;
     require_snapshot(identity, (&backend, &fingerprint, width), lexical)?;
     let mut reader = SqliteReader {
         transaction,
         root,
         identity,
+        covered,
     };
     read(&mut reader)
 }
@@ -437,6 +482,7 @@ struct PostgresReader<'a, 'client> {
     transaction: postgres::Transaction<'client>,
     root: &'a str,
     identity: &'a IndexIdentity,
+    covered: bool,
 }
 
 #[cfg(any(feature = "inference", test))]
@@ -548,6 +594,15 @@ impl SnapshotReader for PostgresReader<'_, '_> {
             .map(|row| Ok(row.try_get(0)?))
             .collect()
     }
+
+    fn changed_files(&mut self, since: i64) -> Result<Vec<(String, i64)>, Box<dyn Error>> {
+        require_coverage(self.covered)?;
+        self.transaction
+            .query(POSTGRES_CHANGED, &[&self.root, &since])?
+            .iter()
+            .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+            .collect()
+    }
 }
 
 /// Runs `read` against one repeatable-read PostgreSQL snapshot of `root`.
@@ -583,11 +638,19 @@ pub(crate) fn read_postgres<T>(
     if metadata.try_get::<_, &str>(0)? != super::POSTGRES_FORMAT_ID {
         return Err(io::Error::other("PostgreSQL schema does not belong to cidx").into());
     }
-    check_search_version("PostgreSQL", metadata.try_get(1)?)?;
+    let version: i32 = metadata.try_get(1)?;
+    check_search_version("PostgreSQL", version)?;
+    let covered = if version >= FILE_STATE_SCHEMA_VERSION {
+        "rules_sha256 IS NOT NULL"
+    } else {
+        "false"
+    };
     let stored = transaction
         .query_opt(
-            "SELECT backend, fingerprint, dimensions, lexical
-             FROM cidx_rust.repositories WHERE root = $1",
+            &format!(
+                "SELECT backend, fingerprint, dimensions, lexical, {covered}
+                 FROM cidx_rust.repositories WHERE root = $1"
+            ),
             &[&root],
         )?
         .ok_or(SearchFailure::MissingSnapshot)?;
@@ -600,6 +663,7 @@ pub(crate) fn read_postgres<T>(
         transaction,
         root,
         identity,
+        covered: stored.try_get(4)?,
     };
     read(&mut reader)
 }
@@ -610,8 +674,8 @@ mod tests {
     use crate::{
         retrieval::{SearchOptions, SearchReport, run_query},
         storage::{
-            IndexedEmbedding, ModelPolicy, check_sqlite_model, init_postgres, init_sqlite,
-            write_postgres, write_sqlite,
+            IndexedEmbedding, ModelPolicy, check_sqlite_model, full_write, init_postgres,
+            init_sqlite, write_postgres, write_sqlite,
         },
     };
 
@@ -644,6 +708,7 @@ mod tests {
             end_line: Some(end),
             symbol: symbol.map(str::to_owned),
             content: content.into(),
+            committed_at: None,
             embedding: embedding.to_vec(),
         }
     }
@@ -691,6 +756,7 @@ mod tests {
                 end_line: None,
                 symbol: None,
                 content: String::new(),
+                committed_at: Some(1_700_000_000_000),
                 embedding: vec![1.0, 0.0],
             },
         ]
@@ -781,6 +847,27 @@ mod tests {
             empty
                 .empty_reason(&proto.validate().unwrap())
                 .contains("filters")
+        );
+    }
+
+    /// `full_write` indexes every file at 1000 ms.
+    fn check_changed_since(
+        search: impl Fn(&str, &SearchOptions) -> Result<SearchReport, Box<dyn Error>>,
+    ) {
+        let since = |changed_since| SearchOptions {
+            changed_since: Some(changed_since),
+            ..SearchOptions::default()
+        };
+        let recent = search("how does ranking work", &since(1_000)).unwrap();
+        assert_eq!(
+            paths(&recent),
+            ["docs/guide.md", "src/rank.rs", "src/search.rs"]
+        );
+        let none = search("how does ranking work", &since(1_001)).unwrap();
+        assert!(none.hits.is_empty());
+        assert!(
+            none.empty_reason(&PathFilter::default())
+                .contains("this directory")
         );
     }
 
@@ -891,7 +978,7 @@ mod tests {
             ROOT,
             &model,
             ModelPolicy::RequireMatch,
-            &snapshot(),
+            &full_write(snapshot()),
             || Ok(()),
         )
         .unwrap();
@@ -901,7 +988,7 @@ mod tests {
             "/other",
             &model,
             ModelPolicy::RequireMatch,
-            &[other],
+            &full_write(vec![other]),
             || Ok(()),
         )
         .unwrap();
@@ -913,7 +1000,7 @@ mod tests {
             SAME_NAME_ROOT,
             &model,
             ModelPolicy::RequireMatch,
-            &same_name_snapshot(),
+            &full_write(same_name_snapshot()),
             || Ok(()),
         )
         .unwrap();
@@ -926,7 +1013,7 @@ mod tests {
             ROOT,
             &model,
             ModelPolicy::RequireMatch,
-            &snapshot()[2..3],
+            &full_write(snapshot().drain(2..3).collect()),
             || Ok(()),
         )
         .unwrap();
@@ -952,11 +1039,12 @@ mod tests {
             ROOT,
             &replacement,
             ModelPolicy::Replace,
-            &snapshot(),
+            &full_write(snapshot()),
             || Ok(()),
         )
         .unwrap();
         check_ranking(|query, options| sqlite_search(&path, &replacement, query, options));
+        check_changed_since(|query, options| sqlite_search(&path, &replacement, query, options));
         assert!(matches!(
             failure(sqlite_search(&path, &model, "rank", &options)),
             SearchFailure::ModelMismatch(_)
@@ -1015,7 +1103,7 @@ mod tests {
             ROOT,
             &model,
             ModelPolicy::RequireMatch,
-            &snapshot(),
+            &full_write(snapshot()),
             || Ok(()),
         )
         .unwrap();
@@ -1097,7 +1185,7 @@ mod tests {
             ROOT,
             &model,
             ModelPolicy::RequireMatch,
-            &snapshot(),
+            &full_write(snapshot()),
             || Ok(()),
         )
         .unwrap();
@@ -1107,7 +1195,7 @@ mod tests {
             "/other",
             &model,
             ModelPolicy::RequireMatch,
-            &[other],
+            &full_write(vec![other]),
             || Ok(()),
         )
         .unwrap();
@@ -1118,7 +1206,7 @@ mod tests {
             SAME_NAME_ROOT,
             &model,
             ModelPolicy::RequireMatch,
-            &same_name_snapshot(),
+            &full_write(same_name_snapshot()),
             || Ok(()),
         )
         .unwrap();
@@ -1135,7 +1223,7 @@ mod tests {
                 ROOT,
                 &replacement,
                 ModelPolicy::RequireMatch,
-                &[],
+                &full_write(Vec::new()),
                 || Ok(())
             )
             .is_err()
@@ -1145,7 +1233,7 @@ mod tests {
             ROOT,
             &replacement,
             ModelPolicy::Replace,
-            &snapshot(),
+            &full_write(snapshot()),
             || Ok(()),
         )
         .unwrap();
@@ -1158,6 +1246,25 @@ mod tests {
             read_postgres(&connection, ROOT, &replacement, |reader| {
                 run_query(reader, query, &QUERY, options, &filter)
             })
+        });
+        check_changed_since(|query, options| {
+            let filter = options.validate()?;
+            read_postgres(&connection, ROOT, &replacement, |reader| {
+                run_query(reader, query, &QUERY, options, &filter)
+            })
+        });
+
+        let target = crate::storage::Target::Postgres(&connection);
+        crate::storage::shared_checks::check_incremental_writes(target);
+        crate::storage::shared_checks::check_prune(target, || {
+            let mut client = super::super::connect_postgres(&connection).unwrap();
+            client
+                .execute(
+                    "INSERT INTO cidx_rust.embeddings (root, kind, key, ordinal, title, embedding)
+                     VALUES ('/present', 'chunk', 'stray.rs', 0, 'stray', '[1,0]'::text::public.vector)",
+                    &[],
+                )
+                .unwrap();
         });
     }
 }

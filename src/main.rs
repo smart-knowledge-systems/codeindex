@@ -1,9 +1,13 @@
 mod chunks;
 mod commits;
 mod evaluation;
+mod freshness;
+mod health;
+mod hooks;
 mod index_input;
 #[cfg(any(feature = "inference", test))]
 mod lexical;
+mod location;
 #[cfg(feature = "inference")]
 mod mcp;
 #[cfg(feature = "inference")]
@@ -16,11 +20,12 @@ mod retrieval;
 mod secrets;
 mod source;
 mod storage;
+mod timestamp;
 mod walker;
 
 use std::error::Error;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
@@ -70,6 +75,105 @@ enum Command {
         #[command(flatten)]
         tokenizer: TokenizerOptions,
     },
+    /// Re-embed changed files and remove deleted or newly excluded ones.
+    Update {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Repository-relative files to consider instead of every file.
+        #[arg(long, num_args = 1..)]
+        files: Vec<String>,
+        /// Also consider the files this commit changed against its first parent.
+        #[arg(long)]
+        commit: Option<String>,
+        #[command(flatten)]
+        store: StoreArgs,
+        /// Choose a model directory instead of discovering one.
+        #[arg(long)]
+        model_dir: Option<PathBuf>,
+        /// Token budget per chunk, including the document prompt. Use the value the index used.
+        #[arg(long, default_value_t = FullTokenizer::MAX_TOKENS as u16, value_parser = clap::value_parser!(u16).range(1..=FullTokenizer::MAX_TOKENS as i64))]
+        max_tokens: u16,
+    },
+    /// Report the snapshot's coverage, model and staleness against the working tree.
+    Status {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[command(flatten)]
+        store: StoreArgs,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run index health policies and fail when a required one fails.
+    Check {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[command(flatten)]
+        store: StoreArgs,
+        /// Working-tree files that may differ from the index before freshness fails.
+        #[arg(long, default_value_t = 0)]
+        max_stale_files: usize,
+        /// Choose the model to compare with the index instead of discovering one.
+        #[arg(long, conflicts_with = "skip_model")]
+        model_dir: Option<PathBuf>,
+        /// Skip loading the model to compare it with the index.
+        #[arg(long)]
+        skip_model: bool,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Report stored index counts and timestamps without scanning the working tree.
+    Health {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[command(flatten)]
+        store: StoreArgs,
+    },
+    /// Check the Git repository, model, index database and hook.
+    Doctor {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[command(flatten)]
+        store: StoreArgs,
+        /// Choose a model directory instead of discovering one.
+        #[arg(long)]
+        model_dir: Option<PathBuf>,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove snapshots of directories that no longer exist and rows no snapshot explains.
+    Prune {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[command(flatten)]
+        store: StoreArgs,
+        /// Report what would be removed without removing it.
+        #[arg(long)]
+        dry_run: bool,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install a post-commit hook that runs cidx update in the background.
+    InstallHook {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[command(flatten)]
+        store: StoreArgs,
+        /// Model directory for the hook's updates.
+        #[arg(long)]
+        model_dir: Option<PathBuf>,
+        /// Move a post-commit hook that cidx did not install aside and install anyway.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Remove the cidx post-commit hook and restore any hook it replaced.
+    UninstallHook {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
     /// Inspect files eligible for repository indexing.
     Scan {
         #[arg(default_value = ".")]
@@ -92,7 +196,8 @@ enum Command {
     /// Find indexed files and commits with semantic, keyword and symbol ranking.
     #[cfg(feature = "inference")]
     Search {
-        query: String,
+        /// Search text. With --changed-since alone, lists the changed files instead.
+        query: Option<String>,
         #[command(flatten)]
         options: SearchFlags,
         #[command(flatten)]
@@ -125,6 +230,22 @@ enum ModelCommand {
     Status,
     /// Verify all cached versions and fail if any is invalid.
     Verify,
+}
+
+#[derive(Args)]
+struct StoreArgs {
+    /// SQLite index path (default: .cidx-rust.db under the selected directory).
+    #[arg(long, conflicts_with = "postgres")]
+    db: Option<PathBuf>,
+    /// Use the local PostgreSQL socket configured in CIDX_DATABASE_URL.
+    #[arg(long)]
+    postgres: bool,
+}
+
+impl StoreArgs {
+    fn locate(&self, path: &Path) -> Result<location::Location, Box<dyn Error>> {
+        location::Location::open(path, self.db.as_deref(), self.postgres)
+    }
 }
 
 #[cfg(feature = "inference")]
@@ -186,7 +307,9 @@ struct SearchFlags {
     scope: Option<String>,
     #[arg(long, hide = true)]
     since: Option<String>,
-    #[arg(long, hide = true)]
+    /// Keep files whose current content was indexed since a duration such as 7d, 2w or 3m, or
+    /// an ISO 8601 date or UTC time.
+    #[arg(long)]
     changed_since: Option<String>,
     #[arg(long, hide = true)]
     include_summary: bool,
@@ -209,7 +332,6 @@ impl SearchFlags {
         [
             ("scope", self.scope.is_some()),
             ("since", self.since.is_some()),
-            ("changed_since", self.changed_since.is_some()),
             ("include_summary", self.include_summary),
             ("include_skeleton", self.include_skeleton),
         ]
@@ -218,15 +340,21 @@ impl SearchFlags {
         .map_or(Ok(()), |(name, _)| Err(retrieval::reject_option(name)))
     }
 
-    fn into_options(self) -> retrieval::SearchOptions {
-        retrieval::SearchOptions {
+    fn into_options(self, now: i64) -> Result<retrieval::SearchOptions, retrieval::SearchFailure> {
+        let changed_since = self
+            .changed_since
+            .map(|since| timestamp::parse_since(&since, now))
+            .transpose()
+            .map_err(retrieval::SearchFailure::InvalidQuery)?;
+        Ok(retrieval::SearchOptions {
             limit: self.top_n,
             min_score: self.min_score,
             languages: self.lang,
             directories: self.dir,
             include_snippet: self.include_snippet,
             explain: self.explain,
-        }
+            changed_since,
+        })
     }
 }
 
@@ -333,6 +461,119 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             write_index(path, db, postgres, replace_model, tokenizer)
         }
+        #[cfg(feature = "inference")]
+        Command::Update {
+            path,
+            files,
+            commit,
+            store,
+            model_dir,
+            max_tokens,
+        } => {
+            let location = store.locate(&path)?;
+            let request = index_input::UpdateRequest { files, commit };
+            run_update(&location, model_dir.as_deref(), max_tokens, &request)
+        }
+        #[cfg(not(feature = "inference"))]
+        Command::Update { .. } => Err(embedding_unavailable()),
+        Command::Status { path, store, json } => {
+            let report = health::status(&store.locate(&path)?)?;
+            if json {
+                write_report(&report)
+            } else {
+                write_text(&report.text())
+            }
+        }
+        Command::Check {
+            path,
+            store,
+            max_stale_files,
+            model_dir,
+            skip_model,
+            json,
+        } => {
+            let location = store.locate(&path)?;
+            let status = health::status(&location)?;
+            let model = if skip_model {
+                health::ModelCheck::Skipped("--skip-model was passed")
+            } else {
+                model_check(&status, model_dir.as_deref())
+            };
+            let options = health::CheckOptions { max_stale_files };
+            let report = health::evaluate(&status, &model, &options, timestamp::now_ms());
+            if json {
+                write_report(&report)?;
+            } else {
+                write_text(&report.text())?;
+            }
+            if report.passed {
+                Ok(())
+            } else {
+                Err(io::Error::other("a required health policy failed").into())
+            }
+        }
+        Command::Health { path, store } => write_report(&health::health(&store.locate(&path)?)),
+        Command::Doctor {
+            path,
+            store,
+            model_dir,
+            json,
+        } => {
+            let location = store.locate(&path)?;
+            let report = health::doctor(&location, describe_model(model_dir));
+            if json {
+                write_report(&report)?;
+            } else {
+                write_text(&report.text())?;
+            }
+            if report.passed {
+                Ok(())
+            } else {
+                Err(io::Error::other("a required check failed").into())
+            }
+        }
+        Command::Prune {
+            path,
+            store,
+            dry_run,
+            json,
+        } => {
+            let target_root = path.canonicalize()?;
+            let db = store
+                .db
+                .clone()
+                .unwrap_or_else(|| target_root.join(location::DEFAULT_SQLITE_NAME));
+            let connection;
+            let target = if store.postgres {
+                connection = location::database_url()?;
+                storage::Target::Postgres(&connection)
+            } else {
+                storage::Target::Sqlite(&db)
+            };
+            let report = storage::prune(target, dry_run, |root| {
+                matches!(Path::new(root).try_exists(), Ok(false))
+            })?;
+            if json {
+                write_report(&report)
+            } else {
+                write_text(&prune_text(&report))
+            }
+        }
+        Command::InstallHook {
+            path,
+            store,
+            model_dir,
+            force,
+        } => {
+            let location = store.locate(&path)?;
+            let command = hook_command(&location, model_dir.as_deref())?;
+            let paths = hooks::locate(&location.root, &command)?;
+            write_report(&hooks::install(&paths, &command, force)?)
+        }
+        Command::UninstallHook { path } => {
+            let root = walker::ScanRoot::open(&path)?;
+            write_report(&hooks::uninstall(&hooks::locate(&root, "")?)?)
+        }
         Command::Commits { path, limit } => write_report(&commits::recent(&path, limit as usize)?),
         Command::Scan { path } => write_report(&walker::scan(&path)?),
         Command::Eval(args) => evaluation::run(args),
@@ -345,7 +586,21 @@ fn run() -> Result<(), Box<dyn Error>> {
         } => {
             options.reject_unsupported()?;
             let format = options.format();
-            let options = options.into_options();
+            let options = options.into_options(timestamp::now_ms())?;
+            let Some(query) = query else {
+                let since = options
+                    .changed_since
+                    .ok_or(retrieval::SearchFailure::InvalidQuery(
+                        "search needs a query unless --changed-since lists changed files",
+                    ))?;
+                options.validate()?;
+                let scope = retrieval::SearchScope::from(scope).resolve()?;
+                let report = health::changed(scope.location(), since, options.limit as usize)?;
+                return match format {
+                    OutputFormat::Json => write_report(&report),
+                    OutputFormat::Pretty | OutputFormat::Compact => write_text(&report.text()),
+                };
+            };
             retrieval::validate_query(&query)?;
             let filter = options.validate()?;
             let scope = retrieval::SearchScope::from(scope).resolve()?;
@@ -409,28 +664,123 @@ fn write_index(
         )
         .into());
     }
-    let root = walker::ScanRoot::open(&path)?;
-    let db = db.unwrap_or_else(|| root.path().join(".cidx-rust.db"));
-    let connection;
-    let target = if postgres {
-        connection = std::env::var("CIDX_DATABASE_URL")
-            .map_err(|_| io::Error::other("--postgres requires CIDX_DATABASE_URL"))?;
-        index_input::IndexTarget::Postgres(&connection)
-    } else {
-        index_input::IndexTarget::Sqlite(&db)
-    };
+    let location = location::Location::open(&path, db.as_deref(), postgres)?;
     let report = index_input::persist(
-        &root,
+        &location,
         tokenizer.model_dir.as_deref(),
         usize::from(tokenizer.max_tokens),
-        target,
         if replace_model {
             storage::ModelPolicy::Replace
         } else {
             storage::ModelPolicy::RequireMatch
         },
+        timestamp::now_ms(),
     )?;
     write_report(&report)
+}
+
+#[cfg(feature = "inference")]
+fn run_update(
+    location: &location::Location,
+    model_dir: Option<&Path>,
+    max_tokens: u16,
+    request: &index_input::UpdateRequest,
+) -> Result<(), Box<dyn Error>> {
+    index_input::check_update(location, request)?;
+    let (model, identity) = model::load(model_dir)?;
+    write_report(&index_input::update(
+        location,
+        &model,
+        &identity,
+        usize::from(max_tokens),
+        request,
+        timestamp::now_ms(),
+    )?)
+}
+
+/// Compares the model a search would load with the stored identity.
+#[cfg(feature = "inference")]
+fn model_check(status: &health::StatusReport, model_dir: Option<&Path>) -> health::ModelCheck {
+    let Some(stored) = &status.model else {
+        return health::ModelCheck::Skipped("no stored model to compare");
+    };
+    match model::load(model_dir) {
+        Ok((_, identity)) => match identity.require_stored(stored) {
+            Ok(()) => health::ModelCheck::Matched,
+            Err(error) => {
+                health::ModelCheck::Mismatched(format!("{error}{}", hint(error.as_ref())))
+            }
+        },
+        Err(error) => {
+            health::ModelCheck::Unavailable(format!("could not load the embedding model: {error}"))
+        }
+    }
+}
+
+#[cfg(not(feature = "inference"))]
+fn model_check(_: &health::StatusReport, _: Option<&Path>) -> health::ModelCheck {
+    health::ModelCheck::Skipped("this build cannot load embedding models")
+}
+
+#[cfg(not(feature = "inference"))]
+fn embedding_unavailable() -> Box<dyn Error> {
+    io::Error::other("writing embeddings requires a build with --features mlx or inference").into()
+}
+
+/// Finds the tokenizer the model commands would use, without loading inference weights.
+fn describe_model(model_dir: Option<PathBuf>) -> Result<String, String> {
+    let options = TokenizerOptions {
+        tokenizer: None,
+        model_dir,
+        max_tokens: FullTokenizer::MAX_TOKENS as u16,
+    };
+    options
+        .load()
+        .map(|tokenizer| format!("found a model with tokenizer {}", tokenizer.fingerprint()))
+        .map_err(|error| format!("{error}. Run cidx model fetch or pass --model-dir"))
+}
+
+/// The update command a post-commit hook runs for this location.
+fn hook_command(
+    location: &location::Location,
+    model_dir: Option<&Path>,
+) -> Result<String, Box<dyn Error>> {
+    let utf8 = |path: &Path| {
+        path.to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| io::Error::other("hook paths must be valid UTF-8"))
+    };
+    let cidx = std::env::current_exe()?.canonicalize()?;
+    let mut arguments = vec![location.key.clone()];
+    match location.sqlite_path() {
+        Some(db) => arguments.extend(["--db".to_owned(), utf8(db)?]),
+        None => arguments.push("--postgres".to_owned()),
+    }
+    if let Some(model_dir) = model_dir {
+        arguments.extend(["--model-dir".to_owned(), utf8(&model_dir.canonicalize()?)?]);
+    }
+    Ok(hooks::update_command(&utf8(&cidx)?, &arguments))
+}
+
+fn prune_text(report: &storage::PruneReport) -> String {
+    if report.is_clean() {
+        return "Nothing to prune.\n".to_owned();
+    }
+    let verb = if report.dry_run {
+        "Would remove"
+    } else {
+        "Removed"
+    };
+    let mut output = format!(
+        "{verb} {} embeddings, {} file states and {} keyword rows.\n",
+        report.embeddings, report.files, report.keyword_rows
+    );
+    for root in &report.roots {
+        output.push_str(&format!(
+            "{verb} the snapshot of missing directory {root}\n"
+        ));
+    }
+    output
 }
 
 #[cfg(not(feature = "inference"))]
@@ -441,10 +791,7 @@ fn write_index(
     _: bool,
     _: TokenizerOptions,
 ) -> Result<(), Box<dyn Error>> {
-    Err(
-        io::Error::other("writing embeddings requires a build with --features mlx or inference")
-            .into(),
-    )
+    Err(embedding_unavailable())
 }
 
 fn write_report(report: &impl Serialize) -> Result<(), Box<dyn Error>> {
@@ -454,7 +801,6 @@ fn write_report(report: &impl Serialize) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-#[cfg(feature = "inference")]
 fn write_text(text: &str) -> Result<(), Box<dyn Error>> {
     io::stdout().lock().write_all(text.as_bytes())?;
     Ok(())

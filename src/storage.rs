@@ -3,13 +3,21 @@ mod search;
 #[cfg(any(feature = "inference", test))]
 pub(crate) use search::{CandidateQuery, SnapshotReader};
 #[cfg(feature = "inference")]
-pub(crate) use search::{read_postgres, read_sqlite, resolve_sqlite_search_path};
+pub(crate) use search::{read_postgres, read_sqlite};
+mod state;
+pub(crate) use state::{
+    IndexState, SnapshotState, StoredCoverage, StoredFile, StoredIdentity, read_state,
+};
+mod prune;
+pub(crate) use prune::{PruneReport, prune};
 
+#[cfg(any(feature = "inference", test))]
+use std::collections::HashMap;
 use std::{
     error::Error,
     fs::OpenOptions,
     io::{self, Read},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 #[cfg(unix)]
@@ -18,7 +26,7 @@ use postgres::{Client, Config, NoTls};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::Serialize;
 
-const SCHEMA_VERSION: i32 = 3;
+pub(crate) const SCHEMA_VERSION: i32 = 4;
 const SQLITE_APPLICATION_ID: i32 = i32::from_be_bytes(*b"CIRS");
 const POSTGRES_FORMAT_ID: &str = "cidx-rust";
 const POSTGRES_MIGRATION_LOCK: i64 = i64::from_be_bytes(*b"CIDXRUST");
@@ -27,14 +35,32 @@ const SQLITE_METADATA_MIGRATION: &str =
     include_str!("../migrations/0001_index_metadata.sqlite.sql");
 const SQLITE_EMBEDDINGS_MIGRATION: &str = include_str!("../migrations/0002_embeddings.sqlite.sql");
 const SQLITE_LEXICAL_MIGRATION: &str = include_str!("../migrations/0003_lexical.sqlite.sql");
+const SQLITE_FILE_STATE_MIGRATION: &str = include_str!("../migrations/0004_file_state.sqlite.sql");
 const POSTGRES_METADATA_MIGRATION: &str = include_str!("../migrations/0001_index_metadata.pg.sql");
 const POSTGRES_EMBEDDINGS_MIGRATION: &str = include_str!("../migrations/0002_embeddings.pg.sql");
 const POSTGRES_LEXICAL_MIGRATION: &str = include_str!("../migrations/0003_lexical.pg.sql");
+const POSTGRES_FILE_STATE_MIGRATION: &str = include_str!("../migrations/0004_file_state.pg.sql");
 
 #[derive(Serialize)]
 pub(super) struct InitReport {
     backend: &'static str,
     schema_version: i32,
+}
+
+/// Where an index lives: a SQLite file or the PostgreSQL connection settings.
+#[derive(Clone, Copy)]
+pub(crate) enum Target<'a> {
+    Sqlite(&'a Path),
+    Postgres(&'a str),
+}
+
+impl Target<'_> {
+    pub(crate) fn backend(self) -> &'static str {
+        match self {
+            Self::Sqlite(_) => "sqlite",
+            Self::Postgres(_) => "postgres",
+        }
+    }
 }
 
 #[cfg(any(feature = "inference", test))]
@@ -77,7 +103,75 @@ pub(super) struct IndexedEmbedding {
     pub(super) end_line: Option<usize>,
     pub(super) symbol: Option<String>,
     pub(super) content: String,
+    /// Commit time in Unix milliseconds. Chunks have none.
+    pub(super) committed_at: Option<i64>,
     pub(super) embedding: Vec<f32>,
+}
+
+/// The content a snapshot holds for one eligible file.
+#[cfg(any(feature = "inference", test))]
+pub(crate) struct FileState {
+    pub(crate) path: String,
+    pub(crate) sha256: String,
+    pub(crate) chunks: usize,
+}
+
+/// What the walk saw when the snapshot was written.
+#[cfg(any(feature = "inference", test))]
+pub(crate) struct Coverage {
+    pub(crate) revision: Option<String>,
+    pub(crate) rules: String,
+    pub(crate) rules_sha256: String,
+    pub(crate) eligible_files: usize,
+}
+
+/// One transaction's changes to a root's snapshot.
+#[cfg(any(feature = "inference", test))]
+pub(crate) struct WriteSet {
+    /// Replaces every row of the root. Otherwise only the listed files and commits change, and
+    /// the root must already hold a snapshot with coverage under the same model.
+    pub(crate) full: bool,
+    /// Files whose chunks `rows` replace.
+    pub(crate) files: Vec<FileState>,
+    pub(crate) removed_files: Vec<String>,
+    pub(crate) removed_commits: Vec<String>,
+    /// Chunks of `files` and commits to add.
+    pub(crate) rows: Vec<IndexedEmbedding>,
+    pub(crate) coverage: Coverage,
+    /// Unix milliseconds.
+    pub(crate) written_at: i64,
+}
+
+#[cfg(any(feature = "inference", test))]
+impl WriteSet {
+    /// Keys whose rows this write deletes before inserting, by stored kind.
+    fn replaced_keys(&self) -> Vec<(&'static str, &str)> {
+        let files = self
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .chain(self.removed_files.iter().map(String::as_str))
+            .map(|path| ("chunk", path));
+        let commits = self
+            .removed_commits
+            .iter()
+            .map(String::as_str)
+            .chain(
+                self.rows
+                    .iter()
+                    .filter(|row| row.kind == "commit")
+                    .map(|row| row.key.as_str()),
+            )
+            .map(|hash| ("commit", hash));
+        files.chain(commits).collect()
+    }
+
+    fn indexed_at(&self, file: &FileState, prior: &HashMap<String, (String, i64)>) -> i64 {
+        prior
+            .get(&file.path)
+            .filter(|(sha256, _)| *sha256 == file.sha256)
+            .map_or(self.written_at, |(_, at)| *at)
+    }
 }
 
 #[cfg(any(feature = "inference", test))]
@@ -183,6 +277,17 @@ impl IndexIdentity {
         i32::try_from(self.dimensions).map_err(io::Error::other)
     }
 
+    #[cfg(feature = "inference")]
+    /// Fails with a model mismatch unless the stored identity is this one.
+    pub(crate) fn require_stored(&self, stored: &StoredIdentity) -> Result<(), Box<dyn Error>> {
+        let dimensions = self.validate(&[])?;
+        self.require_match(
+            (&stored.backend, &stored.fingerprint, stored.dimensions),
+            dimensions,
+        )?;
+        Ok(())
+    }
+
     fn require_match(
         &self,
         stored: (&str, &str, i32),
@@ -258,6 +363,18 @@ fn check_sqlite_header(path: &Path) -> io::Result<()> {
     Err(io::Error::other("SQLite database does not belong to cidx"))
 }
 
+pub(crate) fn resolve_sqlite_search_path(path: &Path) -> io::Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("SQLite index path must name a file"))?;
+    // Canonicalize only the parent so SQLite can still refuse a final symlink.
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("SQLite index path must have a parent directory"))?;
+    Ok(parent.canonicalize()?.join(name))
+}
+
 fn open_sqlite(path: &Path) -> Result<Connection, Box<dyn Error>> {
     let path = std::path::absolute(path)?;
     let name = path
@@ -279,19 +396,27 @@ fn open_sqlite(path: &Path) -> Result<Connection, Box<dyn Error>> {
 }
 
 fn migrate_sqlite(transaction: &Connection) -> Result<(), Box<dyn Error>> {
-    match sqlite_state(transaction)? {
-        SqliteState::Empty => transaction.execute_batch(
-            &[
-                SQLITE_METADATA_MIGRATION,
-                SQLITE_EMBEDDINGS_MIGRATION,
-                SQLITE_LEXICAL_MIGRATION,
-            ]
-            .concat(),
-        )?,
-        SqliteState::Owned(1) => transaction
-            .execute_batch(&[SQLITE_EMBEDDINGS_MIGRATION, SQLITE_LEXICAL_MIGRATION].concat())?,
-        SqliteState::Owned(2) => transaction.execute_batch(SQLITE_LEXICAL_MIGRATION)?,
-        SqliteState::Owned(version) => check_version("SQLite", version)?,
+    let pending: &[&str] = match sqlite_state(transaction)? {
+        SqliteState::Empty => &[
+            SQLITE_METADATA_MIGRATION,
+            SQLITE_EMBEDDINGS_MIGRATION,
+            SQLITE_LEXICAL_MIGRATION,
+            SQLITE_FILE_STATE_MIGRATION,
+        ],
+        SqliteState::Owned(1) => &[
+            SQLITE_EMBEDDINGS_MIGRATION,
+            SQLITE_LEXICAL_MIGRATION,
+            SQLITE_FILE_STATE_MIGRATION,
+        ],
+        SqliteState::Owned(2) => &[SQLITE_LEXICAL_MIGRATION, SQLITE_FILE_STATE_MIGRATION],
+        SqliteState::Owned(3) => &[SQLITE_FILE_STATE_MIGRATION],
+        SqliteState::Owned(version) => {
+            check_version("SQLite", version)?;
+            &[]
+        }
+    };
+    if !pending.is_empty() {
+        transaction.execute_batch(&pending.concat())?;
     }
     match sqlite_state(transaction)? {
         SqliteState::Empty => {
@@ -301,12 +426,15 @@ fn migrate_sqlite(transaction: &Connection) -> Result<(), Box<dyn Error>> {
     }
     transaction
         .prepare(
-            "SELECT r.backend, r.fingerprint, r.dimensions, r.lexical, e.kind, e.key,
-                    e.ordinal, e.title, e.start_line, e.end_line, e.symbol, e.content,
-                    e.embedding, t.names, t.body, t.scope
+            "SELECT r.backend, r.fingerprint, r.dimensions, r.lexical, r.revision, r.rules,
+                    r.rules_sha256, r.eligible_files, r.indexed_files, r.indexed_at, r.updated_at,
+                    e.kind, e.key, e.ordinal, e.title, e.start_line, e.end_line, e.symbol,
+                    e.content, e.committed_at, e.embedding, t.names, t.body, t.scope,
+                    f.path, f.sha256, f.chunks, f.indexed_at, f.revision
              FROM repositories r JOIN embeddings e ON e.root = r.root
              JOIN embedding_terms t ON (t.root, t.kind, t.key, t.ordinal)
-                 = (e.root, e.kind, e.key, e.ordinal) LIMIT 0",
+                 = (e.root, e.kind, e.key, e.ordinal)
+             JOIN files f ON f.root = r.root LIMIT 0",
         )
         .map_err(|_| io::Error::other("incomplete SQLite snapshot schema"))?;
     Ok(())
@@ -390,8 +518,13 @@ fn migrate_postgres(client: &mut Client) -> Result<(), Box<dyn Error>> {
         1 => &[
             ("embeddings", POSTGRES_EMBEDDINGS_MIGRATION),
             ("keyword search", POSTGRES_LEXICAL_MIGRATION),
+            ("file state", POSTGRES_FILE_STATE_MIGRATION),
         ],
-        2 => &[("keyword search", POSTGRES_LEXICAL_MIGRATION)],
+        2 => &[
+            ("keyword search", POSTGRES_LEXICAL_MIGRATION),
+            ("file state", POSTGRES_FILE_STATE_MIGRATION),
+        ],
+        3 => &[("file state", POSTGRES_FILE_STATE_MIGRATION)],
         version => {
             check_version("PostgreSQL", version)?;
             &[]
@@ -409,10 +542,13 @@ fn migrate_postgres(client: &mut Client) -> Result<(), Box<dyn Error>> {
     }
     transaction
         .prepare(
-            "SELECT r.backend, r.fingerprint, r.dimensions, r.lexical, e.kind, e.key,
-                    e.ordinal, e.title, e.start_line, e.end_line, e.symbol, e.content,
-                    e.terms, e.embedding
-             FROM cidx_rust.repositories r JOIN cidx_rust.embeddings e ON e.root = r.root LIMIT 0",
+            "SELECT r.backend, r.fingerprint, r.dimensions, r.lexical, r.revision, r.rules,
+                    r.rules_sha256, r.eligible_files, r.indexed_files, r.indexed_at, r.updated_at,
+                    e.kind, e.key, e.ordinal, e.title, e.start_line, e.end_line, e.symbol,
+                    e.content, e.committed_at, e.terms, e.embedding,
+                    f.path, f.sha256, f.chunks, f.indexed_at, f.revision
+             FROM cidx_rust.repositories r JOIN cidx_rust.embeddings e ON e.root = r.root
+             JOIN cidx_rust.files f ON f.root = r.root LIMIT 0",
         )
         .map_err(|_| io::Error::other("incomplete PostgreSQL snapshot schema"))?;
     transaction.commit()?;
@@ -441,7 +577,7 @@ pub(super) fn check_sqlite_model(
         return Ok(());
     }
     let dimensions = identity.validate(&[])?;
-    let path = search::resolve_sqlite_search_path(path)?;
+    let path = resolve_sqlite_search_path(path)?;
     if !path.try_exists()? {
         return Ok(());
     }
@@ -456,8 +592,9 @@ pub(super) fn check_sqlite_model(
     let stored: Option<(String, String, i32)> = match sqlite_state(&connection)? {
         SqliteState::Empty | SqliteState::Owned(1) => None,
         SqliteState::Owned(version) => {
-            // Version 2 has the same identity columns and upgrades when the snapshot is written.
-            if version != 2 {
+            // Older versions have the same identity columns and upgrade when the snapshot is
+            // written.
+            if !(2..SCHEMA_VERSION).contains(&version) {
                 check_version("SQLite", version)?;
             }
             connection
@@ -514,54 +651,142 @@ pub(super) fn check_postgres_model(
     Ok(())
 }
 
+/// Checks the stored repository row a write may change, after any identity upsert.
+#[cfg(any(feature = "inference", test))]
+fn require_writable(
+    identity: &IndexIdentity,
+    dimensions: i32,
+    write: &WriteSet,
+    stored: Option<((&str, &str, i32), bool, bool)>,
+) -> Result<(), Box<dyn Error>> {
+    use crate::retrieval::SearchFailure;
+
+    let Some((stored, lexical, covered)) = stored else {
+        return Err(SearchFailure::MissingSnapshot.into());
+    };
+    identity.require_match(stored, dimensions)?;
+    if !write.full && !lexical {
+        return Err(SearchFailure::ReindexRequired.into());
+    }
+    if !write.full && !covered {
+        return Err(SearchFailure::CoverageRequired.into());
+    }
+    Ok(())
+}
+
 #[cfg(any(feature = "inference", test))]
 pub(super) fn write_sqlite(
     path: &Path,
     root: &str,
     identity: &IndexIdentity,
     policy: ModelPolicy,
-    rows: &[IndexedEmbedding],
+    write: &WriteSet,
     validate_root: impl FnOnce() -> io::Result<()>,
 ) -> Result<(), Box<dyn Error>> {
-    let dimensions = identity.validate(rows)?;
+    use rusqlite::OptionalExtension;
+
+    let dimensions = identity.validate(&write.rows)?;
     let mut connection = open_sqlite(path)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     migrate_sqlite(&transaction)?;
-    transaction.execute(
-        &format!(
-            "INSERT INTO repositories (root, backend, fingerprint, dimensions)
-             VALUES (?1, ?2, ?3, ?4) ON CONFLICT (root) {}",
-            policy.repository_conflict()
-        ),
-        rusqlite::params![root, identity.backend, identity.fingerprint, dimensions],
+    if write.full {
+        transaction.execute(
+            &format!(
+                "INSERT INTO repositories (root, backend, fingerprint, dimensions)
+                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT (root) {}",
+                policy.repository_conflict()
+            ),
+            rusqlite::params![root, identity.backend, identity.fingerprint, dimensions],
+        )?;
+    }
+    let stored: Option<(String, String, i32, bool, bool)> = transaction
+        .query_row(
+            "SELECT backend, fingerprint, dimensions, lexical, rules_sha256 IS NOT NULL
+             FROM repositories WHERE root = ?1",
+            [root],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    require_writable(
+        identity,
+        dimensions,
+        write,
+        stored
+            .as_ref()
+            .map(|(backend, fingerprint, width, lexical, covered)| {
+                (
+                    (backend.as_str(), fingerprint.as_str(), *width),
+                    *lexical,
+                    *covered,
+                )
+            }),
     )?;
-    let (backend, fingerprint, width): (String, String, i32) = transaction.query_row(
-        "SELECT backend, fingerprint, dimensions FROM repositories WHERE root = ?1",
-        [root],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
-    identity.require_match((&backend, &fingerprint, width), dimensions)?;
-    transaction.execute(
-        "UPDATE repositories SET lexical = 1 WHERE root = ?1",
-        [root],
-    )?;
+    let prior: HashMap<String, (String, i64)> = {
+        let mut statement =
+            transaction.prepare("SELECT path, sha256, indexed_at FROM files WHERE root = ?1")?;
+        statement
+            .query_map([root], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?
+            .collect::<Result<_, _>>()?
+    };
     let scope = keyword_scope(root);
-    transaction.execute(
-        "DELETE FROM embedding_terms WHERE embedding_terms MATCH ?1 AND root = ?2",
-        rusqlite::params![format!("scope : \"{scope}\""), root],
-    )?;
-    transaction.execute("DELETE FROM embeddings WHERE root = ?1", [root])?;
+    let scope_match = format!("scope : \"{scope}\"");
+    if write.full {
+        transaction.execute(
+            "DELETE FROM embedding_terms WHERE embedding_terms MATCH ?1 AND root = ?2",
+            rusqlite::params![scope_match, root],
+        )?;
+        transaction.execute("DELETE FROM embeddings WHERE root = ?1", [root])?;
+        transaction.execute("DELETE FROM files WHERE root = ?1", [root])?;
+    } else {
+        transaction.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS replaced_keys (
+                 kind TEXT NOT NULL, key TEXT NOT NULL, PRIMARY KEY (kind, key)
+             );
+             DELETE FROM temp.replaced_keys;",
+        )?;
+        {
+            let mut insert = transaction
+                .prepare("INSERT OR IGNORE INTO temp.replaced_keys (kind, key) VALUES (?1, ?2)")?;
+            for (kind, key) in write.replaced_keys() {
+                insert.execute([kind, key])?;
+            }
+        }
+        transaction.execute(
+            "DELETE FROM embedding_terms WHERE embedding_terms MATCH ?1 AND root = ?2
+             AND (kind, key) IN (SELECT kind, key FROM temp.replaced_keys)",
+            rusqlite::params![scope_match, root],
+        )?;
+        transaction.execute(
+            "DELETE FROM embeddings WHERE root = ?1
+             AND (kind, key) IN (SELECT kind, key FROM temp.replaced_keys)",
+            [root],
+        )?;
+        transaction.execute(
+            "DELETE FROM files WHERE root = ?1
+             AND path IN (SELECT key FROM temp.replaced_keys WHERE kind = 'chunk')",
+            [root],
+        )?;
+    }
     {
         let mut insert = transaction.prepare(
             "INSERT INTO embeddings
-             (root, kind, key, ordinal, title, start_line, end_line, symbol, content, embedding)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             (root, kind, key, ordinal, title, start_line, end_line, symbol, content,
+              committed_at, embedding)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?;
         let mut insert_terms = transaction.prepare(
             "INSERT INTO embedding_terms (names, body, scope, root, kind, key, ordinal)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )?;
-        for row in rows {
+        for row in &write.rows {
             let bytes: Vec<u8> = row
                 .embedding
                 .iter()
@@ -578,6 +803,7 @@ pub(super) fn write_sqlite(
                 row.end_line.map(i64::try_from).transpose()?,
                 row.symbol,
                 row.content,
+                row.committed_at,
                 bytes,
             ])?;
             let (names, body) = row.keyword_terms();
@@ -591,7 +817,37 @@ pub(super) fn write_sqlite(
                 ordinal,
             ])?;
         }
+        let mut insert_file = transaction.prepare(
+            "INSERT INTO files (root, path, sha256, chunks, indexed_at, revision)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        for file in &write.files {
+            insert_file.execute(rusqlite::params![
+                root,
+                file.path,
+                file.sha256,
+                i64::try_from(file.chunks)?,
+                write.indexed_at(file, &prior),
+                write.coverage.revision,
+            ])?;
+        }
     }
+    let coverage = &write.coverage;
+    transaction.execute(
+        "UPDATE repositories SET lexical = 1, revision = ?2, rules = ?3, rules_sha256 = ?4,
+             eligible_files = ?5, indexed_files = (SELECT count(*) FROM files WHERE root = ?1),
+             updated_at = ?6, indexed_at = CASE WHEN ?7 THEN ?6 ELSE indexed_at END
+         WHERE root = ?1",
+        rusqlite::params![
+            root,
+            coverage.revision,
+            coverage.rules,
+            coverage.rules_sha256,
+            i64::try_from(coverage.eligible_files)?,
+            write.written_at,
+            write.full,
+        ],
+    )?;
     validate_root()?;
     transaction.commit()?;
     Ok(())
@@ -603,44 +859,80 @@ pub(super) fn write_postgres(
     root: &str,
     identity: &IndexIdentity,
     policy: ModelPolicy,
-    rows: &[IndexedEmbedding],
+    write: &WriteSet,
     validate_root: impl FnOnce() -> io::Result<()>,
 ) -> Result<(), Box<dyn Error>> {
-    let dimensions = identity.validate(rows)?;
+    let dimensions = identity.validate(&write.rows)?;
     let mut client = connect_postgres(connection)?;
     migrate_postgres(&mut client)?;
     let mut transaction = client.transaction()?;
     transaction.batch_execute("SET LOCAL search_path = pg_catalog")?;
-    transaction.execute(
-        &format!(
-            "INSERT INTO cidx_rust.repositories (root, backend, fingerprint, dimensions)
-             VALUES ($1, $2, $3, $4) ON CONFLICT (root) {}",
-            policy.repository_conflict()
-        ),
-        &[&root, &identity.backend, &identity.fingerprint, &dimensions],
-    )?;
-    // Serialize identity checks and snapshot replacement for the same root.
-    let stored = transaction.query_one(
-        "SELECT backend, fingerprint, dimensions FROM cidx_rust.repositories
-         WHERE root = $1 FOR UPDATE",
+    if write.full {
+        transaction.execute(
+            &format!(
+                "INSERT INTO cidx_rust.repositories (root, backend, fingerprint, dimensions)
+                 VALUES ($1, $2, $3, $4) ON CONFLICT (root) {}",
+                policy.repository_conflict()
+            ),
+            &[&root, &identity.backend, &identity.fingerprint, &dimensions],
+        )?;
+    }
+    // Serialize identity checks and snapshot changes for the same root.
+    let stored = transaction.query_opt(
+        "SELECT backend, fingerprint, dimensions, lexical, rules_sha256 IS NOT NULL
+         FROM cidx_rust.repositories WHERE root = $1 FOR UPDATE",
         &[&root],
     )?;
-    identity.require_match(
-        (stored.try_get(0)?, stored.try_get(1)?, stored.try_get(2)?),
-        dimensions,
-    )?;
-    transaction.execute(
-        "UPDATE cidx_rust.repositories SET lexical = true WHERE root = $1",
-        &[&root],
-    )?;
-    transaction.execute("DELETE FROM cidx_rust.embeddings WHERE root = $1", &[&root])?;
+    let stored = stored
+        .as_ref()
+        .map(|row| -> Result<_, postgres::Error> {
+            Ok((
+                (row.try_get(0)?, row.try_get(1)?, row.try_get(2)?),
+                row.try_get(3)?,
+                row.try_get(4)?,
+            ))
+        })
+        .transpose()?;
+    require_writable(identity, dimensions, write, stored)?;
+    let prior: HashMap<String, (String, i64)> = transaction
+        .query(
+            "SELECT path, sha256, indexed_at FROM cidx_rust.files WHERE root = $1",
+            &[&root],
+        )?
+        .iter()
+        .map(|row| Ok((row.try_get(0)?, (row.try_get(1)?, row.try_get(2)?))))
+        .collect::<Result<_, postgres::Error>>()?;
+    if write.full {
+        transaction.execute("DELETE FROM cidx_rust.embeddings WHERE root = $1", &[&root])?;
+        transaction.execute("DELETE FROM cidx_rust.files WHERE root = $1", &[&root])?;
+    } else {
+        let keys = write.replaced_keys();
+        for kind in ["chunk", "commit"] {
+            let selected: Vec<&str> = keys
+                .iter()
+                .filter(|(stored, _)| *stored == kind)
+                .map(|(_, key)| *key)
+                .collect();
+            transaction.execute(
+                "DELETE FROM cidx_rust.embeddings WHERE root = $1 AND kind = $2 AND key = ANY($3)",
+                &[&root, &kind, &selected],
+            )?;
+            if kind == "chunk" {
+                transaction.execute(
+                    "DELETE FROM cidx_rust.files WHERE root = $1 AND path = ANY($2)",
+                    &[&root, &selected],
+                )?;
+            }
+        }
+    }
     let insert = transaction.prepare(
         "INSERT INTO cidx_rust.embeddings
-         (root, kind, key, ordinal, title, start_line, end_line, symbol, content, terms, embedding)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text::tsvector,
-                 $11::text::public.vector)",
+         (root, kind, key, ordinal, title, start_line, end_line, symbol, content, committed_at,
+          terms, embedding)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::text::tsvector,
+                 $12::text::public.vector)",
     )?;
-    for row in rows {
+    for row in &write.rows {
         let components: Vec<_> = row.embedding.iter().map(f32::to_string).collect();
         let vector = format!("[{}]", components.join(","));
         let (names, body) = row.keyword_terms();
@@ -656,14 +948,79 @@ pub(super) fn write_postgres(
                 &row.end_line.map(i64::try_from).transpose()?,
                 &row.symbol,
                 &row.content,
+                &row.committed_at,
                 &tsvector_literal(&names, &body),
                 &vector,
             ],
         )?;
     }
+    let insert_file = transaction.prepare(
+        "INSERT INTO cidx_rust.files (root, path, sha256, chunks, indexed_at, revision)
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )?;
+    for file in &write.files {
+        transaction.execute(
+            &insert_file,
+            &[
+                &root,
+                &file.path,
+                &file.sha256,
+                &i64::try_from(file.chunks)?,
+                &write.indexed_at(file, &prior),
+                &write.coverage.revision,
+            ],
+        )?;
+    }
+    let coverage = &write.coverage;
+    transaction.execute(
+        "UPDATE cidx_rust.repositories SET lexical = true, revision = $2, rules = $3,
+             rules_sha256 = $4, eligible_files = $5,
+             indexed_files = (SELECT count(*) FROM cidx_rust.files WHERE root = $1),
+             updated_at = $6, indexed_at = CASE WHEN $7 THEN $6 ELSE indexed_at END
+         WHERE root = $1",
+        &[
+            &root,
+            &coverage.revision,
+            &coverage.rules,
+            &coverage.rules_sha256,
+            &i64::try_from(coverage.eligible_files)?,
+            &write.written_at,
+            &write.full,
+        ],
+    )?;
     validate_root()?;
     transaction.commit()?;
     Ok(())
+}
+
+/// A full write of `rows` whose files hold their chunk rows, for storage tests.
+#[cfg(test)]
+pub(crate) fn full_write(rows: Vec<IndexedEmbedding>) -> WriteSet {
+    let mut files: Vec<FileState> = Vec::new();
+    for row in rows.iter().filter(|row| row.kind == "chunk") {
+        match files.iter_mut().find(|file| file.path == row.key) {
+            Some(file) => file.chunks += 1,
+            None => files.push(FileState {
+                path: row.key.clone(),
+                sha256: format!("sha-{}", row.key),
+                chunks: 1,
+            }),
+        }
+    }
+    WriteSet {
+        full: true,
+        coverage: Coverage {
+            revision: Some("a".repeat(40)),
+            rules: "{}".into(),
+            rules_sha256: "rules".into(),
+            eligible_files: files.len(),
+        },
+        files,
+        removed_files: Vec::new(),
+        removed_commits: Vec::new(),
+        rows,
+        written_at: 1_000,
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -729,6 +1086,7 @@ mod snapshot_tests {
             end_line: Some(1),
             symbol: None,
             content,
+            committed_at: None,
             embedding: vec![1.0],
         };
         let many = (0..MAX_INDEXED_TERMS + 10)
@@ -770,6 +1128,7 @@ mod snapshot_tests {
             end_line: Some(2),
             symbol: None,
             content: String::new(),
+            committed_at: None,
             embedding,
         };
         let root = "/fixture";
@@ -778,7 +1137,7 @@ mod snapshot_tests {
             root,
             &identity,
             ModelPolicy::RequireMatch,
-            &[row("first", vec![0.5, -1.0])],
+            &full_write(vec![row("first", vec![0.5, -1.0])]),
             || Ok(()),
         )
         .unwrap();
@@ -789,7 +1148,7 @@ mod snapshot_tests {
                 root,
                 &identity,
                 ModelPolicy::RequireMatch,
-                &[],
+                &full_write(Vec::new()),
                 || Ok(())
             )
             .is_err()
@@ -801,7 +1160,7 @@ mod snapshot_tests {
                 root,
                 &identity,
                 ModelPolicy::RequireMatch,
-                &[row("bad", vec![f32::NAN, 0.0])],
+                &full_write(vec![row("bad", vec![f32::NAN, 0.0])]),
                 || Ok(())
             )
             .is_err()
@@ -812,7 +1171,7 @@ mod snapshot_tests {
                 root,
                 &identity,
                 ModelPolicy::RequireMatch,
-                &[row("stale", vec![1.0, 0.0])],
+                &full_write(vec![row("stale", vec![1.0, 0.0])]),
                 || {
                     Err(io::Error::other(
                         "repository directory changed during the scan",
@@ -828,7 +1187,7 @@ mod snapshot_tests {
                 root,
                 &identity,
                 ModelPolicy::RequireMatch,
-                &duplicate_key,
+                &full_write(duplicate_key.into()),
                 || Ok(())
             )
             .is_err()
@@ -857,7 +1216,7 @@ mod snapshot_tests {
             root,
             &identity,
             ModelPolicy::RequireMatch,
-            &[row("second", vec![1.0, 0.0])],
+            &full_write(vec![row("second", vec![1.0, 0.0])]),
             || Ok(()),
         )
         .unwrap();
@@ -868,14 +1227,14 @@ mod snapshot_tests {
 
         identity.fingerprint = "replacement".into();
         identity.dimensions = 3;
-        let replacement = [row("replaced", vec![0.0, 0.0, 1.0])];
+        let replacement = || full_write(vec![row("replaced", vec![0.0, 0.0, 1.0])]);
         assert!(
             write_sqlite(
                 &path,
                 root,
                 &identity,
                 ModelPolicy::RequireMatch,
-                &replacement,
+                &replacement(),
                 || Ok(())
             )
             .is_err()
@@ -885,7 +1244,7 @@ mod snapshot_tests {
             root,
             &identity,
             ModelPolicy::Replace,
-            &replacement,
+            &replacement(),
             || Ok(()),
         )
         .unwrap();
@@ -927,7 +1286,7 @@ mod snapshot_tests {
             root,
             &identity,
             ModelPolicy::RequireMatch,
-            &[],
+            &full_write(Vec::new()),
             || Ok(()),
         )
         .unwrap();
@@ -941,5 +1300,363 @@ mod snapshot_tests {
         ));
         check_sqlite_model(&path, root, &identity, ModelPolicy::Replace).unwrap();
         check_sqlite_model(&path, "/other", &identity, ModelPolicy::RequireMatch).unwrap();
+    }
+}
+
+/// Backend-independent checks of incremental writes, state reads and pruning. The SQLite tests
+/// and the scratch PostgreSQL test both run them.
+#[cfg(test)]
+pub(crate) mod shared_checks {
+    use super::*;
+    use crate::retrieval::SearchFailure;
+
+    pub(crate) fn identity(fingerprint: &str) -> IndexIdentity {
+        IndexIdentity {
+            backend: "fixture".into(),
+            fingerprint: fingerprint.into(),
+            dimensions: 2,
+            source: "fixture".into(),
+        }
+    }
+
+    pub(crate) fn chunk(key: &str, ordinal: usize, content: &str) -> IndexedEmbedding {
+        IndexedEmbedding {
+            kind: "chunk",
+            key: key.into(),
+            ordinal,
+            title: key.into(),
+            start_line: Some(1),
+            end_line: Some(1),
+            symbol: None,
+            content: content.into(),
+            committed_at: None,
+            embedding: vec![1.0, 0.0],
+        }
+    }
+
+    pub(crate) fn commit(hash: &str) -> IndexedEmbedding {
+        IndexedEmbedding {
+            kind: "commit",
+            key: hash.into(),
+            ordinal: 0,
+            title: format!("subject {hash}"),
+            start_line: None,
+            end_line: None,
+            symbol: None,
+            content: String::new(),
+            committed_at: Some(1_700_000_000_000),
+            embedding: vec![0.0, 1.0],
+        }
+    }
+
+    pub(crate) fn write(
+        target: Target<'_>,
+        root: &str,
+        identity: &IndexIdentity,
+        policy: ModelPolicy,
+        write: &WriteSet,
+    ) -> Result<(), Box<dyn Error>> {
+        match target {
+            Target::Sqlite(path) => write_sqlite(path, root, identity, policy, write, || Ok(())),
+            Target::Postgres(connection) => {
+                write_postgres(connection, root, identity, policy, write, || Ok(()))
+            }
+        }
+    }
+
+    fn failure(result: Result<(), Box<dyn Error>>) -> SearchFailure {
+        *result
+            .expect_err("the write should fail")
+            .downcast::<SearchFailure>()
+            .expect("a search failure")
+    }
+
+    fn change(
+        files: &[(&str, &str, usize)],
+        removed_files: &[&str],
+        rows: Vec<IndexedEmbedding>,
+    ) -> WriteSet {
+        WriteSet {
+            full: false,
+            files: files
+                .iter()
+                .map(|(path, sha256, chunks)| FileState {
+                    path: (*path).into(),
+                    sha256: (*sha256).into(),
+                    chunks: *chunks,
+                })
+                .collect(),
+            removed_files: removed_files.iter().map(|path| (*path).into()).collect(),
+            removed_commits: vec!["c1".into()],
+            rows,
+            coverage: Coverage {
+                revision: Some("b".repeat(40)),
+                rules: "{}".into(),
+                rules_sha256: "rules-2".into(),
+                eligible_files: 2,
+            },
+            written_at: 5_000,
+        }
+    }
+
+    /// Replaces one file, removes another and swaps a commit without touching other files.
+    pub(crate) fn check_incremental_writes(target: Target<'_>) {
+        let root = "/incremental";
+        let model = identity("one");
+        let missing = change(&[], &[], Vec::new());
+        assert!(matches!(
+            failure(write(
+                target,
+                root,
+                &model,
+                ModelPolicy::RequireMatch,
+                &missing
+            )),
+            SearchFailure::MissingSnapshot
+        ));
+        let rows = vec![
+            chunk("keep.rs", 0, "fn keep() {}"),
+            chunk("edit.rs", 0, "fn before() {}"),
+            chunk("edit.rs", 1, "fn before_tail() {}"),
+            chunk("gone.rs", 0, "fn gone() {}"),
+            commit("c1"),
+        ];
+        write(
+            target,
+            root,
+            &model,
+            ModelPolicy::RequireMatch,
+            &full_write(rows),
+        )
+        .unwrap();
+        let before = read_state(target, root).unwrap().unwrap().snapshot.unwrap();
+        assert_eq!(before.files.len(), 3);
+        assert_eq!(before.chunks, 4);
+        assert_eq!(before.commits, ["c1"]);
+        let coverage = before.coverage.unwrap();
+        assert_eq!(coverage.indexed_files, 3);
+        assert_eq!(coverage.indexed_at, Some(1_000));
+
+        let other = identity("two");
+        let edit = change(
+            &[("edit.rs", "sha-edit-2", 1), ("new.rs", "sha-new", 0)],
+            &["gone.rs"],
+            vec![chunk("edit.rs", 0, "fn after() {}"), commit("c2")],
+        );
+        assert!(matches!(
+            failure(write(
+                target,
+                root,
+                &other,
+                ModelPolicy::RequireMatch,
+                &edit
+            )),
+            SearchFailure::ModelMismatch(_)
+        ));
+        write(target, root, &model, ModelPolicy::RequireMatch, &edit).unwrap();
+
+        let state = read_state(target, root).unwrap().unwrap();
+        assert_eq!(state.schema_version, SCHEMA_VERSION);
+        let after = state.snapshot.unwrap();
+        let files: Vec<(&str, &str, i64)> = after
+            .files
+            .iter()
+            .map(|(path, file)| (path.as_str(), file.sha256.as_str(), file.indexed_at))
+            .collect();
+        assert_eq!(
+            files,
+            [
+                ("edit.rs", "sha-edit-2", 5_000),
+                ("keep.rs", "sha-keep.rs", 1_000),
+                ("new.rs", "sha-new", 5_000)
+            ]
+        );
+        assert_eq!((after.chunks, after.chunk_files), (2, 2));
+        assert_eq!(after.commits, ["c2"]);
+        let coverage = after.coverage.unwrap();
+        assert_eq!(
+            (
+                coverage.revision.as_deref(),
+                coverage.rules_sha256.as_str(),
+                coverage.eligible_files,
+                coverage.indexed_files,
+                coverage.indexed_at,
+                coverage.updated_at,
+            ),
+            (
+                Some("b".repeat(40).as_str()),
+                "rules-2",
+                2,
+                3,
+                Some(1_000),
+                Some(5_000)
+            )
+        );
+
+        // A full rewrite keeps the first-indexed time of content that did not change.
+        let mut rewrite = full_write(vec![chunk("keep.rs", 0, "fn keep() {}")]);
+        rewrite.written_at = 9_000;
+        write(target, root, &model, ModelPolicy::RequireMatch, &rewrite).unwrap();
+        let rewritten = read_state(target, root).unwrap().unwrap().snapshot.unwrap();
+        assert_eq!(rewritten.files["keep.rs"].indexed_at, 1_000);
+        assert_eq!(rewritten.coverage.unwrap().indexed_at, Some(9_000));
+    }
+
+    /// Prunes a root whose directory is gone and chunks no file state explains.
+    pub(crate) fn check_prune(target: Target<'_>, orphan_chunk: impl FnOnce()) {
+        let model = identity("one");
+        write(
+            target,
+            "/gone",
+            &model,
+            ModelPolicy::RequireMatch,
+            &full_write(vec![chunk("a.rs", 0, "a"), chunk("b.rs", 0, "b")]),
+        )
+        .unwrap();
+        write(
+            target,
+            "/present",
+            &model,
+            ModelPolicy::RequireMatch,
+            &full_write(vec![chunk("a.rs", 0, "a")]),
+        )
+        .unwrap();
+        orphan_chunk();
+        let is_missing = |root: &str| root == "/gone";
+        let planned = prune(target, true, is_missing).unwrap();
+        assert_eq!(planned.roots, ["/gone"]);
+        assert_eq!((planned.embeddings, planned.files), (3, 2));
+        assert!(
+            read_state(target, "/gone")
+                .unwrap()
+                .unwrap()
+                .snapshot
+                .is_some()
+        );
+        let pruned = prune(target, false, is_missing).unwrap();
+        assert_eq!(
+            (
+                pruned.roots,
+                pruned.embeddings,
+                pruned.files,
+                pruned.keyword_rows
+            ),
+            (
+                planned.roots,
+                planned.embeddings,
+                planned.files,
+                planned.keyword_rows
+            )
+        );
+        assert!(
+            read_state(target, "/gone")
+                .unwrap()
+                .unwrap()
+                .snapshot
+                .is_none()
+        );
+        let present = read_state(target, "/present")
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .unwrap();
+        assert_eq!((present.chunks, present.files.len()), (1, 1));
+        assert!(prune(target, false, is_missing).unwrap().is_clean());
+    }
+}
+
+#[cfg(test)]
+mod file_state_tests {
+    use super::shared_checks::*;
+    use super::*;
+
+    #[test]
+    fn replaces_changed_files_and_prunes_orphans_in_sqlite() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("index.db");
+        assert!(
+            read_state(Target::Sqlite(&path), "/incremental")
+                .unwrap()
+                .is_none()
+        );
+        check_incremental_writes(Target::Sqlite(&path));
+        check_prune(Target::Sqlite(&path), || {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute(
+                    "INSERT INTO embeddings (root, kind, key, ordinal, title, embedding)
+                     VALUES ('/present', 'chunk', 'stray.rs', 0, 'stray', x'0000803f00000000')",
+                    [],
+                )
+                .unwrap();
+        });
+        let connection = Connection::open(&path).unwrap();
+        let counts: (i64, i64) = connection
+            .query_row(
+                "SELECT (SELECT count(*) FROM embeddings), (SELECT count(*) FROM embedding_terms)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(counts.0, counts.1);
+    }
+
+    #[test]
+    fn upgrades_a_keyword_index_without_losing_its_snapshot() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("index.db");
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                &[
+                    SQLITE_METADATA_MIGRATION,
+                    SQLITE_EMBEDDINGS_MIGRATION,
+                    SQLITE_LEXICAL_MIGRATION,
+                ]
+                .concat(),
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO repositories (root, backend, fingerprint, dimensions, lexical)
+                 VALUES ('/legacy', 'fixture', 'one', 2, 1)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO embeddings (root, kind, key, ordinal, title, embedding)
+                 VALUES ('/legacy', 'chunk', 'a.rs', 0, 'a', x'0000803f00000000')",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+        let target = Target::Sqlite(&path);
+        let legacy = read_state(target, "/legacy").unwrap().unwrap();
+        assert_eq!(legacy.schema_version, 3);
+        let snapshot = legacy.snapshot.unwrap();
+        assert!(snapshot.lexical && snapshot.coverage.is_none());
+        assert_eq!(snapshot.chunk_files, 1);
+
+        init_sqlite(&path).unwrap();
+        let upgraded = read_state(target, "/legacy").unwrap().unwrap();
+        assert_eq!(upgraded.schema_version, SCHEMA_VERSION);
+        assert!(upgraded.snapshot.unwrap().coverage.is_none());
+        let update = WriteSet {
+            full: false,
+            ..full_write(Vec::new())
+        };
+        let refused = shared_checks::write(
+            target,
+            "/legacy",
+            &identity("one"),
+            ModelPolicy::RequireMatch,
+            &update,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            refused.downcast_ref(),
+            Some(crate::retrieval::SearchFailure::CoverageRequired)
+        ));
     }
 }

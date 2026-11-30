@@ -1,7 +1,16 @@
 #[cfg(feature = "inference")]
 mod inference;
 #[cfg(feature = "inference")]
-pub(super) use inference::{IndexTarget, persist};
+pub(crate) use inference::{check_update, persist, update};
+
+#[cfg(feature = "inference")]
+/// The files an update considers. With neither field set, it considers every file.
+#[derive(Default)]
+pub(crate) struct UpdateRequest {
+    pub(crate) files: Vec<String>,
+    /// A revision whose changed files, against its first parent, join `files`.
+    pub(crate) commit: Option<String>,
+}
 
 use std::{error::Error, io, path::Path};
 
