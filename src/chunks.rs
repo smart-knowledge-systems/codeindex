@@ -9,6 +9,10 @@ use tree_sitter::{Node, Parser};
 
 use crate::source::SourceKind;
 
+mod managed;
+mod native;
+mod web;
+
 #[derive(Serialize)]
 pub(super) struct ChunkReport {
     pub(super) has_syntax_errors: bool,
@@ -52,30 +56,67 @@ pub(super) struct Chunk {
     tokens: usize,
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Kind {
     Function,
+    Method,
+    Class,
+    Interface,
     Struct,
     Enum,
     Trait,
     Union,
     TypeAlias,
+    Namespace,
+    Module,
+    Property,
+    Constant,
+    Implementation,
+    Object,
+    Test,
+    Heading,
     Text,
 }
 
-impl Kind {
-    fn of(node: Node<'_>) -> Option<Self> {
-        Some(match node.kind() {
-            "function_item" | "function_signature_item" => Self::Function,
-            "struct_item" => Self::Struct,
-            "enum_item" => Self::Enum,
-            "trait_item" => Self::Trait,
-            "union_item" => Self::Union,
-            "type_item" => Self::TypeAlias,
-            _ => return None,
+struct Declaration<'tree, 'src> {
+    kind: Kind,
+    node: Node<'tree>,
+    name: &'src str,
+    body: Option<Node<'tree>>,
+}
+
+impl<'tree, 'src> Declaration<'tree, 'src> {
+    fn named(kind: Kind, node: Node<'tree>, name: Node<'tree>, source: &'src str) -> Option<Self> {
+        let name = source
+            .get(name.byte_range())
+            .filter(|name| !name.is_empty())?;
+        Some(Self {
+            kind,
+            node,
+            name,
+            body: node.child_by_field_name("body"),
         })
     }
+}
+
+fn rust_declaration<'tree, 'src>(
+    node: Node<'tree>,
+    source: &'src str,
+) -> Option<Declaration<'tree, 'src>> {
+    let (kind, field) = match node.kind() {
+        "function_item" | "function_signature_item" => (Kind::Function, "name"),
+        "struct_item" => (Kind::Struct, "name"),
+        "enum_item" => (Kind::Enum, "name"),
+        "trait_item" => (Kind::Trait, "name"),
+        "union_item" => (Kind::Union, "name"),
+        "type_item" => (Kind::TypeAlias, "name"),
+        "mod_item" => (Kind::Module, "name"),
+        "impl_item" => (Kind::Implementation, "type"),
+        "const_item" | "static_item" => (Kind::Constant, "name"),
+        _ => return None,
+    };
+    Declaration::named(kind, node, node.child_by_field_name(field)?, source)
 }
 
 struct Boundary {
@@ -171,17 +212,13 @@ impl<F: Fn(&str, &str) -> gemlet::Result<usize>> Chunker<'_, F> {
         });
     }
 
-    fn declaration(&mut self, declaration: Node<'_>) -> Result<(), Box<dyn Error>> {
-        let (Some(kind), Some(name)) = (
-            Kind::of(declaration),
-            declaration.child_by_field_name("name"),
-        ) else {
-            return Ok(());
-        };
-        if name.is_missing() {
-            return Ok(());
-        }
-        let name = &self.source[name.byte_range()];
+    fn declaration(&mut self, description: Declaration<'_, '_>) -> Result<(), Box<dyn Error>> {
+        let Declaration {
+            kind,
+            node: declaration,
+            name,
+            body,
+        } = description;
         let mut pending = vec![declaration.byte_range()];
         let mut boundaries = None;
         let mut continuation_title = None;
@@ -208,7 +245,7 @@ impl<F: Fn(&str, &str) -> gemlet::Result<usize>> Chunker<'_, F> {
                 continue;
             }
             if boundaries.is_none() {
-                continuation_title = self.continuation_title(declaration)?;
+                continuation_title = self.continuation_title(declaration, body)?;
             }
             let boundaries = boundaries.get_or_insert_with(|| ast_boundaries(declaration));
             let cut = split_point(self.source, &range, boundaries).ok_or_else(|| {
@@ -223,17 +260,21 @@ impl<F: Fn(&str, &str) -> gemlet::Result<usize>> Chunker<'_, F> {
         Ok(())
     }
 
-    fn continuation_title(&self, declaration: Node<'_>) -> gemlet::Result<Option<String>> {
-        let Some(body) = declaration
-            .child_by_field_name("body")
-            .filter(|body| !body.is_missing())
-        else {
+    fn continuation_title(
+        &self,
+        declaration: Node<'_>,
+        body: Option<Node<'_>>,
+    ) -> gemlet::Result<Option<String>> {
+        let Some(body) = body.filter(|body| {
+            declaration.start_byte() < body.start_byte()
+                && body.start_byte() <= declaration.end_byte()
+        }) else {
             return Ok(None);
         };
         let mut comments = Vec::new();
         let mut pending = vec![declaration];
         while let Some(node) = pending.pop() {
-            if matches!(node.kind(), "line_comment" | "block_comment") {
+            if matches!(node.kind(), "comment" | "line_comment" | "block_comment") {
                 comments.push(node.byte_range());
                 continue;
             }
@@ -257,6 +298,58 @@ impl<F: Fn(&str, &str) -> gemlet::Result<usize>> Chunker<'_, F> {
         }
         Ok(Some(signature))
     }
+
+    fn text(&mut self, range: Range<usize>, title: &str) -> Result<(), Box<dyn Error>> {
+        if self.source[range.clone()].trim().is_empty() {
+            return Ok(());
+        }
+        let context = ChunkContext {
+            kind: Kind::Text,
+            name: title,
+            declaration_start_byte: 0,
+            declaration_has_syntax_errors: false,
+        };
+        let start = self
+            .line_starts
+            .partition_point(|&byte| byte <= range.start);
+        let end = self.line_starts.partition_point(|&byte| byte < range.end);
+        let boundaries: Vec<_> = self.line_starts[start..end]
+            .iter()
+            .map(|&byte| Boundary { byte, depth: 0 })
+            .collect();
+        let mut pending: Vec<_> = std::iter::once(range).collect();
+        while let Some(range) = pending.pop() {
+            let tokens = (self.count_tokens)(title, &self.source[range.clone()])?;
+            if tokens <= self.max_tokens {
+                self.push_chunk(range, &context, title, tokens);
+                continue;
+            }
+            let cut = split_point(self.source, &range, &boundaries).ok_or_else(|| {
+                io::Error::other("cannot fit source text with its document prompt")
+            })?;
+            pending.extend([cut..range.end, range.start..cut]);
+        }
+        Ok(())
+    }
+
+    fn fill_gaps(&mut self, title: &str) -> Result<(), Box<dyn Error>> {
+        let mut covered = self
+            .chunks
+            .iter()
+            .map(|chunk| chunk.start_byte..chunk.end_byte)
+            .collect::<Vec<_>>();
+        covered.sort_unstable_by_key(|range| range.start);
+        let mut end = 0;
+        for range in covered {
+            if end < range.start {
+                self.text(end..range.start, title)?;
+            }
+            end = end.max(range.end);
+        }
+        self.text(end..self.source.len(), title)?;
+        self.chunks.sort_by_key(|chunk| chunk.start_byte);
+        Ok(())
+    }
 }
 
 pub(super) fn extract_file(
@@ -265,16 +358,85 @@ pub(super) fn extract_file(
     max_tokens: usize,
     count_tokens: impl Fn(&str, &str) -> gemlet::Result<usize>,
 ) -> Result<ChunkReport, Box<dyn Error>> {
-    match SourceKind::for_path(path) {
-        Some(SourceKind::Rust) => extract(source, max_tokens, count_tokens),
-        Some(SourceKind::Text) => {
-            let title = path.file_name().unwrap_or_default().to_string_lossy();
-            extract_text(source, &title, max_tokens, count_tokens)
-        }
-        None => {
-            Err(io::Error::other("chunks requires a supported source or documentation file").into())
-        }
+    let language = SourceKind::for_path(path).ok_or_else(|| {
+        io::Error::other("chunks requires a supported source or documentation file")
+    })?;
+    let title = path.file_name().unwrap_or_default().to_string_lossy();
+    match language {
+        SourceKind::Text => extract_text(source, &title, max_tokens, count_tokens),
+        language => extract_syntax(language, source, Some(&title), max_tokens, count_tokens),
     }
+}
+
+fn grammar(language: SourceKind) -> Option<tree_sitter::Language> {
+    Some(
+        match language {
+            SourceKind::C => tree_sitter_c::LANGUAGE,
+            SourceKind::Cpp => tree_sitter_cpp::LANGUAGE,
+            SourceKind::Csharp => tree_sitter_c_sharp::LANGUAGE,
+            SourceKind::Elixir => tree_sitter_elixir::LANGUAGE,
+            SourceKind::Go => tree_sitter_go::LANGUAGE,
+            SourceKind::Java => tree_sitter_java::LANGUAGE,
+            SourceKind::Javascript => tree_sitter_javascript::LANGUAGE,
+            SourceKind::Kotlin => tree_sitter_kotlin_ng::LANGUAGE,
+            SourceKind::Lua => tree_sitter_lua::LANGUAGE,
+            SourceKind::Markdown => tree_sitter_md::LANGUAGE,
+            SourceKind::Php => tree_sitter_php::LANGUAGE_PHP,
+            SourceKind::Python => tree_sitter_python::LANGUAGE,
+            SourceKind::Ruby => tree_sitter_ruby::LANGUAGE,
+            SourceKind::Rust => tree_sitter_rust::LANGUAGE,
+            SourceKind::Scala => tree_sitter_scala::LANGUAGE,
+            SourceKind::Swift => tree_sitter_swift::LANGUAGE,
+            SourceKind::Tsx => tree_sitter_typescript::LANGUAGE_TSX,
+            SourceKind::Typescript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
+            SourceKind::Zig => tree_sitter_zig::LANGUAGE,
+            SourceKind::Text => return None,
+        }
+        .into(),
+    )
+}
+
+fn declaration_for<'tree, 'src>(
+    language: SourceKind,
+    node: Node<'tree>,
+    source: &'src str,
+) -> Option<Declaration<'tree, 'src>> {
+    match language {
+        SourceKind::Rust => rust_declaration(node, source),
+        SourceKind::Markdown => markdown_declaration(node, source),
+        SourceKind::C | SourceKind::Cpp | SourceKind::Go | SourceKind::Zig => {
+            native::declaration(language, node, source)
+        }
+        SourceKind::Csharp
+        | SourceKind::Java
+        | SourceKind::Kotlin
+        | SourceKind::Scala
+        | SourceKind::Swift => managed::declaration(language, node, source),
+        SourceKind::Elixir
+        | SourceKind::Javascript
+        | SourceKind::Lua
+        | SourceKind::Php
+        | SourceKind::Python
+        | SourceKind::Ruby
+        | SourceKind::Tsx
+        | SourceKind::Typescript => web::declaration(language, node, source),
+        SourceKind::Text => None,
+    }
+}
+
+fn markdown_declaration<'tree, 'src>(
+    node: Node<'tree>,
+    source: &'src str,
+) -> Option<Declaration<'tree, 'src>> {
+    if node.kind() != "section" {
+        return None;
+    }
+    let heading = node.named_child(0)?;
+    let name = heading.child_by_field_name("heading_content")?;
+    let mut declaration = Declaration::named(Kind::Heading, node, name, source)?;
+    declaration.name = declaration.name.trim();
+    declaration.body = node.named_child(1);
+    Some(declaration)
 }
 
 fn line_starts(source: &str) -> Vec<usize> {
@@ -296,48 +458,27 @@ fn extract_text(
         count_tokens,
         chunks: Vec::new(),
     };
-    if !source.trim().is_empty() {
-        let context = ChunkContext {
-            kind: Kind::Text,
-            name: title,
-            declaration_start_byte: 0,
-            declaration_has_syntax_errors: false,
-        };
-        let boundaries: Vec<_> = chunker
-            .line_starts
-            .iter()
-            .skip(1)
-            .map(|&byte| Boundary { byte, depth: 0 })
-            .collect();
-        let mut pending: Vec<_> = std::iter::once(0..source.len()).collect();
-        while let Some(range) = pending.pop() {
-            let tokens = (chunker.count_tokens)(title, &source[range.clone()])?;
-            if tokens <= max_tokens {
-                chunker.push_chunk(range, &context, title, tokens);
-                continue;
-            }
-            let cut = split_point(source, &range, &boundaries).ok_or_else(|| {
-                io::Error::other("cannot fit source text with its document prompt")
-            })?;
-            pending.extend([cut..range.end, range.start..cut]);
-        }
-    }
+    chunker.text(0..source.len(), title)?;
     Ok(ChunkReport {
         has_syntax_errors: false,
         chunks: chunker.chunks,
     })
 }
 
-fn extract(
+fn extract_syntax(
+    language: SourceKind,
     source: &str,
+    gap_title: Option<&str>,
     max_tokens: usize,
     count_tokens: impl Fn(&str, &str) -> gemlet::Result<usize>,
 ) -> Result<ChunkReport, Box<dyn Error>> {
     let mut parser = Parser::new();
-    parser.set_language(&tree_sitter_rust::LANGUAGE.into())?;
+    let grammar =
+        grammar(language).ok_or_else(|| io::Error::other("source has no syntax grammar"))?;
+    parser.set_language(&grammar)?;
     let tree = parser
         .parse(source, None)
-        .ok_or_else(|| io::Error::other("could not parse Rust source"))?;
+        .ok_or_else(|| io::Error::other("could not parse source"))?;
     let mut chunker = Chunker {
         source,
         line_starts: line_starts(source),
@@ -348,12 +489,17 @@ fn extract(
 
     let mut cursor = tree.walk();
     loop {
-        chunker.declaration(cursor.node())?;
+        if let Some(declaration) = declaration_for(language, cursor.node(), source) {
+            chunker.declaration(declaration)?;
+        }
         if cursor.goto_first_child() {
             continue;
         }
         while !cursor.goto_next_sibling() {
             if !cursor.goto_parent() {
+                if let Some(title) = gap_title {
+                    chunker.fill_gaps(title)?;
+                }
                 return Ok(ChunkReport {
                     has_syntax_errors: tree.root_node().has_error(),
                     chunks: chunker.chunks,
@@ -367,8 +513,182 @@ fn extract(
 mod tests {
     use super::*;
 
+    fn extract(
+        source: &str,
+        max_tokens: usize,
+        count_tokens: impl Fn(&str, &str) -> gemlet::Result<usize>,
+    ) -> Result<ChunkReport, Box<dyn Error>> {
+        extract_syntax(SourceKind::Rust, source, None, max_tokens, count_tokens)
+    }
+
     fn count_characters(title: &str, text: &str) -> gemlet::Result<usize> {
         Ok(title.chars().count() + text.chars().count())
+    }
+
+    #[test]
+    fn locates_a_named_declaration_in_each_legacy_grammar() {
+        for (path, source, name, kind) in [
+            (
+                "test.c",
+                "int run(void) { return 0; }",
+                "run",
+                Kind::Function,
+            ),
+            (
+                "test.cpp",
+                "namespace api { int run() { return 0; } }",
+                "api",
+                Kind::Namespace,
+            ),
+            (
+                "test.cs",
+                "class Runner { int Run() => 0; }",
+                "Runner",
+                Kind::Class,
+            ),
+            (
+                "test.ex",
+                "defmodule Runner do\n  def run(), do: 0\nend\n",
+                "run",
+                Kind::Function,
+            ),
+            (
+                "test.go",
+                "package main\nfunc run() int { return 0 }\n",
+                "run",
+                Kind::Function,
+            ),
+            (
+                "Test.java",
+                "class Test { int run() { return 0; } }",
+                "run",
+                Kind::Method,
+            ),
+            (
+                "test.jsx",
+                "function Screen() { return <main />; }",
+                "Screen",
+                Kind::Function,
+            ),
+            (
+                "test.kt",
+                "fun run(): Int { return 0 }\n",
+                "run",
+                Kind::Function,
+            ),
+            (
+                "test.lua",
+                "local function run() return 0 end",
+                "run",
+                Kind::Function,
+            ),
+            (
+                "guide.mdx",
+                "# Guide\n\n```text\n# Fixture\n```\n",
+                "Guide",
+                Kind::Heading,
+            ),
+            (
+                "test.php",
+                "<?php function run(): int { return 0; }",
+                "run",
+                Kind::Function,
+            ),
+            (
+                "test.PY",
+                "def run():\n    return 0\n",
+                "run",
+                Kind::Function,
+            ),
+            (
+                "test.rb",
+                "class Runner\n  def run\n    0\n  end\nend\n",
+                "run",
+                Kind::Method,
+            ),
+            ("test.rs", "fn run() -> u64 { 0 }", "run", Kind::Function),
+            (
+                "test.scala",
+                "object Runner { def run(): Int = 0 }",
+                "Runner",
+                Kind::Object,
+            ),
+            (
+                "test.swift",
+                "func run() -> Int { return 0 }\n",
+                "run",
+                Kind::Function,
+            ),
+            (
+                "test.tsx",
+                "function Screen(): React.JSX.Element { return <main />; }",
+                "Screen",
+                Kind::Function,
+            ),
+            (
+                "test.ts",
+                "interface Runner { run(): number; }",
+                "Runner",
+                Kind::Interface,
+            ),
+            (
+                "test.zig",
+                "pub fn run() i32 { return 0; }\n",
+                "run",
+                Kind::Function,
+            ),
+        ] {
+            let report = extract_file(Path::new(path), source, 2048, count_characters)
+                .unwrap_or_else(|error| panic!("{path}: {error}"));
+            assert!(!report.has_syntax_errors, "{path}");
+            let chunk = report
+                .chunks
+                .iter()
+                .find(|chunk| chunk.name == name && chunk.kind == kind)
+                .unwrap_or_else(|| panic!("{path} should contain {kind:?} {name}"));
+            assert_eq!(chunk.document_title, name, "{path}");
+            assert!(
+                source[chunk.start_byte..chunk.end_byte].contains(name),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn indexes_uncovered_text_and_recovers_files_without_declarations() {
+        let source = "import café\n\ndef run():\n    return café.load()\n\nrun()\n";
+        let report = extract_file(Path::new("test.py"), source, 2048, count_characters).unwrap();
+        let ranges: Vec<_> = report
+            .chunks
+            .iter()
+            .map(|chunk| (chunk.kind, &source[chunk.start_byte..chunk.end_byte]))
+            .collect();
+        assert_eq!(
+            ranges,
+            [
+                (Kind::Text, "import café\n\n"),
+                (Kind::Function, "def run():\n    return café.load()"),
+                (Kind::Text, "\n\nrun()\n"),
+            ]
+        );
+        let invalid =
+            extract_file(Path::new("broken.py"), "def (\n", 2048, count_characters).unwrap();
+        assert!(invalid.has_syntax_errors);
+        assert_eq!(invalid.chunks.len(), 1);
+        assert_eq!(invalid.chunks[0].kind, Kind::Text);
+    }
+
+    #[test]
+    fn preserves_prose_sections_and_ignores_fenced_headings() {
+        let source = "Overview\n========\n\nRead the guide.\n\n```text\n# Example only\n```\n\n## Next step\n\nMore details.\n";
+        let report = extract_file(Path::new("guide.md"), source, 2048, count_characters).unwrap();
+        let headings: Vec<_> = report
+            .chunks
+            .iter()
+            .filter(|chunk| chunk.kind == Kind::Heading)
+            .map(|chunk| (chunk.name.as_str(), chunk.start_line))
+            .collect();
+        assert_eq!(headings, [("Overview", 1), ("Next step", 10)]);
     }
 
     #[test]

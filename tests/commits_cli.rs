@@ -79,7 +79,7 @@ fn dry_run_chunks_only_sources_that_pass_secret_scanning() {
         &["commit", "--quiet", "--allow-empty", "-m", "prepare index"],
     );
     std::fs::write(root.join("safe.rs"), "fn safe() {}\n").unwrap();
-    std::fs::write(root.join("app.PY"), "print('hello')\n").unwrap();
+    std::fs::write(root.join("app.PY"), "def app():\n    pass\n").unwrap();
     std::fs::write(root.join("README.md"), "# Guide\n").unwrap();
     std::fs::write(root.join("Makefile"), "build:\n\tcargo build\n").unwrap();
     let sample = format!("gh{}_{}", "p", "a".repeat(36));
@@ -113,7 +113,7 @@ fn dry_run_chunks_only_sources_that_pass_secret_scanning() {
     assert_eq!(report["sources"]["skipped"][0]["path"], "excluded.py");
     assert_eq!(report["files_with_chunks"], 4);
     assert_eq!(report["chunks"], 4);
-    assert_eq!(report["document_tokens"], 29);
+    assert_eq!(report["document_tokens"], 31);
     assert_eq!(report["commit_subjects"], 1);
 }
 

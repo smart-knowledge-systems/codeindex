@@ -74,11 +74,11 @@ fn rejects_conflicting_tokenizer_sources_and_oversized_budget() {
 }
 
 #[test]
-fn chunks_non_rust_source_at_line_boundaries_with_file_context() {
+fn chunks_extensionless_text_at_line_boundaries_with_file_context() {
     let scratch = tempfile::tempdir().unwrap();
-    let file = scratch.path().join("sample.PY");
-    let first = "def café():\n";
-    let second = "    return '🌊'\n";
+    let file = scratch.path().join("Makefile");
+    let first = "build: café\n";
+    let second = "\tprintf 🌊\n";
     std::fs::write(&file, format!("{first}{second}")).unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_cidx"))
@@ -101,7 +101,7 @@ fn chunks_non_rust_source_at_line_boundaries_with_file_context() {
     let ranges = [(0, first.len()), (first.len(), first.len() + second.len())];
     for (index, (chunk, (start, end))) in chunks.iter().zip(ranges).enumerate() {
         assert_eq!(chunk["kind"], "text");
-        assert_eq!(chunk["document_title"], "sample.PY");
+        assert_eq!(chunk["document_title"], "Makefile");
         assert_eq!(chunk["start_byte"], start);
         assert_eq!(chunk["end_byte"], end);
         assert_eq!(chunk["start_line"], index + 1);
