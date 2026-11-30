@@ -583,12 +583,66 @@ mod mcp {
             json!({"filePath": "src/app.rs", "maxDepth": 1}),
         );
         assert_eq!(
+            chain["structuredContent"],
+            cli_json(&fixture.run(&["trace", "src/app.rs", "--depth", "1"]))
+        );
+        assert_eq!(
             chain["structuredContent"]["chain"]
                 .as_array()
                 .unwrap()
                 .len(),
             2
         );
+        // The reused legacy names return the same bounded reports as the CLI, over every edge
+        // kind unless `kind` narrows them.
+        let matched: [(u32, &str, Value, &[&str]); 5] = [
+            (
+                7,
+                "getImporters",
+                json!({"file_path": "src/store.rs"}),
+                &["dependents", "src/store.rs"],
+            ),
+            (
+                8,
+                "getDependencies",
+                json!({"filePath": "src/app.rs", "limit": 2}),
+                &["dependencies", "src/app.rs", "--limit", "2"],
+            ),
+            (
+                9,
+                "findImplementors",
+                json!({"symbol": "Store"}),
+                &["implementors", "Store"],
+            ),
+            (
+                10,
+                "impact",
+                json!({"subject": "write", "depth": 3}),
+                &["impact", "write", "--depth", "3"],
+            ),
+            (
+                11,
+                "impact",
+                json!({"subject": "src/db.rs", "limit": 2}),
+                &["impact", "src/db.rs", "--limit", "2"],
+            ),
+        ];
+        for (id, name, arguments, cli) in matched {
+            let reply = tool(&mut child, &output, id, name, arguments);
+            assert_eq!(
+                reply["structuredContent"],
+                cli_json(&fixture.run(cli)),
+                "{name}"
+            );
+        }
+        let importers = tool(
+            &mut child,
+            &output,
+            12,
+            "getImporters",
+            json!({"filePath": "src/store.rs"}),
+        );
+        assert_eq!(importers["structuredContent"]["total"], 4);
         for (id, name, arguments, message) in [
             (
                 5,
