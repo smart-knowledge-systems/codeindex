@@ -42,9 +42,10 @@
       "kind": "nl",
       "expected_files": [
         "src/db/schema.ts",
-        "src/db/migrate.ts"
+        "src/db/migrate.ts",
+        "SPEC.md"
       ],
-      "rationale": "Schema setup delegates to the backend-specific numbered migration runner."
+      "rationale": "Schema setup delegates to the backend-specific numbered migration runner, and the spec's Schema section gives the table definitions."
     },
     {
       "id": "file-walking-gitignore",
@@ -60,9 +61,11 @@
       "query": "directory summary generation",
       "kind": "nl",
       "expected_files": [
-        "src/index/directories.ts"
+        "src/index/directories.ts",
+        "src/pipeline/summarize.ts",
+        "SPEC.md"
       ],
-      "rationale": "The directory indexer builds and embeds generated directory summaries."
+      "rationale": "The directory indexer builds and embeds summaries, the pipeline's summarize stage invokes it, and the spec's Directory Summary Generation section describes the prompt and bottom-up order."
     },
     {
       "id": "config-loading",
@@ -110,7 +113,7 @@
         "src/db/migrate.ts",
         "src/search/search-sqlite.ts"
       ],
-      "rationale": "These files open SQLite, create vec0 tables, and query the vector index."
+      "rationale": "src/db/sqlite.ts opens the cached SQLite connection, the migration runner creates the vec0 tables, and the SQLite search queries them."
     },
     {
       "id": "content-formatting",
@@ -126,9 +129,10 @@
       "query": "post-commit hook installation",
       "kind": "nl",
       "expected_files": [
-        "src/hooks/post-commit.ts"
+        "src/hooks/post-commit.ts",
+        "SPEC.md"
       ],
-      "rationale": "The hook installer writes the incremental indexing hook and preserves existing hook behavior."
+      "rationale": "The hook installer writes the incremental indexing hook and preserves existing hook behavior, and the spec's Post-commit Hook section describes the installed script."
     },
     {
       "id": "export-snapshot",
@@ -165,9 +169,10 @@
       "query": "indexignore override patterns",
       "kind": "nl",
       "expected_files": [
-        "src/index/walker.ts"
+        "src/index/walker.ts",
+        "README.md"
       ],
-      "rationale": "The walker applies .indexignore with precedence over soft excludes and .gitignore."
+      "rationale": "The walker applies .indexignore last so its ! patterns override soft excludes and .gitignore, and the README's ignore section documents that override."
     },
     {
       "id": "ambiguous-types",
@@ -215,10 +220,9 @@
       "query": "design principles and steering decisions",
       "kind": "nl",
       "expected_files": [
-        "ROADMAP.md",
-        "SPEC.md"
+        "ROADMAP.md"
       ],
-      "rationale": "The roadmap preserves the numbered steering decisions and the spec explains the system design."
+      "rationale": "The roadmap's Design Principles section lists the principles and the steering decisions they come from. SPEC.md does not state principles."
     },
     {
       "id": "prose-mcp-server-plan",
@@ -300,31 +304,30 @@
     },
     {
       "id": "ruby-class-inheritance",
-      "query": "Ruby class with inheritance and mixins",
+      "query": "Ruby class with inheritance",
       "kind": "nl",
       "expected_files": [
         "test/fixtures/sample.rb"
       ],
-      "rationale": "Dog and Cat inherit from Animal, and the file also defines the reusable Serializable module."
+      "rationale": "Dog and Cat inherit from Animal. The fixture includes no mixin, so the query names inheritance only."
     },
     {
       "id": "ruby-module-mixin",
-      "query": "Ruby module as mixin with instance methods",
+      "query": "Ruby module with instance methods",
       "kind": "nl",
       "expected_files": [
         "test/fixtures/sample.rb"
       ],
-      "rationale": "Serializable defines a reusable to_json instance method."
+      "rationale": "Serializable is a module that defines a to_json instance method. No class includes it, so the query does not ask for a mixin."
     },
     {
       "id": "ruby-attr-accessor",
-      "query": "Ruby attr_accessor and attr_reader declarations",
+      "query": "Ruby attr_reader declarations",
       "kind": "nl",
       "expected_files": [
-        "src/index/skeleton/lang-ruby.ts",
         "test/fixtures/sample.rb"
       ],
-      "rationale": "The extractor handles attr_accessor and attr_reader, and Animal declares attr_reader fields."
+      "rationale": "Animal declares attr_reader fields. The fixture has no attr_accessor, so the query names attr_reader only."
     },
     {
       "id": "php-class-interface",
@@ -541,9 +544,10 @@
       "kind": "nl",
       "expected_files": [
         "src/auth/tokens.ts",
+        "src/mcp/auth.ts",
         "src/search/query.ts"
       ],
-      "rationale": "Token lookup supplies allowed repository IDs and search intersects them with explicit caller scope."
+      "rationale": "Token lookup supplies allowed repository IDs, the MCP session authenticator scopes a session to them, and search intersects them with explicit caller scope."
     },
     {
       "id": "xrepo-graph-visualization",
@@ -607,9 +611,10 @@
       "kind": "nl",
       "expected_files": [
         "src/db/schema.ts",
-        "src/db/migrate.ts"
+        "src/db/migrate.ts",
+        "SPEC.md"
       ],
-      "rationale": "Schema setup and the migration runner install the tables shared by indexed repositories."
+      "rationale": "Schema setup and the migration runner install the tables shared by indexed repositories, and the spec's Schema section defines the repo-scoped tables."
     },
     {
       "id": "xrepo-mcp-server-auth",
@@ -703,9 +708,12 @@
       "kind": "nl",
       "expected_files": [
         "src/check/runner.ts",
-        "src/check/policies/index-freshness.ts"
+        "src/check/policies/index-freshness.ts",
+        "src/check/policies/reindex-completed.ts",
+        "src/check/policies/skeleton-failures.ts",
+        "src/check/policies/summary-completeness.ts"
       ],
-      "rationale": "The runner evaluates repository policies including index freshness."
+      "rationale": "The runner evaluates the four repository health policies. The quality policies under src/check/quality-policies assert eval scores rather than repository health, so they are not labeled."
     },
     {
       "id": "xrepo-commit-cross-reference",
@@ -723,9 +731,10 @@
       "kind": "nl",
       "expected_files": [
         "src/index/directories.ts",
+        "src/pipeline/summarize.ts",
         "src/index/parallel.ts"
       ],
-      "rationale": "Directory summaries are generated per repository by the shared reindex pipeline used by the worker queue."
+      "rationale": "Directory summaries are generated per repository by the summarize stage of the shared pipeline that the worker queue runs."
     },
     {
       "id": "xrepo-bm25-hybrid-search",

@@ -10,7 +10,7 @@ Each query has an `id`, the `query` text, a `kind`, the `expected_files` that an
 CIDX_EVAL_CORPUS="$SCRATCH/corpus" cargo test --locked --bin cidx shipped_labels_exist_in_the_corpus_clone -- --ignored
 ```
 
-The queries come from the TypeScript eval sets `eval/dataset.json` and `eval/cross-repo-dataset.json` on `main`. Their labels were repaired against the pinned revision, where several labeled files had been deleted or split. The identifier queries are new and target exported or central functions. These source queries were dropped:
+The queries come from the TypeScript eval sets `eval/dataset.json` and `eval/cross-repo-dataset.json` on `main`. Their labels were repaired against the pinned revision, where several labeled files had been deleted or split. The identifier queries are new and target central functions. Each `ident` query labels only the file that defines the symbol, not its callers. The source queries `ruby-class-inheritance`, `ruby-module-mixin` and `ruby-attr-accessor` were narrowed to what `test/fixtures/sample.rb` contains, because no class there includes a module and it declares `attr_reader` only. These source queries were dropped:
 
 - `negative-kubernetes` has no relevant file, so hit and recall are undefined for it.
 - `kotlin-sealed-class`, `kotlin-extension-function` and `kotlin-coroutine-suspend` describe constructs that `test/fixtures/sample.kt` does not contain.
