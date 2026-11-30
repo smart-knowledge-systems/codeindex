@@ -253,7 +253,7 @@ fn similarity_thousandths(section: &str, summary: &str) -> f64 {
 
 /// Compares each section of `agents_md` with the stored summary of its directory.
 pub(crate) fn drift(
-    stored: &StoredSummaries,
+    summaries: &BTreeMap<String, String>,
     agents_md: &str,
     source: String,
     threshold: f64,
@@ -261,7 +261,7 @@ pub(crate) fn drift(
     let sections: Vec<SectionDrift> = sections(agents_md)
         .into_iter()
         .map(|(path, content)| {
-            let current = stored.directories.get(&path);
+            let current = summaries.get(&path);
             let (status, similarity) = match current {
                 Some(summary) if !content.is_empty() => {
                     let similarity = similarity_thousandths(&content, summary);
@@ -286,8 +286,7 @@ pub(crate) fn drift(
         .iter()
         .map(|section| section.path.as_str())
         .collect();
-    let mut undocumented: Vec<&String> = stored
-        .directories
+    let mut undocumented: Vec<&String> = summaries
         .keys()
         .filter(|path| !documented.contains(path.as_str()))
         .collect();
@@ -472,14 +471,24 @@ mod tests {
         assert!(markdown.contains("**Files:** a.rs, b.rs"), "{markdown}");
         assert!(Output::Intent.generated(markdown));
 
-        let fresh = drift(&index, markdown, "AGENTS.md".into(), DEFAULT_THRESHOLD);
+        let fresh = drift(
+            &index.directories,
+            markdown,
+            "AGENTS.md".into(),
+            DEFAULT_THRESHOLD,
+        );
         assert_eq!((fresh.fresh, fresh.stale, fresh.missing), (3, 0, 0));
         assert!(fresh.sections.iter().all(|s| s.similarity == Some(1.0)));
         assert!(fresh.undocumented.is_empty());
 
         let truncated = intent(&index, 2);
         assert!(truncated.truncated && truncated.directories == 2);
-        let partial = drift(&index, &truncated.markdown, "AGENTS.md".into(), 0.3);
+        let partial = drift(
+            &index.directories,
+            &truncated.markdown,
+            "AGENTS.md".into(),
+            0.3,
+        );
         assert_eq!(partial.fresh, 2, "the omission note is not section text");
         assert_eq!(partial.undocumented, ["src/deep"]);
     }
@@ -505,7 +514,12 @@ mod tests {
         let path = " notes\nwork\u{7f}";
         let index = stored(&[(path, "project notes")], &[]);
         let report = intent(&index, 1);
-        let drift = drift(&index, &report.markdown, "AGENTS.md".into(), 0.0);
+        let drift = drift(
+            &index.directories,
+            &report.markdown,
+            "AGENTS.md".into(),
+            0.0,
+        );
         assert_eq!(drift.sections[0].path, path);
         assert_eq!(drift.sections[0].status, DriftStatus::Fresh);
     }
@@ -517,10 +531,15 @@ mod tests {
             &[],
         );
         let markdown = "## ./\n\none two three four five six seven\n";
-        let report = drift(&index, markdown, "AGENTS.md".into(), DEFAULT_THRESHOLD);
+        let report = drift(
+            &index.directories,
+            markdown,
+            "AGENTS.md".into(),
+            DEFAULT_THRESHOLD,
+        );
         assert_eq!(report.sections[0].similarity, Some(0.7));
         assert_eq!(report.sections[0].status, DriftStatus::Fresh);
-        let strict = drift(&index, markdown, "AGENTS.md".into(), 0.2999);
+        let strict = drift(&index.directories, markdown, "AGENTS.md".into(), 0.2999);
         assert_eq!(strict.sections[0].status, DriftStatus::Stale);
     }
 
@@ -537,7 +556,12 @@ mod tests {
             &[],
         );
         let markdown = "# AGENTS.md\n\n## src/ [REVIEW]\n\n2 files (rs 2). Declares: run, parse.\n\n**Files:** a.rs\n\n## gone/\n\nOld text.\n\n## lib\n\n## ./\n\nHand-written prose about the project.\n";
-        let report = drift(&index, markdown, "AGENTS.md".into(), DEFAULT_THRESHOLD);
+        let report = drift(
+            &index.directories,
+            markdown,
+            "AGENTS.md".into(),
+            DEFAULT_THRESHOLD,
+        );
         let statuses: Vec<(&str, DriftStatus)> = report
             .sections
             .iter()
@@ -554,7 +578,7 @@ mod tests {
         ));
         // {2, 3, files, rs, declares, run, parse, render, extra}: 5 of 9 words shared.
         assert_eq!(report.sections[0].similarity, Some(0.556));
-        let lenient = drift(&index, markdown, "AGENTS.md".into(), 0.5);
+        let lenient = drift(&index.directories, markdown, "AGENTS.md".into(), 0.5);
         assert_eq!(lenient.sections[0].status, DriftStatus::Fresh);
         assert_eq!(report.undocumented_total, 0);
     }
@@ -588,7 +612,12 @@ mod tests {
         let authored = r#"{"threshold":0.3,"sections":[]}"#;
         std::fs::write(&report, authored).unwrap();
         let index = stored(&[(".", "1 file (rs 1).")], &["a.rs"]);
-        let drift = drift(&index, &generated, "AGENTS.md".into(), DEFAULT_THRESHOLD);
+        let drift = drift(
+            &index.directories,
+            &generated,
+            "AGENTS.md".into(),
+            DEFAULT_THRESHOLD,
+        );
         let encoded = serde_json::to_string(&drift).unwrap();
         assert!(write_output(&report, &encoded, Output::Drift, false).is_err());
         assert_eq!(std::fs::read_to_string(&report).unwrap(), authored);

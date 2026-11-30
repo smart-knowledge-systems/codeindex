@@ -713,10 +713,10 @@ fn run(
         Work::Drift(path, threshold) => scope
             .ensure_current()
             .map_err(Into::into)
-            .and_then(|()| storage::read_summaries(location.target(), &location.key))
-            .and_then(|stored| {
+            .and_then(|()| storage::read_directory_summaries(location.target(), &location.key))
+            .and_then(|summaries| {
                 let text = read_agents_md(location, &path)?;
-                json(crate::intent::drift(&stored, &text, path, threshold))
+                json(crate::intent::drift(&summaries, &text, path, threshold))
             }),
     };
     encoded.map_err(|error| search_diagnostic(error.as_ref(), fallback))

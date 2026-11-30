@@ -60,9 +60,24 @@ pub(crate) fn read_summaries(
     target: Target<'_>,
     root: &str,
 ) -> Result<StoredSummaries, Box<dyn Error>> {
+    read(target, root, true)
+}
+
+pub(crate) fn read_directory_summaries(
+    target: Target<'_>,
+    root: &str,
+) -> Result<BTreeMap<String, String>, Box<dyn Error>> {
+    Ok(read(target, root, false)?.directories)
+}
+
+fn read(
+    target: Target<'_>,
+    root: &str,
+    include_files: bool,
+) -> Result<StoredSummaries, Box<dyn Error>> {
     match target {
-        Target::Sqlite(path) => read_sqlite(path, root),
-        Target::Postgres(connection) => read_postgres(connection, root),
+        Target::Sqlite(path) => read_sqlite(path, root, include_files),
+        Target::Postgres(connection) => read_postgres(connection, root, include_files),
     }
 }
 
@@ -87,7 +102,11 @@ pub(super) fn summaries_column(version: i32) -> &'static str {
     }
 }
 
-fn read_sqlite(path: &std::path::Path, root: &str) -> Result<StoredSummaries, Box<dyn Error>> {
+fn read_sqlite(
+    path: &std::path::Path,
+    root: &str,
+    include_files: bool,
+) -> Result<StoredSummaries, Box<dyn Error>> {
     let path = super::resolve_sqlite_search_path(path)?;
     if !path.try_exists()? {
         return Err(SummaryFailure::MissingSnapshot.into());
@@ -127,11 +146,16 @@ fn read_sqlite(path: &std::path::Path, root: &str) -> Result<StoredSummaries, Bo
         .prepare("SELECT path, summary FROM directories WHERE root = ?1")?
         .query_map([root], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
-    let mut files: Vec<String> = transaction
-        .prepare("SELECT path FROM files WHERE root = ?1")?
-        .query_map([root], |row| row.get(0))?
-        .collect::<Result<_, _>>()?;
-    files.sort_unstable();
+    let files = if include_files {
+        let mut files: Vec<String> = transaction
+            .prepare("SELECT path FROM files WHERE root = ?1")?
+            .query_map([root], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        files.sort_unstable();
+        files
+    } else {
+        Vec::new()
+    };
     Ok(StoredSummaries {
         generation: row.map_or(0, |(_, generation)| generation),
         directories,
@@ -139,7 +163,11 @@ fn read_sqlite(path: &std::path::Path, root: &str) -> Result<StoredSummaries, Bo
     })
 }
 
-fn read_postgres(connection: &str, root: &str) -> Result<StoredSummaries, Box<dyn Error>> {
+fn read_postgres(
+    connection: &str,
+    root: &str,
+    include_files: bool,
+) -> Result<StoredSummaries, Box<dyn Error>> {
     let mut config = postgres_config(connection)?;
     config.connect_timeout(std::time::Duration::from_secs(5));
     let mut client = config.connect(postgres::NoTls).map_err(|_| {
@@ -206,12 +234,17 @@ fn read_postgres(connection: &str, root: &str) -> Result<StoredSummaries, Box<dy
         .iter()
         .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
         .collect::<Result<_, postgres::Error>>()?;
-    let mut files: Vec<String> = transaction
-        .query("SELECT path FROM cidx_rust.files WHERE root = $1", &[&root])?
-        .iter()
-        .map(|row| row.try_get(0))
-        .collect::<Result<_, _>>()?;
-    files.sort_unstable();
+    let files = if include_files {
+        let mut files: Vec<String> = transaction
+            .query("SELECT path FROM cidx_rust.files WHERE root = $1", &[&root])?
+            .iter()
+            .map(|row| row.try_get(0))
+            .collect::<Result<_, _>>()?;
+        files.sort_unstable();
+        files
+    } else {
+        Vec::new()
+    };
     transaction.commit()?;
     Ok(StoredSummaries {
         generation: row.map_or(0, |(_, generation)| generation),

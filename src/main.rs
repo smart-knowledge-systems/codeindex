@@ -945,9 +945,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         } => {
             let threshold = intent::threshold(threshold)?;
             let location = scope.store.locate(&scope.path)?;
-            let stored = storage::read_summaries(location.target(), &location.key)?;
+            let summaries = storage::read_directory_summaries(location.target(), &location.key)?;
             let (text, shown) = read_agents_md(&location, agents_md.as_deref())?;
-            let report = intent::drift(&stored, &text, shown, threshold);
+            let report = intent::drift(&summaries, &text, shown, threshold);
             match out {
                 Some(path) => {
                     let encoded = serde_json::to_string_pretty(&report)? + "\n";
