@@ -371,12 +371,7 @@ fn read_agents_md(
                 .open_file(intent::AGENTS_MD)
                 .map_err(missing_agents_md)?
                 .into_std(),
-            location
-                .root
-                .path()
-                .join(intent::AGENTS_MD)
-                .display()
-                .to_string(),
+            intent::AGENTS_MD.to_owned(),
         ),
     };
     Ok((intent::read_bounded(file)?, shown))

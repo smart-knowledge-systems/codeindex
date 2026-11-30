@@ -197,7 +197,7 @@ fn intent_writes_agents_md_that_drift_compares_with_the_index() {
         statuses(&fresh),
         pairs(&[(".", "fresh"), ("src", "fresh"), ("src/store", "fresh")])
     );
-    assert_eq!(fresh["agents_md"], out);
+    assert_eq!(fresh["agents_md"], "AGENTS.md");
     assert_eq!(fresh["undocumented_total"], 0);
     let table = stdout(&fixture.run(&["drift"]));
     assert!(table.contains("src/store/"), "{table}");
@@ -470,8 +470,7 @@ mod mcp {
             cli_json(&fixture.run(&["intent", "--json", "--limit", "2"]))
         );
         let drift = tool("drift", json!({"threshold": 0.3}));
-        let mut cli = cli_json(&fixture.run(&["drift", "--json"]));
-        cli["agents_md"] = json!("AGENTS.md");
+        let cli = cli_json(&fixture.run(&["drift", "--json"]));
         assert_eq!(drift["structuredContent"], cli);
         assert_eq!(drift["structuredContent"]["fresh"], 3);
         let nested = tool("drift", json!({"agentsMdPath": "docs/AGENTS.md"}));
