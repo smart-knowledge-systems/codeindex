@@ -357,7 +357,7 @@ fn read_agents_md(
 ) -> Result<(String, String), Box<dyn Error>> {
     let (file, shown) = match explicit {
         Some(path) => (
-            std::fs::File::open(path).map_err(|error| {
+            open_explicit_agents_md(path).map_err(|error| {
                 io::Error::new(
                     error.kind(),
                     format!("could not read {}: {error}", path.display()),
@@ -380,6 +380,26 @@ fn read_agents_md(
         ),
     };
     Ok((intent::read_bounded(file)?, shown))
+}
+
+fn open_explicit_agents_md(path: &Path) -> io::Result<std::fs::File> {
+    let not_regular = || io::Error::other("expected a regular file");
+    if !path.metadata()?.is_file() {
+        return Err(not_regular());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A file can become a FIFO between the metadata check and open.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(not_regular());
+    }
+    Ok(file)
 }
 
 fn missing_agents_md(error: io::Error) -> io::Error {
