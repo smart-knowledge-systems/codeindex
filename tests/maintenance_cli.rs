@@ -304,6 +304,24 @@ fn registers_a_shared_index_exports_one_snapshot_and_requires_force_to_purge() {
         .query_row("SELECT revision FROM files", [], |row| row.get(0))
         .unwrap();
     assert_eq!(revision, None);
+    let second_export = fixture._scratch.path().join("second-export.db");
+    let refused = cidx(&[
+        "export",
+        root,
+        "--db",
+        out,
+        "--out",
+        second_export.to_str().unwrap(),
+        "--include-embeddings",
+    ]);
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("source snapshot has redacted embeddings"),
+        "{stderr}"
+    );
+    assert!(!second_export.exists());
+
     assert!(!run(&["purge", "fixture"]).status.success());
     assert!(run(&["remove", "fixture"]).status.success());
     assert_eq!(json(&run(&["list"])), serde_json::json!([]));
