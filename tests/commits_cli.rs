@@ -76,6 +76,10 @@ fn distinguishes_an_unborn_repository_from_an_invalid_root() {
         Command::new(env!("CARGO_BIN_EXE_cidx"))
             .arg("commits")
             .arg(directory.path())
+            .env(
+                "GIT_CEILING_DIRECTORIES",
+                directory.path().parent().unwrap(),
+            )
             .output()
             .unwrap()
     };

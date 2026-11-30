@@ -64,7 +64,7 @@ static URL_PASSWORD: LazyLock<Regex> =
     LazyLock::new(|| regex(r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s:/@"'`]*:([^\s/@"'`]+)@[^\s/"'`]+"#));
 static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
     regex(
-        r#"(?i)\b([a-z0-9_-]*(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|credential|passw(?:or)?d|secret|token))["']?[ \t]*([:=])[ \t]*"#,
+        r#"(?i)\b([a-z0-9_-]*(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|(?:secret|private|signing|encryption|master)[_-]?key|credential|passw(?:or)?d|passphrase|pwd|secret|token))["']?[ \t]*(:=|=>|==|=|:)[ \t]*"#,
     )
 });
 static TYPED_VALUE: LazyLock<Regex> = LazyLock::new(|| {
@@ -90,6 +90,7 @@ enum ScanTarget {
 }
 
 const MAX_SUBJECT_BYTES: usize = 4096;
+const MAX_ASSIGNMENT_BYTES: usize = 4096;
 
 fn visit_hits(source: &str, target: ScanTarget, mut emit: impl FnMut(&'static str, Range<usize>)) {
     for index in FORMAT.matches(source).iter() {
@@ -169,14 +170,36 @@ fn sensitive_assignment(
     input: &str,
     target: ScanTarget,
 ) -> Option<Range<usize>> {
-    let input = &input[..input.floor_char_boundary(input.len().min(MAX_SUBJECT_BYTES))];
-    let annotation = if separator == ":" {
-        TYPED_VALUE.find(input)
-    } else {
-        None
-    };
-    let offset = annotation.map_or(0, |matched| matched.end());
-    let input = &input[offset..];
+    let input = &input[..input.floor_char_boundary(input.len().min(MAX_ASSIGNMENT_BYTES))];
+    let direct = assignment_value(key, separator, input, target);
+    if separator != ":" {
+        return direct;
+    }
+    let annotated = TYPED_VALUE.find(input).and_then(|matched| {
+        let offset = matched.end();
+        let remainder = &input[offset..];
+        if remainder.is_empty() || remainder.starts_with(['=', '>']) {
+            return None;
+        }
+        assignment_value(key, "=", remainder, target)
+            .map(|range| offset + range.start..offset + range.end)
+    });
+
+    // Either interpretation can contain a credential when the value resembles a type.
+    match (direct, annotated) {
+        (Some(direct), Some(annotated)) if target == ScanTarget::CommitSubject => {
+            Some(direct.start.min(annotated.start)..direct.end.max(annotated.end))
+        }
+        (direct, annotated) => direct.or(annotated),
+    }
+}
+
+fn assignment_value(
+    key: &str,
+    separator: &str,
+    input: &str,
+    target: ScanTarget,
+) -> Option<Range<usize>> {
     let quote = input
         .as_bytes()
         .first()
@@ -193,7 +216,7 @@ fn sensitive_assignment(
             .next()
             .unwrap_or_default(),
     };
-    let range = offset + start..offset + start + value.len();
+    let range = start..start + value.len();
     if value.is_empty() || REFERENCE.is_match(value) {
         return None;
     }
@@ -397,6 +420,20 @@ mod tests {
             redact_subject("use token=${TOKEN_V2}"),
             "use token=${TOKEN_V2}"
         );
+    }
+
+    #[test]
+    fn preserves_padding_as_part_of_the_value() {
+        let value = ["fixture", "8Value", "=="].concat();
+        let subject = format!("set password: {value}");
+        assert_eq!(redact_subject(&subject), "set password: [REDACTED]");
+        assert_eq!(rules_in(&subject), ["keyword-assignment"]);
+        let single_padding = format!(
+            "set password: {} before release",
+            value.trim_end_matches('=').to_owned() + "="
+        );
+        assert!(!redact_subject(&single_padding).contains(value.trim_end_matches('=')));
+        assert_eq!(rules_in(&single_padding), ["keyword-assignment"]);
     }
 
     #[test]

@@ -1,11 +1,13 @@
 use std::error::Error;
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use serde::Serialize;
 
 use crate::secrets::redact_subject;
+
+const GIT_OUTPUT_LIMIT: u64 = 8 * 1024 * 1024;
 
 #[derive(Serialize)]
 pub(super) struct CommitSubject {
@@ -47,7 +49,35 @@ fn git(root: &Path, args: &[&str]) -> io::Result<Output> {
     ] {
         command.env_remove(name);
     }
-    command.output()
+    let mut child = command
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stdout = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .expect("piped Git stdout")
+        .take(GIT_OUTPUT_LIMIT + 1)
+        .read_to_end(&mut stdout);
+    let oversized = stdout.len() as u64 > GIT_OUTPUT_LIMIT;
+    if read.is_err() || oversized {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    read?;
+    if oversized {
+        return Err(io::Error::other(
+            "Git commit history exceeded the output limit",
+        ));
+    }
+    Ok(Output {
+        status,
+        stdout,
+        stderr: Vec::new(),
+    })
 }
 
 fn unborn_head(root: &Path) -> io::Result<bool> {
