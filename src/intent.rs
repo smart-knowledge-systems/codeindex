@@ -8,7 +8,7 @@ use std::{
     path::Path,
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{graph::query::QueryError, storage::StoredSummaries};
 
@@ -161,7 +161,7 @@ fn json_string_bytes(value: &str) -> usize {
         - 2
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum DriftStatus {
     Fresh,
@@ -170,7 +170,7 @@ pub(crate) enum DriftStatus {
     Missing,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 pub(crate) struct SectionDrift {
     pub(crate) path: String,
     pub(crate) status: DriftStatus,
@@ -179,7 +179,7 @@ pub(crate) struct SectionDrift {
     pub(crate) similarity: Option<f64>,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 pub(crate) struct DriftReport {
     pub(crate) agents_md: String,
     pub(crate) threshold: f64,
@@ -366,9 +366,7 @@ impl Output {
             Self::Intent => existing.lines().take(4).any(|line| {
                 line.starts_with(GENERATED_MARKER) || line.starts_with(LEGACY_GENERATED_MARKER)
             }),
-            Self::Drift => serde_json::from_str::<serde_json::Value>(existing).is_ok_and(|value| {
-                value.get("sections").is_some() && value.get("threshold").is_some()
-            }),
+            Self::Drift => serde_json::from_str::<DriftReport>(existing).is_ok(),
         }
     }
 }
@@ -574,20 +572,15 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), generated);
 
         let report = scratch.path().join("drift.json");
-        write_output(
-            &report,
-            r#"{"threshold":0.3,"sections":[]}"#,
-            Output::Drift,
-            false,
-        )
-        .unwrap();
-        write_output(
-            &report,
-            r#"{"threshold":0.3,"sections":[]}"#,
-            Output::Drift,
-            false,
-        )
-        .unwrap();
+        let authored = r#"{"threshold":0.3,"sections":[]}"#;
+        std::fs::write(&report, authored).unwrap();
+        let index = stored(&[(".", "1 file (rs 1).")], &["a.rs"]);
+        let drift = drift(&index, &generated, "AGENTS.md".into(), DEFAULT_THRESHOLD);
+        let encoded = serde_json::to_string(&drift).unwrap();
+        assert!(write_output(&report, &encoded, Output::Drift, false).is_err());
+        assert_eq!(std::fs::read_to_string(&report).unwrap(), authored);
+        write_output(&report, &encoded, Output::Drift, true).unwrap();
+        write_output(&report, &encoded, Output::Drift, false).unwrap();
         assert!(write_output(&report, &generated, Output::Intent, false).is_err());
         let leftovers = std::fs::read_dir(scratch.path()).unwrap().count();
         assert_eq!(leftovers, 2, "no staged files remain");
