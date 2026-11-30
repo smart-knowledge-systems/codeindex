@@ -380,7 +380,7 @@ impl Server {
 
     #[tool(
         name = "getImporters",
-        description = "List the edges from other files into an indexed file: imports, calls and inheritance, each with how it was resolved (path, module, imported or name-only). Same operation as cidx dependents.",
+        description = "List the edges from other files into an indexed file, each with how it was resolved (path, module, imported or name-only). Covers imports, calls and inheritance unless kind narrows it; pass kind import for import-only results. Returns a bounded report with total and truncated. Same operation as cidx dependents.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_importers(
@@ -398,7 +398,7 @@ impl Server {
 
     #[tool(
         name = "getDependencies",
-        description = "List an indexed file's edges to other files and the references that reached none, such as third-party imports. Same operation as cidx dependencies.",
+        description = "List an indexed file's edges to other files and the references that reached none, such as third-party imports. Covers imports, calls and inheritance unless kind narrows it. Returns a bounded report with total and truncated. Same operation as cidx dependencies.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_dependencies(

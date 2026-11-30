@@ -64,9 +64,11 @@ pub(crate) enum Resolution {
     Module,
     /// A name declared in the referencing file.
     Local,
-    /// A name bound by an import that resolved to the target.
+    /// A name bound by a structurally resolved import, or a member that an imported receiver's
+    /// file declares.
     Imported,
-    /// Only a declaration with the same name links the two files.
+    /// Only a declaration with the same name links the two files, or an import matched only a
+    /// path suffix.
     Name,
     /// No repository file matched, such as a standard library or third-party module.
     Unresolved,
