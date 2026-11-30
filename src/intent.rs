@@ -343,26 +343,37 @@ pub(crate) fn write_output(
         ))
         .into()
     };
-    match std::fs::symlink_metadata(path) {
-        Ok(_) if force => {}
-        Ok(metadata) if !metadata.is_file() => return Err(refuse()),
-        Ok(_) => {
-            let existing = read_bounded(std::fs::File::open(path)?).map_err(|_| refuse())?;
-            if !kind.generated(&existing) {
-                return Err(refuse());
+    let permissions = match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {
+            if !force {
+                let existing = read_bounded(std::fs::File::open(path)?).map_err(|_| refuse())?;
+                if !kind.generated(&existing) {
+                    return Err(refuse());
+                }
             }
+            Some(metadata.permissions())
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Ok(_) if force => None,
+        Ok(_) => return Err(refuse()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
-    }
+    };
     let directory = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    let mut staged = tempfile::Builder::new()
-        .prefix(".cidx-out-")
-        .tempfile_in(directory)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".cidx-out-");
+    #[cfg(unix)]
+    if permissions.is_none() {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut staged = builder.tempfile_in(directory)?;
     staged.write_all(contents.as_bytes())?;
+    if let Some(permissions) = permissions {
+        staged.as_file().set_permissions(permissions)?;
+    }
     staged.as_file().sync_all()?;
     staged.persist(path)?;
     Ok(())
@@ -477,8 +488,18 @@ mod tests {
         assert!(std::fs::read_to_string(&path).unwrap().contains("by hand"));
         assert!(write_output(&path, "{}", Output::Drift, false).is_err());
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
         write_output(&path, &generated, Output::Intent, true).unwrap();
         write_output(&path, &generated, Output::Intent, false).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o640);
+        }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), generated);
 
         let report = scratch.path().join("drift.json");
