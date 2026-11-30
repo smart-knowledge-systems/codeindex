@@ -235,6 +235,29 @@ pub(super) fn lock_postgres_root(
     Ok(())
 }
 
+fn conflict(root: bool, name: bool) -> Option<io::Error> {
+    if root {
+        Some(io::Error::other("canonical root is already registered"))
+    } else if name {
+        Some(io::Error::other("repository name is already registered"))
+    } else {
+        None
+    }
+}
+
+fn postgres_conflict(
+    tx: &mut postgres::Transaction<'_>,
+    repository: &Repository,
+) -> Result<Option<io::Error>, postgres::Error> {
+    let row = tx.query_one(
+        "SELECT EXISTS (SELECT 1 FROM cidx_rust.repository_registry WHERE root = $1),
+                EXISTS (SELECT 1 FROM cidx_rust.repository_registry
+                        WHERE lower(name COLLATE \"C\") = lower($2 COLLATE \"C\"))",
+        &[&repository.root, &repository.name],
+    )?;
+    Ok(conflict(row.try_get(0)?, row.try_get(1)?))
+}
+
 pub(crate) fn register(
     target: Target<'_>,
     repo: &Repository,
@@ -251,6 +274,17 @@ pub(crate) fn register(
                  ON CONFLICT DO NOTHING",
                 rusqlite::params![repo.name, repo.root, repo.host, repo.added_at],
             )? != 0;
+            if !inserted {
+                let exists = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM repository_registry WHERE root = ?1),
+                            EXISTS (SELECT 1 FROM repository_registry WHERE lower(name) = lower(?2))",
+                    rusqlite::params![repo.root, repo.name],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                if let Some(error) = conflict(exists.0, exists.1) {
+                    return Err(error.into());
+                }
+            }
             tx.commit()?;
             inserted
         }
@@ -260,6 +294,9 @@ pub(crate) fn register(
             let mut tx = client.transaction()?;
             tx.batch_execute("SET LOCAL search_path = pg_catalog")?;
             lock_postgres_root(&mut tx, &repo.root)?;
+            if let Some(error) = postgres_conflict(&mut tx, repo)? {
+                return Err(error.into());
+            }
             if !force
                 && tx
                     .query_one(
@@ -277,6 +314,9 @@ pub(crate) fn register(
                  ON CONFLICT DO NOTHING",
                 &[&repo.name, &repo.root, &repo.host, &repo.added_at],
             )? != 0;
+            if !inserted && let Some(error) = postgres_conflict(&mut tx, repo)? {
+                return Err(error.into());
+            }
             tx.commit()?;
             inserted
         }
@@ -496,7 +536,9 @@ pub(super) mod tests {
                 },
                 true,
             )
-            .is_err()
+            .unwrap_err()
+            .to_string()
+            .contains("repository name")
         );
         assert!(
             register(
@@ -507,7 +549,9 @@ pub(super) mod tests {
                 },
                 true,
             )
-            .is_err()
+            .unwrap_err()
+            .to_string()
+            .contains("canonical root")
         );
         assert!(
             register(
