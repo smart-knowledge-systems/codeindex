@@ -199,20 +199,13 @@ fn recognize(text: &str) -> Option<Recognized> {
     if let Some(spec) = HookSpec::parse(&words) {
         return (spec.script() == text).then_some(Recognized::Current(spec));
     }
-    let (head, tail) = words.split_at_checked(words.len().checked_sub(4)?)?;
+    let (head, tail) = words.split_at_checked(words.len().checked_sub(TAIL.len())?)?;
     let [cidx, update, root, options @ ..] = head else {
         return None;
     };
-    let [commit, variable, log, rest @ ..] = tail else {
-        return None;
-    };
-    let log = log.strip_prefix('>')?;
+    let log = tail.get(2)?.strip_prefix('>')?;
     let options = options.to_vec();
-    let matches = update == "update"
-        && commit == "--commit"
-        && variable == "\"$commit\""
-        && rest.is_empty()
-        && previous_script(cidx, root, &options, log) == text;
+    let matches = update == "update" && previous_script(cidx, root, &options, log) == text;
     matches.then(|| Recognized::Previous {
         cidx: cidx.clone(),
         options,
