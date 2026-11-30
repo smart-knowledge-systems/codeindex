@@ -59,6 +59,9 @@ enum Command {
         /// Use the local PostgreSQL socket configured in CIDX_DATABASE_URL.
         #[arg(long, conflicts_with = "dry_run")]
         postgres: bool,
+        /// Replace the directory's stored model identity and whole snapshot when the model differs.
+        #[arg(long, conflicts_with = "dry_run")]
+        replace_model: bool,
         #[command(flatten)]
         tokenizer: TokenizerOptions,
     },
@@ -224,6 +227,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             dry_run,
             db,
             postgres,
+            replace_model,
             tokenizer,
         } => {
             let max_tokens = usize::from(tokenizer.max_tokens);
@@ -231,7 +235,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 let tokenizer = tokenizer.load()?;
                 return write_report(&index_input::preview(&path, &tokenizer, max_tokens)?);
             }
-            write_index(path, db, postgres, tokenizer)
+            write_index(path, db, postgres, replace_model, tokenizer)
         }
         Command::Commits { path, limit } => write_report(&commits::recent(&path, limit as usize)?),
         Command::Scan { path } => write_report(&walker::scan(&path)?),
@@ -288,6 +292,7 @@ fn write_index(
     path: PathBuf,
     db: Option<PathBuf>,
     postgres: bool,
+    replace_model: bool,
     tokenizer: TokenizerOptions,
 ) -> Result<(), Box<dyn Error>> {
     if tokenizer.tokenizer.is_some() {
@@ -311,6 +316,11 @@ fn write_index(
         tokenizer.model_dir.as_deref(),
         usize::from(tokenizer.max_tokens),
         target,
+        if replace_model {
+            storage::ModelPolicy::Replace
+        } else {
+            storage::ModelPolicy::RequireMatch
+        },
     )?;
     write_report(&report)
 }
@@ -319,6 +329,7 @@ fn write_index(
 fn write_index(
     _: PathBuf,
     _: Option<PathBuf>,
+    _: bool,
     _: bool,
     _: TokenizerOptions,
 ) -> Result<(), Box<dyn Error>> {
@@ -339,7 +350,7 @@ fn write_report(report: &impl Serialize) -> Result<(), Box<dyn Error>> {
 fn hint(err: &(dyn Error + 'static)) -> &'static str {
     match err.downcast_ref() {
         Some(retrieval::SearchFailure::ModelMismatch(_)) => {
-            ". Pass --model-dir to choose the model that built the index, or reindex with this model"
+            ". Pass --model-dir to choose the model that built the index, or run cidx index --replace-model to rebuild the index with this model"
         }
         _ => "",
     }

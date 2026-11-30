@@ -234,7 +234,7 @@ pub(crate) fn search_postgres(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{IndexedEmbedding, init_sqlite, write_sqlite};
+    use crate::storage::{IndexedEmbedding, ModelPolicy, init_sqlite, write_sqlite};
 
     #[test]
     fn scopes_results_and_selects_the_strongest_citation_per_file() {
@@ -275,6 +275,7 @@ mod tests {
             &path,
             root,
             &model,
+            ModelPolicy::RequireMatch,
             &[
                 chunk("b.rs", 0, "b", vec![1.0, 0.0]),
                 chunk("a.rs", 0, "weaker", vec![0.0, 1.0]),
@@ -290,6 +291,7 @@ mod tests {
             &path,
             "/other",
             &model,
+            ModelPolicy::RequireMatch,
             &[chunk("0.rs", 0, "ignored", vec![1.0, 0.0])],
             || Ok(()),
         )

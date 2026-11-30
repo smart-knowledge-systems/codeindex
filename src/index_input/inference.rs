@@ -6,7 +6,7 @@ use serde::Serialize;
 use crate::{
     chunks, commits,
     model::{self, BATCH_SIZE, embed},
-    storage::{self, IndexedEmbedding},
+    storage::{self, IndexedEmbedding, ModelPolicy},
     walker,
 };
 
@@ -31,6 +31,7 @@ pub(crate) fn persist(
     model_dir: Option<&Path>,
     max_tokens: usize,
     target: IndexTarget<'_>,
+    policy: ModelPolicy,
 ) -> Result<IndexReport, Box<dyn Error>> {
     let key = root
         .path()
@@ -111,10 +112,10 @@ pub(crate) fn persist(
     let validate_root = || root.ensure_current();
     match target {
         IndexTarget::Sqlite(path) => {
-            storage::write_sqlite(path, key, &identity, &rows, validate_root)?
+            storage::write_sqlite(path, key, &identity, policy, &rows, validate_root)?
         }
         IndexTarget::Postgres(connection) => {
-            storage::write_postgres(connection, key, &identity, &rows, validate_root)?
+            storage::write_postgres(connection, key, &identity, policy, &rows, validate_root)?
         }
     }
     Ok(IndexReport {

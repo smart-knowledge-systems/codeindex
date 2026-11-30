@@ -42,6 +42,27 @@ pub(super) struct IndexIdentity {
     pub(super) source: String,
 }
 
+/// Whether a write may replace a repository's stored model identity.
+#[cfg(any(feature = "inference", test))]
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ModelPolicy {
+    RequireMatch,
+    Replace,
+}
+
+#[cfg(any(feature = "inference", test))]
+impl ModelPolicy {
+    fn repository_conflict(self) -> &'static str {
+        match self {
+            Self::RequireMatch => "DO NOTHING",
+            Self::Replace => {
+                "DO UPDATE SET backend = excluded.backend, fingerprint = excluded.fingerprint,
+                 dimensions = excluded.dimensions"
+            }
+        }
+    }
+}
+
 #[cfg(any(feature = "inference", test))]
 pub(super) struct IndexedEmbedding {
     pub(super) kind: &'static str,
@@ -302,6 +323,7 @@ pub(super) fn write_sqlite(
     path: &Path,
     root: &str,
     identity: &IndexIdentity,
+    policy: ModelPolicy,
     rows: &[IndexedEmbedding],
     validate_root: impl FnOnce() -> io::Result<()>,
 ) -> Result<(), Box<dyn Error>> {
@@ -310,8 +332,11 @@ pub(super) fn write_sqlite(
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     migrate_sqlite(&transaction)?;
     transaction.execute(
-        "INSERT INTO repositories (root, backend, fingerprint, dimensions)
-         VALUES (?1, ?2, ?3, ?4) ON CONFLICT (root) DO NOTHING",
+        &format!(
+            "INSERT INTO repositories (root, backend, fingerprint, dimensions)
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT (root) {}",
+            policy.repository_conflict()
+        ),
         rusqlite::params![root, identity.backend, identity.fingerprint, dimensions],
     )?;
     let (backend, fingerprint, width): (String, String, i32) = transaction.query_row(
@@ -355,6 +380,7 @@ pub(super) fn write_postgres(
     connection: &str,
     root: &str,
     identity: &IndexIdentity,
+    policy: ModelPolicy,
     rows: &[IndexedEmbedding],
     validate_root: impl FnOnce() -> io::Result<()>,
 ) -> Result<(), Box<dyn Error>> {
@@ -364,8 +390,11 @@ pub(super) fn write_postgres(
     let mut transaction = client.transaction()?;
     transaction.batch_execute("SET LOCAL search_path = pg_catalog")?;
     transaction.execute(
-        "INSERT INTO cidx_rust.repositories (root, backend, fingerprint, dimensions)
-         VALUES ($1, $2, $3, $4) ON CONFLICT (root) DO NOTHING",
+        &format!(
+            "INSERT INTO cidx_rust.repositories (root, backend, fingerprint, dimensions)
+             VALUES ($1, $2, $3, $4) ON CONFLICT (root) {}",
+            policy.repository_conflict()
+        ),
         &[&root, &identity.backend, &identity.fingerprint, &dimensions],
     )?;
     // Serialize identity checks and snapshot replacement for the same root.
@@ -459,18 +488,30 @@ mod snapshot_tests {
             &path,
             root,
             &identity,
+            ModelPolicy::RequireMatch,
             &[row("first", vec![0.5, -1.0])],
             || Ok(()),
         )
         .unwrap();
         identity.fingerprint = "second".into();
-        assert!(write_sqlite(&path, root, &identity, &[], || Ok(())).is_err());
+        assert!(
+            write_sqlite(
+                &path,
+                root,
+                &identity,
+                ModelPolicy::RequireMatch,
+                &[],
+                || Ok(())
+            )
+            .is_err()
+        );
         identity.fingerprint = "first".into();
         assert!(
             write_sqlite(
                 &path,
                 root,
                 &identity,
+                ModelPolicy::RequireMatch,
                 &[row("bad", vec![f32::NAN, 0.0])],
                 || Ok(())
             )
@@ -481,6 +522,7 @@ mod snapshot_tests {
                 &path,
                 root,
                 &identity,
+                ModelPolicy::RequireMatch,
                 &[row("stale", vec![1.0, 0.0])],
                 || {
                     Err(io::Error::other(
@@ -491,7 +533,17 @@ mod snapshot_tests {
             .is_err()
         );
         let duplicate_key = [row("second", vec![1.0, 0.0]), row("third", vec![0.0, 1.0])];
-        assert!(write_sqlite(&path, root, &identity, &duplicate_key, || Ok(())).is_err());
+        assert!(
+            write_sqlite(
+                &path,
+                root,
+                &identity,
+                ModelPolicy::RequireMatch,
+                &duplicate_key,
+                || Ok(())
+            )
+            .is_err()
+        );
 
         let connection = Connection::open(&path).unwrap();
         let embedding: (String, Vec<u8>) = connection
@@ -515,6 +567,7 @@ mod snapshot_tests {
             &path,
             root,
             &identity,
+            ModelPolicy::RequireMatch,
             &[row("second", vec![1.0, 0.0])],
             || Ok(()),
         )
@@ -523,5 +576,45 @@ mod snapshot_tests {
             .query_row("SELECT title FROM embeddings", [], |result| result.get(0))
             .unwrap();
         assert_eq!(title, "second");
+
+        identity.fingerprint = "replacement".into();
+        identity.dimensions = 3;
+        let replacement = [row("replaced", vec![0.0, 0.0, 1.0])];
+        assert!(
+            write_sqlite(
+                &path,
+                root,
+                &identity,
+                ModelPolicy::RequireMatch,
+                &replacement,
+                || Ok(())
+            )
+            .is_err()
+        );
+        write_sqlite(
+            &path,
+            root,
+            &identity,
+            ModelPolicy::Replace,
+            &replacement,
+            || Ok(()),
+        )
+        .unwrap();
+        let stored: (String, i32, String, i64) = connection
+            .query_row(
+                "SELECT r.fingerprint, r.dimensions, e.title, count(*) OVER ()
+                 FROM repositories r JOIN embeddings e ON e.root = r.root",
+                [],
+                |result| {
+                    Ok((
+                        result.get(0)?,
+                        result.get(1)?,
+                        result.get(2)?,
+                        result.get(3)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(stored, ("replacement".into(), 3, "replaced".into(), 1));
     }
 }

@@ -74,7 +74,7 @@ fn search_diagnostic(error: &(dyn Error + 'static), fallback: &str) -> String {
     match error.downcast_ref::<SearchFailure>() {
         Some(SearchFailure::ModelMismatch(_)) => {
             return format!(
-                "{error}. Set --model-dir in this MCP server's launch arguments to the model that built the index, or reindex with this model"
+                "{error}. Set --model-dir in this MCP server's launch arguments to the model that built the index, or run cidx index --replace-model with this model to rebuild the index"
             );
         }
         Some(error) => return error.to_string(),
