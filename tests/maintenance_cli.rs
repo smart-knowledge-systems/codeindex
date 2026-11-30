@@ -250,6 +250,11 @@ fn registers_a_shared_index_exports_one_snapshot_and_requires_force_to_purge() {
         command.extend_from_slice(args);
         cidx(&command)
     };
+    let nested = fixture.repository.join("src");
+    std::fs::create_dir(&nested).unwrap();
+    let rejected = run(&["add", nested.to_str().unwrap(), "--name", "nested"]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("worktree top level"));
     let entry = json(&run(&["add", root, "--name", "fixture"]));
     assert_eq!(entry["name"], "fixture");
     assert_eq!(entry["root"], root);

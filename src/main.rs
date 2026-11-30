@@ -641,10 +641,9 @@ fn run_repo(target: storage::Target<'_>, command: RepoCommand) -> Result<(), Box
     match command {
         RepoCommand::Add { path, name, force } => {
             let root = walker::ScanRoot::open(&path)?;
-            let inside = commits::git_pinned(&root, &["rev-parse", "--is-inside-work-tree"])?;
-            if !inside.status.success() || inside.stdout != b"true\n" {
+            if hooks::worktree_top(&root)? != root.path() {
                 return Err(
-                    io::Error::other("repository path must be inside a Git worktree").into(),
+                    io::Error::other("repository path must be the Git worktree top level").into(),
                 );
             }
             let name = name
