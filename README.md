@@ -62,6 +62,17 @@ cargo run -- init --postgres
 
 `init` creates or upgrades the versioned Rust index and checks that its snapshot tables and columns are available. `index` applies the same migrations when it writes. SQLite defaults to `.cidx-rust.db` and rejects databases owned by another application. PostgreSQL reads `CIDX_DATABASE_URL`, requires a Unix-domain socket, and uses a dedicated `cidx_rust` schema. Install pgvector on the server and enable the `vector` extension in the `public` schema, or run initialization with a role that can create it.
 
+## Semantic search
+
+```sh
+cargo run --locked --features mlx -- search 'parse commit history' --path .
+cargo run --locked --features mlx -- mcp --path .
+```
+
+Use the same directory, database, and model as `index`. Both commands accept `--db <path>`, `--postgres`, and `--model-dir <path>`. The `inference` feature enables the same commands with Candle. Search queries must fit the model's token budget.
+
+The CLI and the MCP stdio `search` tool use the same ranker. The tool accepts `query` and an optional `limit`. Results include the repository-relative file path, the strongest chunk's title and line range, and the cosine similarity score. The default is 10 files and the maximum is 50. The response reports whether more files matched. Search reads the existing snapshot and refuses an embedding model that differs from the one that wrote it. The MCP server fixes the repository and storage location at startup.
+
 ## Development
 
 The minimum Rust version is 1.91.

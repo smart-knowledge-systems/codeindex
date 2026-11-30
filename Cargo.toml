@@ -7,7 +7,7 @@ license-file = "LICENSE"
 publish = false
 
 [features]
-inference = ["gemlet/full"]
+inference = ["gemlet/full", "dep:rmcp", "dep:sqlite-vec", "dep:tokio"]
 mlx = ["inference", "gemlet/mlx"]
 
 [dependencies]
@@ -18,9 +18,12 @@ gemlet = { git = "ssh://git@git.fugl.dev/sks/gemlet", rev = "544d41e3d99ceb59943
 ignore = "0.4"
 postgres = "0.19"
 regex = "1"
+rmcp = { version = "3.12", default-features = false, features = ["macros", "server", "transport-io"], optional = true }
 rusqlite = { version = "0.40", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sqlite-vec = { version = "0.1.7", optional = true }
+tokio = { version = "1", features = ["rt", "sync"], optional = true }
 tree-sitter = "0.25"
 tree-sitter-rust = "0.24"
 
@@ -28,4 +31,5 @@ tree-sitter-rust = "0.24"
 libc = "0.2"
 
 [dev-dependencies]
+sqlite-vec = "0.1.7"
 tempfile = "3.27"

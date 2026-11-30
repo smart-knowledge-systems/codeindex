@@ -1,3 +1,8 @@
+#[cfg(any(feature = "inference", test))]
+mod search;
+#[cfg(feature = "inference")]
+pub(crate) use search::{search_postgres, search_sqlite};
+
 use std::{
     error::Error,
     fs::OpenOptions,
