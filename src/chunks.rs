@@ -348,7 +348,7 @@ impl<F: Fn(&str, &str) -> gemlet::Result<usize>> Chunker<'_, F> {
         if self.source[range.clone()].trim().is_empty() {
             return Ok(());
         }
-        let title = if self.title_fits(filename)? {
+        let title = if (self.count_tokens)(filename, "x")? <= self.max_tokens {
             filename
         } else {
             ""
