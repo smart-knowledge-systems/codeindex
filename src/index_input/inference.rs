@@ -64,6 +64,8 @@ pub(crate) fn persist(
                     title: window.document_title.clone(),
                     start_line: Some(window.start_line),
                     end_line: Some(window.end_line),
+                    symbol: window.symbol().map(str::to_owned),
+                    content: source[window.start_byte..window.end_byte].to_owned(),
                     embedding,
                 });
             }
@@ -102,6 +104,8 @@ pub(crate) fn persist(
                 title: subject.clone(),
                 start_line: None,
                 end_line: None,
+                symbol: None,
+                content: String::new(),
                 embedding,
             });
         }

@@ -258,6 +258,8 @@ mod tests {
             title: title.into(),
             start_line: Some(ordinal + 1),
             end_line: Some(ordinal + 1),
+            symbol: None,
+            content: String::new(),
             embedding,
         };
         assert!(search_sqlite(&path, root, &model, &query, 1).is_err());

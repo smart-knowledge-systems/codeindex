@@ -59,6 +59,14 @@ pub(super) struct Chunk {
     tokens: usize,
 }
 
+impl Chunk {
+    /// The declared name, absent for text windows and Markdown sections.
+    #[cfg(feature = "inference")]
+    pub(super) fn symbol(&self) -> Option<&str> {
+        (!matches!(self.kind, Kind::Text | Kind::Heading)).then_some(self.name.as_str())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Kind {
