@@ -1025,6 +1025,13 @@ mod tests {
                 &[&ROOT],
             )
             .unwrap();
+        client
+            .execute(
+                "INSERT INTO cidx_rust.embeddings
+                 VALUES ($1, 'chunk', 'a.rs', 0, 'a', 1, 1, '[1,0]'::text::public.vector)",
+                &[&ROOT],
+            )
+            .unwrap();
         drop(client);
         let model = identity("one");
         let search = |query: &str, options: &SearchOptions| {
