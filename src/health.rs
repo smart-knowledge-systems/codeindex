@@ -112,6 +112,58 @@ pub(crate) struct StatusReport {
     pub(crate) working_tree: Option<WorkingTree>,
 }
 
+pub(crate) fn manifest(location: &Location) -> Result<serde_json::Value, Box<dyn Error>> {
+    use crate::walker::SkipReason;
+
+    let snapshot = storage::read_state(location.target(), &location.key)?
+        .and_then(|state| state.snapshot)
+        .ok_or_else(|| {
+            std::io::Error::other("no snapshot for the selected directory. Run cidx index first")
+        })?;
+    let live = LiveTree::walk(&location.root)?;
+    location.root.ensure_current()?;
+    let indexed = snapshot.files.keys().collect::<Vec<_>>();
+    let mut skipped = Vec::new();
+    let mut secret_flags = Vec::new();
+    for file in live.report.skipped {
+        match &file.reason {
+            SkipReason::CredentialFilename => {
+                secret_flags.push(
+                    serde_json::json!({ "path": file.path, "reason": "credential_filename" }),
+                );
+            }
+            SkipReason::CredentialContent { rules } => {
+                secret_flags.push(serde_json::json!({ "path": file.path, "patterns": rules }));
+            }
+            _ => {}
+        }
+        skipped.push((file.path.clone(), serde_json::to_value(file)?));
+    }
+    skipped.extend(
+        live.files
+            .keys()
+            .filter(|path| !snapshot.files.contains_key(*path))
+            .map(|path| {
+                (
+                    path.clone(),
+                    serde_json::json!({ "path": path, "reason": "not_indexed" }),
+                )
+            }),
+    );
+    skipped.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    Ok(serde_json::json!({
+        "root": location.key,
+        "store": location.target().backend(),
+        "indexed": {
+            "files": { "count": indexed.len(), "paths": indexed },
+            "directories": snapshot.directories,
+            "commits": snapshot.commits.len(),
+        },
+        "skipped": skipped.into_iter().map(|(_, file)| file).collect::<Vec<_>>(),
+        "secret_flags": secret_flags,
+    }))
+}
+
 /// Reads the snapshot, HEAD and the working tree, then compares them.
 pub(crate) fn status(location: &Location) -> Result<StatusReport, Box<dyn Error>> {
     let state = storage::read_state(location.target(), &location.key)?;

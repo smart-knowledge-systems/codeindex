@@ -8,7 +8,6 @@ mod health;
 mod hooks;
 mod index_input;
 mod intent;
-#[cfg(any(feature = "inference", test))]
 mod lexical;
 mod location;
 #[cfg(feature = "inference")]
@@ -25,7 +24,6 @@ mod retrieval_scope;
 mod secrets;
 mod source;
 mod storage;
-#[cfg(any(feature = "inference", test))]
 mod summaries;
 mod timestamp;
 mod walker;
@@ -119,6 +117,29 @@ enum Command {
         /// Print JSON instead of text.
         #[arg(long)]
         json: bool,
+    },
+    /// Export one root's snapshot as a standalone SQLite database.
+    Export {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long, default_value = ".cidx-export.db")]
+        out: PathBuf,
+        #[arg(long)]
+        include_embeddings: bool,
+        #[arg(long)]
+        redact_commits: bool,
+        /// Repository-relative gitignore globs to exclude, separated by commas.
+        #[arg(long, value_delimiter = ',')]
+        exclude: Vec<String>,
+        #[command(flatten)]
+        store: StoreArgs,
+    },
+    /// Audit the indexed paths, skipped files and credential flags in the current working tree.
+    Manifest {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[command(flatten)]
+        store: StoreArgs,
     },
     /// Register and inspect repositories in one index.
     Repo {
@@ -861,6 +882,34 @@ fn run() -> Result<(), Box<dyn Error>> {
             } else {
                 write_text(&report.text())
             }
+        }
+        Command::Export {
+            path,
+            out,
+            include_embeddings,
+            redact_commits,
+            exclude,
+            store,
+        } => {
+            let location = store.locate(&path)?;
+            let mut patterns = ignore::gitignore::GitignoreBuilder::new(location.root.path());
+            for pattern in &exclude {
+                patterns.add_line(None, pattern)?;
+            }
+            let options = storage::export::Options {
+                include_embeddings,
+                redact_commits,
+                exclude: &patterns.build()?,
+            };
+            write_report(&storage::export::snapshot(
+                location.target(),
+                &location.key,
+                &out,
+                &options,
+            )?)
+        }
+        Command::Manifest { path, store } => {
+            write_report(&health::manifest(&store.locate(&path)?)?)
         }
         Command::Repo {
             command,

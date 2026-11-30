@@ -240,6 +240,78 @@ fn reports_status_and_fails_checks_until_the_index_is_current() {
     );
 }
 
+#[test]
+fn registers_a_shared_index_exports_one_snapshot_and_requires_force_to_purge() {
+    let fixture = Fixture::new();
+    let root = fixture.repository.to_str().unwrap();
+    let db = fixture.db.to_str().unwrap();
+    let run = |args: &[&str]| {
+        let mut command = vec!["repo", "--db", db];
+        command.extend_from_slice(args);
+        cidx(&command)
+    };
+    let entry = json(&run(&["add", root, "--name", "fixture"]));
+    assert_eq!(entry["name"], "fixture");
+    assert_eq!(entry["root"], root);
+    assert_eq!(json(&run(&["status", "fixture"]))["indexed"], false);
+
+    fixture.store(
+        &[("a.rs", "fn a() {}\n"), ("b.md", "# private marker\n")],
+        "rules",
+    );
+    let status = json(&run(&["status", "fixture"]));
+    assert_eq!(status["indexed_files"], 2);
+    assert_eq!(
+        status["revision"],
+        git(&fixture.repository, &["rev-parse", "HEAD"])
+    );
+    assert_eq!(
+        json(&cidx(&[
+            "status", "--repo", "fixture", "--db", db, "--json"
+        ]))["repo"],
+        "fixture"
+    );
+
+    let manifest = json(&fixture.run("manifest", &[]));
+    assert_eq!(
+        manifest["indexed"]["files"]["paths"],
+        serde_json::json!(["a.rs", "b.md"])
+    );
+
+    let destination = fixture._scratch.path().join("portable.db");
+    let out = destination.to_str().unwrap();
+    let export = || {
+        fixture.run(
+            "export",
+            &["--out", out, "--exclude", "*.md", "--redact-commits"],
+        )
+    };
+    assert_eq!(json(&export())["files"], 1);
+    assert!(!export().status.success());
+    let portable = rusqlite::Connection::open(&destination).unwrap();
+    let row: (String, i64) = portable
+        .query_row("SELECT key, length(embedding) FROM embeddings", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(row, ("a.rs".to_owned(), 0));
+    let revision: Option<String> = portable
+        .query_row("SELECT revision FROM files", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(revision, None);
+    assert!(!run(&["purge", "fixture"]).status.success());
+    assert!(run(&["remove", "fixture"]).status.success());
+    assert_eq!(json(&run(&["list"])), serde_json::json!([]));
+    assert!(!run(&["purge", "fixture", "--force"]).status.success());
+    assert_eq!(json(&fixture.run("health", &[]))["files"], 2);
+    assert!(run(&["add", root, "--name", "fixture"]).status.success());
+    assert!(run(&["purge", "fixture", "--force"]).status.success());
+    assert_eq!(
+        json(&fixture.run("status", &["--json"]))["state"],
+        "not_indexed"
+    );
+}
+
 #[cfg(feature = "inference")]
 #[test]
 fn changed_search_merges_registered_roots_with_a_global_result_limit() {

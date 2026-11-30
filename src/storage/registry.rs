@@ -455,6 +455,44 @@ pub(super) mod tests {
         assert!(snapshot(root).is_some());
 
         register(target, &local).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let out_path = out.path().join("checkpoint.db");
+        let exclude = ignore::gitignore::Gitignore::empty();
+        let exported = storage::export::snapshot(
+            target,
+            root,
+            &out_path,
+            &storage::export::Options {
+                include_embeddings: true,
+                redact_commits: false,
+                exclude: &exclude,
+            },
+        )
+        .unwrap();
+        assert!(exported.embeddings_included);
+        let portable = read_state(Target::Sqlite(&out_path), root)
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .unwrap();
+        assert_eq!(portable.commits, ["fixture-commit"]);
+        assert!(
+            read_state(Target::Sqlite(&out_path), foreign)
+                .unwrap()
+                .unwrap()
+                .snapshot
+                .is_none()
+        );
+        let db = Connection::open(&out_path).unwrap();
+        let bytes: Vec<u8> = db
+            .query_row(
+                "SELECT embedding FROM embeddings WHERE kind = 'commit'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(bytes, [0_f32, 1.0].map(f32::to_le_bytes).concat());
+
         remove(target, &local.name, &host, Removal::Purge).unwrap();
         assert!(snapshot(root).is_none());
         assert!(snapshot(foreign).is_some());

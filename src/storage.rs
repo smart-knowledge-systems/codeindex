@@ -5,6 +5,7 @@ pub(crate) use search::{CandidateQuery, SnapshotReader};
 #[cfg(feature = "inference")]
 pub(crate) use search::{read_postgres, read_sqlite};
 pub(crate) mod cross_repo;
+pub(crate) mod export;
 pub(crate) mod registry;
 mod state;
 pub(crate) use state::{
@@ -253,61 +254,58 @@ impl WriteSet {
 
 #[cfg(any(feature = "inference", test))]
 impl IndexedEmbedding {
-    /// Terms from the path, declaration and title, which outrank body terms.
-    fn name_terms(&self) -> Vec<String> {
-        let path = (self.kind == "chunk").then_some(self.key.as_str());
-        [path, self.symbol.as_deref(), Some(self.title.as_str())]
-            .into_iter()
-            .flatten()
-            .flat_map(crate::lexical::terms)
-            .collect()
-    }
-
-    fn body_terms(&self) -> Vec<String> {
-        crate::lexical::terms(&self.content)
-    }
-
-    /// Name and body terms within the shared limits, names first, so SQLite and PostgreSQL
-    /// index the same terms.
     fn keyword_terms(&self) -> (Vec<String>, Vec<String>) {
-        let mut budget = (MAX_INDEXED_TERMS, MAX_INDEXED_TERM_BYTES);
-        let mut fits = |term: &String| {
-            let fit = budget.0 > 0 && term.len() < budget.1;
-            if fit {
-                budget = (budget.0 - 1, budget.1 - term.len() - 1);
-            }
-            fit
-        };
-        let names = self
-            .name_terms()
-            .into_iter()
-            .take_while(&mut fits)
-            .collect();
-        let body = self
-            .body_terms()
-            .into_iter()
-            .take_while(&mut fits)
-            .collect();
-        (names, body)
+        keyword_terms(
+            self.kind,
+            &self.key,
+            self.symbol.as_deref(),
+            &self.title,
+            &self.content,
+        )
     }
 }
 
+fn keyword_terms(
+    kind: &str,
+    key: &str,
+    symbol: Option<&str>,
+    title: &str,
+    content: &str,
+) -> (Vec<String>, Vec<String>) {
+    let mut budget = (MAX_INDEXED_TERMS, MAX_INDEXED_TERM_BYTES);
+    let mut fits = |term: &String| {
+        let fit = budget.0 > 0 && term.len() < budget.1;
+        if fit {
+            budget = (budget.0 - 1, budget.1 - term.len() - 1);
+        }
+        fit
+    };
+    let path = (kind == "chunk").then_some(key);
+    let names = [path, symbol, Some(title)]
+        .into_iter()
+        .flatten()
+        .flat_map(crate::lexical::terms)
+        .take_while(&mut fits)
+        .collect();
+    let body = crate::lexical::terms(content)
+        .into_iter()
+        .take_while(&mut fits)
+        .collect();
+    (names, body)
+}
+
 /// PostgreSQL's highest tsvector position. Both backends keep at most this many terms per chunk.
-#[cfg(any(feature = "inference", test))]
 const MAX_INDEXED_TERMS: usize = TSVECTOR_MAX_POSITION;
 /// Keeps a chunk's term text, with separators, well under PostgreSQL's 1 MiB tsvector limit.
-#[cfg(any(feature = "inference", test))]
 const MAX_INDEXED_TERM_BYTES: usize = 512 * 1024;
 
 /// One FTS5 token per indexed root. Matching it keeps keyword lookups inside the root through
 /// the full-text index, while the UNINDEXED `root` column stays the exact filter.
-#[cfg(any(feature = "inference", test))]
 fn keyword_scope(root: &str) -> String {
     use sha2::{Digest, Sha256};
     format!("root{:x}", Sha256::digest(root.as_bytes()))
 }
 
-#[cfg(any(feature = "inference", test))]
 const TSVECTOR_MAX_POSITION: usize = 16_383;
 #[cfg(any(feature = "inference", test))]
 const TSVECTOR_MAX_POSITIONS_PER_LEXEME: usize = 255;
