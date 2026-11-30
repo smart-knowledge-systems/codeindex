@@ -32,6 +32,7 @@ pub(crate) struct Counts {
     pub(crate) files: u64,
     pub(crate) chunks: u64,
     pub(crate) commits: u64,
+    pub(crate) edges: storage::EdgeCounts,
 }
 
 #[derive(Serialize)]
@@ -92,6 +93,8 @@ pub(crate) struct StatusReport {
     pub(crate) reason: String,
     pub(crate) model: Option<StoredIdentity>,
     pub(crate) keyword_search: bool,
+    /// Every file's import, call and inheritance edges are stored.
+    pub(crate) graph: bool,
     pub(crate) counts: Option<Counts>,
     pub(crate) coverage: Option<CoverageView>,
     pub(crate) head: Option<String>,
@@ -209,10 +212,12 @@ pub(crate) fn assess(
         reason,
         model: snapshot.map(|snapshot| snapshot.identity.clone()),
         keyword_search: snapshot.is_some_and(|snapshot| snapshot.lexical),
+        graph: snapshot.is_some_and(|snapshot| snapshot.graph),
         counts: snapshot.map(|snapshot| Counts {
             files: snapshot.files.len() as u64,
             chunks: snapshot.chunks,
             commits: snapshot.commits.len() as u64,
+            edges: snapshot.edges.clone(),
         }),
         coverage: coverage.map(CoverageView::of),
         revision_matches_head: coverage.map(|coverage| coverage.revision == head),
@@ -244,6 +249,25 @@ impl StatusReport {
                 "Stored: {} files, {} chunks, {} commits",
                 counts.files, counts.chunks, counts.commits
             );
+            let edges = &counts.edges;
+            if self.graph {
+                let _ = writeln!(
+                    output,
+                    "Graph: {} edges ({} import, {} call, {} inherits; {} structural, {} name-only, {} unresolved)",
+                    edges.total(),
+                    edges.imports,
+                    edges.calls,
+                    edges.inherits,
+                    edges.structural,
+                    edges.name_only,
+                    edges.unresolved
+                );
+            } else {
+                let _ = writeln!(
+                    output,
+                    "Graph: not recorded. Run cidx update or cidx index to record it"
+                );
+            }
         }
         if let Some(coverage) = &self.coverage {
             let _ = writeln!(
@@ -510,6 +534,8 @@ pub(crate) struct HealthReport {
     pub(crate) files: u64,
     pub(crate) chunks: u64,
     pub(crate) commits: u64,
+    /// Stored graph edges, 0 when the snapshot has no graph.
+    pub(crate) edges: u64,
     pub(crate) last_indexed_at: Option<String>,
     pub(crate) last_updated_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -527,6 +553,7 @@ pub(crate) fn health(location: &Location) -> HealthReport {
         files: 0,
         chunks: 0,
         commits: 0,
+        edges: 0,
         last_indexed_at: None,
         last_updated_at: None,
         error,
@@ -546,6 +573,7 @@ pub(crate) fn health(location: &Location) -> HealthReport {
         }),
         chunks: snapshot.map_or(0, |snapshot| snapshot.chunks),
         commits: snapshot.map_or(0, |snapshot| snapshot.commits.len() as u64),
+        edges: snapshot.map_or(0, |snapshot| snapshot.edges.total()),
         last_indexed_at: coverage
             .and_then(|coverage| coverage.indexed_at)
             .map(timestamp::format_iso),
