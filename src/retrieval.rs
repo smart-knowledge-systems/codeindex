@@ -29,6 +29,10 @@ const UNSUPPORTED_OPTIONS: &[(&str, &str)] = &[
         "the since option is not supported yet because the index does not store commit dates",
     ),
     (
+        "changed_since",
+        "the changed_since option is not supported yet",
+    ),
+    (
         "include_summary",
         "the include_summary option is not supported yet",
     ),

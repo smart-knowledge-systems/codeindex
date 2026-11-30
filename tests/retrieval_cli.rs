@@ -201,6 +201,11 @@ fn shares_search_option_validation_between_the_cli_and_both_mcp_tools() {
             "the since option is not supported yet",
         ),
         (
+            &["--changed-since", "2024-01-01"][..],
+            json!({"changedSince": "2024-01-01"}),
+            "the changed_since option is not supported yet",
+        ),
+        (
             &["--include-skeleton"][..],
             json!({"includeSkeleton": true}),
             "the include_skeleton option is not supported yet",

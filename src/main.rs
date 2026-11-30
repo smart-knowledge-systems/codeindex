@@ -184,6 +184,8 @@ struct SearchFlags {
     #[arg(long, hide = true)]
     since: Option<String>,
     #[arg(long, hide = true)]
+    changed_since: Option<String>,
+    #[arg(long, hide = true)]
     include_summary: bool,
     #[arg(long, hide = true)]
     include_skeleton: bool,
@@ -204,6 +206,7 @@ impl SearchFlags {
         [
             ("scope", self.scope.is_some()),
             ("since", self.since.is_some()),
+            ("changed_since", self.changed_since.is_some()),
             ("include_summary", self.include_summary),
             ("include_skeleton", self.include_skeleton),
         ]
