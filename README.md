@@ -17,7 +17,7 @@ Gemlet uses the tokenizer from the verified cidx cache or a local Ollama or Hugg
 ## Model cache
 
 ```sh
-cidx model fetch [--name NAME] [--version VERSION] [--base-url URL]
+cidx model fetch [--name NAME] [--version VERSION] [--base-url URL] [--max-bytes BYTES]
 cidx model status
 cidx model verify
 ```
@@ -30,7 +30,7 @@ The manifest is a JSON object with a nonempty `files` array. Each entry gives th
 {"files":[{"path":"example.bin","size":0,"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}]}
 ```
 
-Serve files relative to the manifest, using an Ollama store or Hugging Face snapshot layout that Gemlet can load. The manifest is limited to 1 MiB and each path to 1024 bytes. Path components use ASCII letters, digits, periods, underscores, or hyphens and cannot be `.` or `..`. Names and versions begin with a lowercase ASCII letter or digit and use the same character set in lowercase. The root names `manifest.json` and `.verified` are reserved.
+Serve files relative to the manifest, using an Ollama store or Hugging Face snapshot layout that Gemlet can load. The manifest is limited to 1 MiB and each path to 1024 bytes. Its files may total at most 32 GiB. Set `--max-bytes` or `CIDX_MODEL_MAX_BYTES` to change that limit, and the flag takes precedence. Fetch refuses to start when the cache's file system has less free space than the manifest total, or when the platform cannot report free space. Path components use ASCII letters, digits, periods, underscores, or hyphens and cannot be `.` or `..`. Names and versions begin with a lowercase ASCII letter or digit and use the same character set in lowercase. The root names `manifest.json` and `.verified` are reserved.
 
 Verified versions are cached under `<data-dir>/models/<name>/<version>`. The data directory defaults to `$XDG_DATA_HOME/cidx` or `~/.local/share/cidx` on Linux and `~/Library/Application Support/cidx` on macOS. Set `CIDX_DATA_DIR` to override it. `status` and `verify` report each cached version's path and integrity as JSON. `verify` also exits unsuccessfully if any cached version fails its checks or no version is cached. Remove the directory of a corrupt version reported by `status` and run `fetch` again to recover it. `status` also lists `.fetch-*` staging directories with `"staging": true`. One left by a killed fetch can be removed once all fetches have stopped. `verify` does not count staging directories as failures.
 

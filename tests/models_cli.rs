@@ -351,3 +351,38 @@ fn status_lists_leftover_staging_and_verify_needs_a_cached_version() {
     assert!(!verify.status.success());
     assert!(String::from_utf8_lossy(&verify.stderr).contains("no cached model versions"));
 }
+
+#[test]
+fn fetch_refuses_a_manifest_above_the_total_size_cap() {
+    let files: &[(&str, &[u8], usize)] = &[("first", b"123", 3), ("second", b"456", 3)];
+    let manifest = json!({"files": [descriptor("first", b"123"), descriptor("second", b"456")]});
+    let data = tempfile::tempdir().unwrap();
+    let server = Server::start(manifest.clone(), files);
+    let capped = cidx(&data)
+        .env("CIDX_MODEL_MAX_BYTES", "5")
+        .args(["model", "fetch", "--base-url", &server.base_url()])
+        .output()
+        .unwrap();
+    assert!(!capped.status.success());
+    assert!(
+        String::from_utf8_lossy(&capped.stderr).contains("exceeds 5 bytes in total"),
+        "{capped:?}"
+    );
+    assert!(!version_path(&data).exists());
+    drop(server);
+
+    let server = Server::start(manifest, files);
+    let raised = cidx(&data)
+        .env("CIDX_MODEL_MAX_BYTES", "5")
+        .args([
+            "model",
+            "fetch",
+            "--max-bytes",
+            "6",
+            "--base-url",
+            &server.base_url(),
+        ])
+        .output()
+        .unwrap();
+    assert!(raised.status.success(), "{raised:?}");
+}

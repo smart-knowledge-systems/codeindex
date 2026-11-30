@@ -29,6 +29,8 @@ const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 /// The marker adds a modification time to each manifest entry.
 const MAX_MARKER_BYTES: u64 = 2 * MAX_MANIFEST_BYTES;
 const STAGING_PREFIX: &str = ".fetch-";
+/// Well above the published model. A larger manifest needs --max-bytes or CIDX_MODEL_MAX_BYTES.
+const DEFAULT_MAX_MODEL_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 
 #[derive(Deserialize, Serialize)]
 struct Manifest {
@@ -87,10 +89,12 @@ impl Cache {
         name: &str,
         version: &str,
         base_url: Option<String>,
+        max_bytes: Option<u64>,
     ) -> io::Result<ModelStatus> {
         if !valid_id(name) || !valid_id(version) {
             return Err(invalid("invalid model name or version"));
         }
+        let max_bytes = max_model_bytes(max_bytes)?;
         fs::create_dir_all(&self.data_dir)?;
         let data = Dir::open_ambient_dir(&self.data_dir, ambient_authority())?;
         let models = open_or_create_dir(&data, "models")?;
@@ -109,6 +113,24 @@ impl Cache {
             .take(MAX_MANIFEST_BYTES + 1)
             .read_to_end(&mut manifest_bytes)?;
         let mut manifest = Manifest::parse(&manifest_bytes, MAX_MANIFEST_BYTES)?;
+        let total = manifest
+            .total_bytes()
+            .filter(|total| *total <= max_bytes)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "model manifest exceeds {max_bytes} bytes in total. Raise the limit with --max-bytes or CIDX_MODEL_MAX_BYTES"
+                ))
+            })?;
+        let available = available_bytes(&model_path)?;
+        if total > available {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                format!(
+                    "model needs {total} bytes but {available} are available in {}",
+                    model_path.display()
+                ),
+            ));
+        }
 
         let stage = Builder::new()
             .prefix(STAGING_PREFIX)
@@ -265,6 +287,46 @@ fn locate_default() -> Option<(PathBuf, Dir)> {
     }
 }
 
+fn max_model_bytes(flag: Option<u64>) -> io::Result<u64> {
+    let parse_error = || invalid("CIDX_MODEL_MAX_BYTES must be a whole number of bytes");
+    match (flag, env::var("CIDX_MODEL_MAX_BYTES")) {
+        (Some(limit), _) => Ok(limit),
+        (None, Ok(value)) => value.parse().map_err(|_| parse_error()),
+        (None, Err(env::VarError::NotPresent)) => Ok(DEFAULT_MAX_MODEL_BYTES),
+        (None, Err(env::VarError::NotUnicode(_))) => Err(parse_error()),
+    }
+}
+
+#[cfg(unix)]
+fn available_bytes(path: &Path) -> io::Result<u64> {
+    use std::{ffi::CString, mem::MaybeUninit, os::unix::ffi::OsStrExt};
+
+    let path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| invalid("model cache path contains a NUL byte"))?;
+    let mut stat = MaybeUninit::<libc::statvfs>::uninit();
+    // The path is NUL-terminated and statvfs initializes stat when it returns 0.
+    let stat = unsafe {
+        if libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        stat.assume_init()
+    };
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "statvfs field widths differ between Linux and macOS"
+    )]
+    let available = (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64);
+    Ok(available)
+}
+
+#[cfg(not(unix))]
+fn available_bytes(_: &Path) -> io::Result<u64> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "checking free space for a model fetch is unsupported on this platform",
+    ))
+}
+
 fn platform_data_dir() -> io::Result<PathBuf> {
     #[cfg(not(target_os = "macos"))]
     if let Some(path) = env::var_os("XDG_DATA_HOME")
@@ -372,6 +434,12 @@ fn model_status(
 }
 
 impl Manifest {
+    fn total_bytes(&self) -> Option<u64> {
+        self.files
+            .iter()
+            .try_fold(0_u64, |total, file| total.checked_add(file.size))
+    }
+
     fn parse(bytes: &[u8], limit: u64) -> io::Result<Self> {
         if bytes.len() as u64 > limit {
             return Err(invalid(format!("model manifest exceeds {limit} bytes")));

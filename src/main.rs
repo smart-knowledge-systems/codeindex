@@ -107,6 +107,9 @@ enum ModelCommand {
         /// Override CIDX_MODEL_BASE_URL and the default CDN URL.
         #[arg(long)]
         base_url: Option<String>,
+        /// Refuse a manifest whose files total more bytes than this. Overrides CIDX_MODEL_MAX_BYTES.
+        #[arg(long, value_name = "BYTES")]
+        max_bytes: Option<u64>,
     },
     /// List cached versions and their verification results.
     Status,
@@ -257,7 +260,8 @@ fn run_model(command: ModelCommand) -> Result<(), Box<dyn Error>> {
             name,
             version,
             base_url,
-        } => write_report(&cache.fetch(&name, &version, base_url)?),
+            max_bytes,
+        } => write_report(&cache.fetch(&name, &version, base_url, max_bytes)?),
         ModelCommand::Status => write_report(&cache.status()?),
         ModelCommand::Verify => {
             let reports = cache.status()?;
