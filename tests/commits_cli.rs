@@ -6,7 +6,13 @@ use serde_json::Value;
 fn git(root: &Path, args: &[&str]) {
     let output = Command::new("git")
         .current_dir(root)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", root.join("fixture.gitconfig"))
         .args([
+            "-c",
+            "commit.gpgsign=false",
             "-c",
             "user.name=cidx fixture",
             "-c",
@@ -26,7 +32,7 @@ fn git(root: &Path, args: &[&str]) {
 fn commit_subjects_are_redacted_before_cli_output() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
-    git(root, &["init", "--quiet"]);
+    git(root, &["init", "--quiet", "--template="]);
     let sample = format!("gh{}_{}", "p", "a".repeat(36));
     let subject = format!("café: rotate {sample}; see runbook");
     git(
@@ -41,6 +47,7 @@ fn commit_subjects_are_redacted_before_cli_output() {
     let output = Command::new(env!("CARGO_BIN_EXE_cidx"))
         .args(["commits", "--limit", "2"])
         .arg(root)
+        .env("GIT_DIR", root.join("unrelated-git-directory"))
         .output()
         .unwrap();
     assert!(
@@ -59,5 +66,32 @@ fn commit_subjects_are_redacted_before_cli_output() {
         report[0]["hash"]
             .as_str()
             .is_some_and(|hash| hash.len() >= 40)
+    );
+}
+
+#[test]
+fn distinguishes_an_unborn_repository_from_an_invalid_root() {
+    let directory = tempfile::tempdir().unwrap();
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_cidx"))
+            .arg("commits")
+            .arg(directory.path())
+            .output()
+            .unwrap()
+    };
+    let invalid = run();
+    assert!(!invalid.status.success());
+    assert!(invalid.stdout.is_empty());
+
+    git(directory.path(), &["init", "--quiet", "--template="]);
+    let empty = run();
+    assert!(
+        empty.status.success(),
+        "{}",
+        String::from_utf8_lossy(&empty.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&empty.stdout).unwrap(),
+        serde_json::json!([])
     );
 }

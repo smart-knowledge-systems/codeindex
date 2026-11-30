@@ -67,6 +67,11 @@ static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
         r#"(?i)\b([a-z0-9_-]*(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|credential|passw(?:or)?d|secret|token))["']?[ \t]*([:=])[ \t]*"#,
     )
 });
+static TYPED_VALUE: LazyLock<Regex> = LazyLock::new(|| {
+    regex(
+        r"^(?:&[ \t]*(?:'[A-Za-z_]\w*[ \t]+)?(?:mut[ \t]+)?)?[A-Za-z_][\w:]*(?:<[\w:, &]+>)?[ \t]*=[ \t]*",
+    )
+});
 static AUTHORIZATION: LazyLock<Regex> =
     LazyLock::new(|| regex(r"(?i)\b(?:Bearer|Basic)[ \t]+([A-Za-z0-9._~+/-]{16,}=*)"));
 static REFERENCE: LazyLock<Regex> =
@@ -78,7 +83,15 @@ fn regex(pattern: &str) -> Regex {
     Regex::new(pattern).expect("valid credential pattern")
 }
 
-fn visit_hits(source: &str, mut emit: impl FnMut(&'static str, Range<usize>)) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanTarget {
+    Source,
+    CommitSubject,
+}
+
+const MAX_SUBJECT_BYTES: usize = 4096;
+
+fn visit_hits(source: &str, target: ScanTarget, mut emit: impl FnMut(&'static str, Range<usize>)) {
     for index in FORMAT.matches(source).iter() {
         for span in FORMAT_SPANS[index].find_iter(source) {
             emit(FORMAT_RULES[index].0, span.range());
@@ -97,7 +110,9 @@ fn visit_hits(source: &str, mut emit: impl FnMut(&'static str, Range<usize>)) {
     }
     for capture in ASSIGNMENT.captures_iter(source) {
         let start = capture.get_match().end();
-        if let Some(value) = sensitive_assignment(&capture[1], &capture[2], &source[start..]) {
+        if let Some(value) =
+            sensitive_assignment(&capture[1], &capture[2], &source[start..], target)
+        {
             emit("keyword-assignment", start + value.start..start + value.end);
         }
     }
@@ -116,7 +131,7 @@ fn visit_hits(source: &str, mut emit: impl FnMut(&'static str, Range<usize>)) {
 
 pub(super) fn rules_in(source: &str) -> Vec<&'static str> {
     let mut rules = Vec::new();
-    visit_hits(source, |rule, _| {
+    visit_hits(source, ScanTarget::Source, |rule, _| {
         if !rules.contains(&rule) {
             rules.push(rule);
         }
@@ -125,8 +140,13 @@ pub(super) fn rules_in(source: &str) -> Vec<&'static str> {
 }
 
 pub(super) fn redact_subject(subject: &str) -> String {
+    if subject.len() > MAX_SUBJECT_BYTES {
+        return "[REDACTED]".into();
+    }
     let mut spans = Vec::new();
-    visit_hits(subject, |_, range| spans.push(range));
+    visit_hits(subject, ScanTarget::CommitSubject, |_, range| {
+        spans.push(range)
+    });
     spans.sort_unstable_by_key(|range| range.start);
     let mut spans = spans.into_iter().peekable();
     let mut redacted = String::with_capacity(subject.len());
@@ -143,21 +163,64 @@ pub(super) fn redact_subject(subject: &str) -> String {
     redacted
 }
 
-fn sensitive_assignment(key: &str, separator: &str, input: &str) -> Option<Range<usize>> {
-    if let Some(&quote @ (b'"' | b'\'' | b'`')) = input.as_bytes().first() {
-        let value = quoted_value(&input[1..], quote);
-        return (!REFERENCE.is_match(value)
-            && !member_expression(value)
-            && value
-                .split_whitespace()
-                .any(|part| part.len() >= 8 && mixed_characters(part)))
-        .then_some(1..1 + value.len());
+fn sensitive_assignment(
+    key: &str,
+    separator: &str,
+    input: &str,
+    target: ScanTarget,
+) -> Option<Range<usize>> {
+    let input = &input[..input.floor_char_boundary(input.len().min(MAX_SUBJECT_BYTES))];
+    let annotation = if separator == ":" {
+        TYPED_VALUE.find(input)
+    } else {
+        None
+    };
+    let offset = annotation.map_or(0, |matched| matched.end());
+    let input = &input[offset..];
+    let quote = input
+        .as_bytes()
+        .first()
+        .copied()
+        .filter(|byte| matches!(byte, b'"' | b'\'' | b'`'));
+    let start = usize::from(quote.is_some());
+    let value = match quote {
+        Some(quote) => quoted_value(&input[1..], quote),
+        None if target == ScanTarget::CommitSubject => {
+            input.split_whitespace().next().unwrap_or_default()
+        }
+        None => input
+            .split(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | ',' | ';'))
+            .next()
+            .unwrap_or_default(),
+    };
+    let range = offset + start..offset + start + value.len();
+    if value.is_empty() || REFERENCE.is_match(value) {
+        return None;
+    }
+    if target == ScanTarget::CommitSubject {
+        return Some(range);
     }
 
-    let value = input
-        .split(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | ',' | ';'))
-        .next()
-        .unwrap_or_default();
+    if quote.is_some() {
+        let mut parts = value.split_whitespace();
+        let first = parts.next()?;
+        let lower_key = key.to_ascii_lowercase();
+        let clear_label = [
+            "password", "passwd", "secret", "token", "apikey", "api_key", "api-key",
+        ]
+        .iter()
+        .any(|label| lower_key.ends_with(label));
+        let alphabetic_secret = clear_label
+            && parts.clone().next().is_none()
+            && first.len() >= 8
+            && first.bytes().all(|b| b.is_ascii_alphabetic());
+        return (!member_expression(value)
+            && (alphabetic_secret
+                || std::iter::once(first)
+                    .chain(parts)
+                    .any(|part| part.len() >= 8 && mixed_characters(part))))
+        .then_some(range);
+    }
     if value.len() < 8
         || !mixed_characters(value)
         || value.contains(['$', '<', '>', '{', '}', '(', ')', '[', ']'])
@@ -166,7 +229,7 @@ fn sensitive_assignment(key: &str, separator: &str, input: &str) -> Option<Range
         return None;
     }
 
-    // Bare identifiers in source are frequently type names or variable references.
+    // A bare identifier in source is usually a type or variable reference.
     (!value
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -174,7 +237,7 @@ fn sensitive_assignment(key: &str, separator: &str, input: &str) -> Option<Range
             && key
                 .bytes()
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')))
-    .then_some(0..value.len())
+    .then_some(range)
 }
 
 fn quoted_value(input: &str, quote: u8) -> &str {
@@ -210,6 +273,7 @@ fn high_entropy(value: &[u8]) -> bool {
     }
     let mut frequencies = [0_usize; 128];
     for &byte in value {
+        debug_assert!(byte.is_ascii());
         frequencies[usize::from(byte)] += 1;
     }
     let entropy: f64 = frequencies
@@ -308,6 +372,31 @@ mod tests {
             "café API_TOKEN=\"[REDACTED]\"; see runbook"
         );
         assert_eq!(redact_subject("fix: keep notes"), "fix: keep notes");
+    }
+
+    #[test]
+    fn recognizes_typed_and_alphabetic_labeled_values() {
+        assert_eq!(
+            rules_in(r#"const API_TOKEN: &str = "syntheticCredential";"#),
+            ["keyword-assignment"]
+        );
+        assert_eq!(
+            rules_in(r#"let password = "syntheticfixture";"#),
+            ["keyword-assignment"]
+        );
+    }
+
+    #[test]
+    fn commit_redaction_handles_prose_labels_and_preserves_references() {
+        let subject = ["rotate password=", "sample1", ";part2", " before release"].concat();
+        assert_eq!(
+            redact_subject(&subject),
+            "rotate password=[REDACTED] before release"
+        );
+        assert_eq!(
+            redact_subject("use token=${TOKEN_V2}"),
+            "use token=${TOKEN_V2}"
+        );
     }
 
     #[test]

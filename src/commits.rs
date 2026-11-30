@@ -16,7 +16,14 @@ pub(super) struct CommitSubject {
 fn git(root: &Path, args: &[&str]) -> io::Result<Output> {
     let mut command = Command::new("git");
     command
-        .args(["--no-pager", "--no-replace-objects", "-C"])
+        .args([
+            "--no-pager",
+            "--no-replace-objects",
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-C",
+        ])
         .arg(root)
         .args(args);
     // The chosen directory must determine the repository even when called from a Git hook.
@@ -33,6 +40,7 @@ fn git(root: &Path, args: &[&str]) -> io::Result<Output> {
         "GIT_NAMESPACE",
         "GIT_OBJECT_DIRECTORY",
         "GIT_PREFIX",
+        "GIT_QUARANTINE_PATH",
         "GIT_REPLACE_REF_BASE",
         "GIT_SHALLOW_FILE",
         "GIT_WORK_TREE",
@@ -108,8 +116,12 @@ fn parse_subjects(output: &[u8]) -> io::Result<Vec<CommitSubject>> {
             return Err(invalid());
         }
         let hash = std::str::from_utf8(hash).map_err(|_| invalid())?;
-        let subject =
-            std::str::from_utf8(fields.next().ok_or_else(invalid)?).map_err(|_| invalid())?;
+        let subject = std::str::from_utf8(fields.next().ok_or_else(invalid)?).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Git returned a non-UTF-8 commit subject",
+            )
+        })?;
         commits.push(CommitSubject {
             hash: hash.to_owned(),
             subject: redact_subject(subject),
