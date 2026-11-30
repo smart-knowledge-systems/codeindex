@@ -206,9 +206,12 @@ enum Command {
         /// Also prune snapshots that have no registry entry.
         #[arg(long)]
         include_unregistered: bool,
-        /// Also prune roots owned by other hosts. Paths are checked on this machine.
+        /// Also examine roots owned by other hosts. Paths are checked on this machine.
         #[arg(long)]
         include_other_hosts: bool,
+        /// Permit deletion for other-host roots when --include-other-hosts is set.
+        #[arg(long, requires = "include_other_hosts")]
+        force: bool,
         /// Report what would be removed without removing it.
         #[arg(long)]
         dry_run: bool,
@@ -1023,9 +1026,15 @@ fn run() -> Result<(), Box<dyn Error>> {
             all_roots,
             include_unregistered,
             include_other_hosts,
+            force,
             dry_run,
             json,
         } => {
+            if include_other_hosts && !dry_run && !force {
+                return Err(io::Error::other(
+                    "prune --include-other-hosts requires --force unless --dry-run is set; paths are checked on this machine",
+                ).into());
+            }
             let key = prune_key(&path)?;
             let db = store
                 .db

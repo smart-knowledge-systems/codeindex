@@ -392,6 +392,10 @@ fn prunes_only_the_selected_root_unless_all_roots_are_named() {
     }
     let own = json(&fixture.run("prune", &["--dry-run", "--json"]));
     assert_eq!(own["roots"], serde_json::json!([]), "{own}");
+    let omitted = json(&fixture.run("prune", &["--all-roots", "--json"]));
+    assert_eq!(omitted["skipped_unregistered"], 3);
+    let omitted = fixture.run("prune", &["--all-roots"]);
+    assert!(String::from_utf8_lossy(&omitted.stdout).contains("--include-unregistered"));
 
     let planned = json(&fixture.run(
         "prune",
@@ -407,14 +411,7 @@ fn prunes_only_the_selected_root_unless_all_roots_are_named() {
     assert_eq!(planned["unreachable"], serde_json::json!([unmounted]));
 
     let db = fixture.db.to_str().unwrap();
-    let named = json(&cidx(&[
-        "prune",
-        gone,
-        "--db",
-        db,
-        "--include-unregistered",
-        "--json",
-    ]));
+    let named = json(&cidx(&["prune", gone, "--db", db, "--json"]));
     assert_eq!(named["roots"], serde_json::json!([gone]), "{named}");
     let clean = fixture.run("prune", &["--all-roots", "--include-unregistered"]);
     let text = String::from_utf8_lossy(&clean.stdout);
@@ -430,6 +427,44 @@ fn prunes_only_the_selected_root_unless_all_roots_are_named() {
     let refused = cidx(&["prune", ".", "--db", missing_index.to_str().unwrap()]);
     assert!(!refused.status.success());
     assert!(!missing_index.exists());
+}
+
+#[test]
+fn prune_requires_force_to_delete_another_hosts_snapshot() {
+    let fixture = Fixture::new();
+    fixture.store(&[("a.rs", "fn a() {}\n")], "rules");
+    let gone = fixture.repository.with_file_name("remote");
+    let gone = gone.to_str().unwrap();
+    let db = rusqlite::Connection::open(&fixture.db).unwrap();
+    db.execute(
+        "INSERT INTO repositories (root, backend, fingerprint, dimensions)
+         VALUES (?1, 'fixture', 'one', 2)",
+        [gone],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO repository_registry (name, root, host, added_at)
+         VALUES ('remote', ?1, 'other-host', 1)",
+        [gone],
+    )
+    .unwrap();
+    let prune = |extra: &[&str]| {
+        let mut args = vec!["--all-roots", "--include-other-hosts", "--json"];
+        args.extend_from_slice(extra);
+        fixture.run("prune", &args)
+    };
+    let rejected = prune(&[]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("requires --force"));
+    assert_eq!(
+        json(&prune(&["--dry-run"]))["roots"],
+        serde_json::json!([gone])
+    );
+    assert_eq!(
+        json(&prune(&["--force"]))["roots"],
+        serde_json::json!([gone])
+    );
+    assert_eq!(json(&prune(&["--dry-run"]))["roots"], serde_json::json!([]));
 }
 
 fn hook_check(fixture: &Fixture) -> Value {
