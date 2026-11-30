@@ -74,8 +74,8 @@ struct OptionParameters {
     /// "3m", or an ISO 8601 date or UTC time.
     #[serde(alias = "changedSince")]
     changed_since: Option<String>,
-    /// Search project, all registered repositories, or comma-separated repository names.
-    scope: Option<String>,
+    /// Search "project", "all", or repository names as an array or comma-separated string.
+    scope: Option<ListParameter>,
     /// Keys no field claims. serde cannot deny unknown fields through `flatten`, so the tools
     /// reject these themselves.
     #[serde(flatten)]
@@ -101,6 +101,7 @@ impl OptionParameters {
             .map(|since| timestamp::parse_since(&since, now))
             .transpose()
             .map_err(SearchFailure::InvalidQuery)?;
+        let scope = self.scope.map(Vec::from).map(|names| names.join(","));
         let options = SearchOptions {
             limit: self.limit.unwrap_or(DEFAULT_LIMIT),
             min_score: self.min_score.unwrap_or(DEFAULT_MIN_SCORE),
@@ -110,7 +111,7 @@ impl OptionParameters {
             explain: self.explain.unwrap_or_default(),
             include_summary: self.include_summary.unwrap_or_default(),
             changed_since,
-            scope: crate::retrieval_scope::Scope::parse(self.scope.as_deref())?,
+            scope: crate::retrieval_scope::Scope::parse(scope.as_deref())?,
         };
         options.validate()?;
         Ok(options)

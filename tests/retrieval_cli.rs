@@ -216,7 +216,7 @@ fn shares_search_option_validation_between_the_cli_and_both_mcp_tools() {
         ),
         (
             &["--scope", "one,"][..],
-            json!({"scope": "one,"}),
+            json!({"scope": ["one", ""]}),
             "invalid search scope",
         ),
     ];
