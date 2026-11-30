@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, UNIX_EPOCH},
 };
 
 use serde_json::{Value, json};
@@ -120,11 +120,10 @@ fn report(output: &Output) -> Value {
 #[test]
 fn fetch_verify_and_use_the_default_model_cache() {
     let data = tempfile::tempdir().unwrap();
+    let mut remote_weights = descriptor("nested/weights", WEIGHTS);
+    remote_weights["modified_ns"] = json!(1);
     let server = Server::start(
-        json!({"files": [
-            descriptor("tokenizer.json", TOKENIZER),
-            descriptor("nested/weights", WEIGHTS)
-        ]}),
+        json!({"files": [descriptor("tokenizer.json", TOKENIZER), remote_weights]}),
         &[
             ("tokenizer.json", TOKENIZER, TOKENIZER.len()),
             ("nested/weights", WEIGHTS, WEIGHTS.len()),
@@ -147,6 +146,19 @@ fn fetch_verify_and_use_the_default_model_cache() {
     assert_eq!(
         fs::read(version_path(&data).join("nested/weights")).unwrap(),
         WEIGHTS
+    );
+    let marker: Value =
+        serde_json::from_slice(&fs::read(version_path(&data).join(".verified")).unwrap()).unwrap();
+    let modified = fs::metadata(version_path(&data).join("nested/weights"))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(UNIX_EPOCH)
+        .unwrap();
+    assert_eq!(
+        marker["files"][1]["modified_ns"].as_u64().map(u128::from),
+        Some(modified.as_nanos()),
+        "fetch records the local time instead of the manifest's"
     );
 
     drop(server);

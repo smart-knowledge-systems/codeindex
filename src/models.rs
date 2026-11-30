@@ -817,4 +817,23 @@ mod tests {
         let err = verify_dir(&dir, Check::Recorded).unwrap_err();
         assert!(err.to_string().contains("SHA-256 mismatch"), "{err}");
     }
+
+    #[test]
+    fn recorded_check_accepts_same_size_content_with_the_recorded_time() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = record(scratch.path(), &[("weights", WEIGHTS)]);
+        let weights = scratch.path().join("weights");
+        let recorded = fs::metadata(&weights).unwrap().modified().unwrap();
+        fs::write(&weights, b"synthetic weightz").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&weights)
+            .unwrap()
+            .set_modified(recorded)
+            .unwrap();
+
+        verify_dir(&dir, Check::Recorded).unwrap();
+        let err = verify_dir(&dir, Check::Full).unwrap_err();
+        assert!(err.to_string().contains("SHA-256 mismatch"), "{err}");
+    }
 }
