@@ -17,12 +17,19 @@ const GIT_LOCATION_VARIABLES: &[&str] = &[
     "GIT_CONFIG_PARAMETERS",
 ];
 
-fn git(repository: &Path, args: &[&str]) -> String {
-    let mut command = Command::new("git");
+/// Keeps the developer's global and system Git configuration, such as hooks, templates or
+/// `core.hooksPath`, out of the scratch repositories.
+fn isolate(command: &mut Command) -> &mut Command {
     for name in GIT_LOCATION_VARIABLES {
         command.env_remove(name);
     }
-    let output = command
+    command
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+}
+
+fn git(repository: &Path, args: &[&str]) -> String {
+    let output = isolate(&mut Command::new("git"))
         .arg("-C")
         .arg(repository)
         .args([
@@ -43,12 +50,11 @@ fn git(repository: &Path, args: &[&str]) -> String {
 }
 
 fn cidx(args: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_cidx"));
-    for name in GIT_LOCATION_VARIABLES {
-        command.env_remove(name);
-    }
-    command.env("CIDX_DATA_DIR", "/nonexistent/cidx-test-data");
-    command.args(args).output().unwrap()
+    isolate(&mut Command::new(env!("CARGO_BIN_EXE_cidx")))
+        .env("CIDX_DATA_DIR", "/nonexistent/cidx-test-data")
+        .args(args)
+        .output()
+        .unwrap()
 }
 
 fn json(output: &Output) -> Value {
