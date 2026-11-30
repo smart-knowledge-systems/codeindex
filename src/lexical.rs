@@ -182,7 +182,7 @@ fn symbol_candidates(query: &str) -> Vec<String> {
     symbols
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(crate) struct QueryPlan {
     pub(crate) terms: Vec<String>,
     pub(crate) symbols: Vec<String>,

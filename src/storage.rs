@@ -1,7 +1,9 @@
 #[cfg(any(feature = "inference", test))]
 mod search;
+#[cfg(any(feature = "inference", test))]
+pub(crate) use search::{CandidateQuery, SnapshotReader};
 #[cfg(feature = "inference")]
-pub(crate) use search::{resolve_sqlite_search_path, search_postgres, search_sqlite};
+pub(crate) use search::{read_postgres, read_sqlite, resolve_sqlite_search_path};
 
 use std::{
     error::Error,
@@ -432,7 +434,7 @@ pub(super) fn write_sqlite(
     Ok(())
 }
 
-#[cfg(feature = "inference")]
+#[cfg(any(feature = "inference", test))]
 pub(super) fn write_postgres(
     connection: &str,
     root: &str,

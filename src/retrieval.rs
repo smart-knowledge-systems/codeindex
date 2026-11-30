@@ -1,12 +1,55 @@
+use std::{error::Error, fmt::Write};
+
 use serde::Serialize;
 
-#[derive(Serialize)]
+use crate::{
+    lexical::{self, QueryPlan},
+    ranking::{self, Components, EntryKind, PathFilter},
+    storage::{CandidateQuery, SnapshotReader},
+};
+
+pub(crate) const DEFAULT_LIMIT: u32 = 10;
+pub(crate) const MAX_LIMIT: u32 = 50;
+/// EmbeddingGemma 2 scores unrelated code near cosine 0.6, so no fixed threshold separates
+/// relevance across queries. Callers opt in to a cutoff, and 1 keeps only exact symbols.
+pub(crate) const DEFAULT_MIN_SCORE: f64 = 0.0;
+pub(crate) const MAX_BATCH_QUERIES: usize = 10;
+const MAX_QUERY_BYTES: usize = 16 * 1024;
+const MAX_MIN_SCORE: f64 = 2.0;
+
+#[derive(Clone, Serialize)]
 pub(crate) struct SearchHit {
+    #[serde(rename = "type")]
+    pub(crate) kind: EntryKind,
     pub(crate) path: String,
     pub(crate) title: String,
-    pub(crate) start_line: u64,
-    pub(crate) end_line: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) start_line: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) end_line: Option<u64>,
     pub(crate) score: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) snippet: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) snippet_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) explain: Option<Components>,
+}
+
+#[derive(Clone, Serialize)]
+pub(crate) struct SearchReport {
+    pub(crate) hits: Vec<SearchHit>,
+    pub(crate) truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) explain: Option<QueryPlan>,
+}
+
+#[cfg(feature = "inference")]
+#[derive(Serialize)]
+pub(crate) struct BatchEntry {
+    pub(crate) query: String,
+    #[serde(flatten)]
+    pub(crate) report: SearchReport,
 }
 
 #[derive(Debug)]
@@ -14,9 +57,9 @@ pub(crate) enum SearchFailure {
     MissingSnapshot,
     ModelMismatch,
     IndexUnavailable,
+    ReindexRequired,
     #[cfg(feature = "inference")]
     ScopeChanged,
-    #[cfg(feature = "inference")]
     InvalidQuery(&'static str),
 }
 
@@ -28,17 +71,238 @@ impl std::fmt::Display for SearchFailure {
             Self::IndexUnavailable => {
                 "could not open the configured index. Check its location and access"
             }
+            Self::ReindexRequired => {
+                "the index predates keyword search. Run cidx index again to rebuild it"
+            }
             #[cfg(feature = "inference")]
             Self::ScopeChanged => {
                 "the repository directory changed. Restart search with the intended directory"
             }
-            #[cfg(feature = "inference")]
             Self::InvalidQuery(message) => message,
         })
     }
 }
 
 impl std::error::Error for SearchFailure {}
+
+/// Options shared by the CLI and both MCP search tools.
+pub(crate) struct SearchOptions {
+    pub(crate) limit: u32,
+    pub(crate) min_score: f64,
+    pub(crate) languages: Vec<String>,
+    pub(crate) directories: Vec<String>,
+    pub(crate) include_snippet: bool,
+    pub(crate) explain: bool,
+}
+
+impl Default for SearchOptions {
+    fn default() -> Self {
+        Self {
+            limit: DEFAULT_LIMIT,
+            min_score: DEFAULT_MIN_SCORE,
+            languages: Vec::new(),
+            directories: Vec::new(),
+            include_snippet: false,
+            explain: false,
+        }
+    }
+}
+
+impl SearchOptions {
+    pub(crate) fn validate(&self) -> Result<PathFilter, SearchFailure> {
+        if !(1..=MAX_LIMIT).contains(&self.limit) {
+            return Err(SearchFailure::InvalidQuery(
+                "search limit must be between 1 and 50",
+            ));
+        }
+        if !(0.0..=MAX_MIN_SCORE).contains(&self.min_score) {
+            return Err(SearchFailure::InvalidQuery(
+                "minimum score must be between 0 and 2",
+            ));
+        }
+        PathFilter::new(&self.languages, &self.directories).map_err(SearchFailure::InvalidQuery)
+    }
+}
+
+pub(crate) fn validate_query(query: &str) -> Result<&str, SearchFailure> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || query.len() > MAX_QUERY_BYTES {
+        return Err(SearchFailure::InvalidQuery(
+            "search query must contain text and be at most 16 KiB",
+        ));
+    }
+    Ok(trimmed)
+}
+
+pub(crate) fn validate_queries(queries: &[String]) -> Result<(), SearchFailure> {
+    if !(1..=MAX_BATCH_QUERIES).contains(&queries.len()) {
+        return Err(SearchFailure::InvalidQuery(
+            "batch search takes between 1 and 10 queries",
+        ));
+    }
+    queries
+        .iter()
+        .try_for_each(|query| validate_query(query).map(drop))
+}
+
+/// Ranks one embedded query against an open snapshot.
+pub(crate) fn run_query(
+    reader: &mut dyn SnapshotReader,
+    query: &str,
+    vector: &[f32],
+    options: &SearchOptions,
+    filter: &PathFilter,
+) -> Result<SearchReport, Box<dyn Error>> {
+    let plan = lexical::plan(query);
+    let candidates = reader.candidates(&CandidateQuery {
+        vector,
+        plan: &plan,
+        filter,
+    })?;
+    let ranked: Vec<_> = ranking::rank(candidates, plan.keyword_weight)
+        .into_iter()
+        .filter(|entry| entry.score >= options.min_score)
+        .collect();
+    let limit = options.limit as usize;
+    let truncated = ranked.len() > limit;
+    let mut hits = Vec::with_capacity(limit.min(ranked.len()));
+    for entry in ranked.into_iter().take(limit) {
+        let (snippet, snippet_truncated) = match (options.include_snippet, entry.lines) {
+            (true, Some((start, _))) => {
+                let content = reader.chunk_content(&entry.key, entry.ordinal)?;
+                let (text, truncated) = ranking::snippet(&content, start);
+                (Some(text), truncated)
+            }
+            _ => (None, false),
+        };
+        hits.push(SearchHit {
+            kind: entry.kind,
+            path: entry.key,
+            title: entry.title,
+            start_line: entry.lines.map(|(start, _)| start),
+            end_line: entry.lines.map(|(_, end)| end),
+            score: entry.score,
+            snippet,
+            snippet_truncated,
+            explain: options.explain.then_some(entry.components),
+        });
+    }
+    Ok(SearchReport {
+        hits,
+        truncated,
+        explain: options.explain.then_some(plan),
+    })
+}
+
+impl SearchReport {
+    /// One `path:line:score` line per hit, or `hash:score` for a commit.
+    pub(crate) fn compact(&self) -> String {
+        self.hits.iter().fold(String::new(), |mut output, hit| {
+            let line = hit
+                .start_line
+                .map(|line| format!(":{line}"))
+                .unwrap_or_default();
+            let _ = writeln!(output, "{}{line}:{:.3}", hit.path, hit.score);
+            output
+        })
+    }
+
+    pub(crate) fn pretty(&self) -> String {
+        let mut output = String::new();
+        if let Some(plan) = &self.explain {
+            let _ = writeln!(
+                output,
+                "[query] identifier_density={:.3} keyword_weight={:.3} terms={} symbols={}",
+                plan.identifier_density,
+                plan.keyword_weight,
+                plan.terms.join(","),
+                plan.symbols.join(","),
+            );
+        }
+        for hit in &self.hits {
+            let lines = match (hit.start_line, hit.end_line) {
+                (Some(start), Some(end)) => format!(" L{start}-L{end}"),
+                _ => String::new(),
+            };
+            let kind = match hit.kind {
+                EntryKind::File => "file",
+                EntryKind::Commit => "commit",
+            };
+            let _ = writeln!(
+                output,
+                "{}{lines}  ({kind})  score={:.3}  {}",
+                hit.path, hit.score, hit.title
+            );
+            if let Some(components) = &hit.explain {
+                let _ = writeln!(
+                    output,
+                    "  [explain] semantic={:.3} keyword={:.3} keyword_weight={:.3} exact_symbol={}{}",
+                    components.semantic,
+                    components.keyword,
+                    components.keyword_weight,
+                    components.exact_symbol,
+                    components
+                        .commit_weight
+                        .map(|weight| format!(" commit_weight={weight:.3}"))
+                        .unwrap_or_default(),
+                );
+            }
+            if let Some(snippet) = &hit.snippet {
+                for line in snippet.lines() {
+                    let _ = writeln!(output, "  {line}");
+                }
+                if hit.snippet_truncated {
+                    let _ = writeln!(output, "  ...");
+                }
+            }
+        }
+        if self.truncated {
+            let _ = writeln!(output, "(more results omitted; raise --top-n)");
+        }
+        output
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_shared_search_options_before_any_model_work() {
+        assert!(SearchOptions::default().validate().unwrap().is_empty());
+        let invalid = [
+            SearchOptions {
+                limit: 0,
+                ..SearchOptions::default()
+            },
+            SearchOptions {
+                limit: MAX_LIMIT + 1,
+                ..SearchOptions::default()
+            },
+            SearchOptions {
+                min_score: f64::NAN,
+                ..SearchOptions::default()
+            },
+            SearchOptions {
+                min_score: -0.1,
+                ..SearchOptions::default()
+            },
+            SearchOptions {
+                directories: vec!["../outside".into()],
+                ..SearchOptions::default()
+            },
+        ];
+        assert!(invalid.iter().all(|options| options.validate().is_err()));
+        assert_eq!(validate_query("  needle \n").unwrap(), "needle");
+        assert!(validate_query(" ").is_err());
+        assert!(validate_query(&"x".repeat(MAX_QUERY_BYTES + 1)).is_err());
+        assert!(validate_queries(&[]).is_err());
+        assert!(validate_queries(&vec!["q".to_owned(); MAX_BATCH_QUERIES + 1]).is_err());
+        assert!(validate_queries(&["a".into(), " ".into()]).is_err());
+        assert!(validate_queries(&["a".into(), "a".into()]).is_ok());
+        assert_eq!(DEFAULT_LIMIT, SearchOptions::default().limit);
+    }
+}
 
 #[cfg(feature = "inference")]
 mod infer {
@@ -56,38 +320,10 @@ mod infer {
         walker::ScanRoot,
     };
 
-    use super::{SearchFailure, SearchHit, Serialize};
-
-    pub(crate) const DEFAULT_LIMIT: u32 = 10;
-    pub(crate) const MAX_LIMIT: u32 = 50;
-    const MAX_QUERY_BYTES: usize = 16 * 1024;
-
-    #[derive(Serialize)]
-    pub(crate) struct SearchReport {
-        hits: Vec<SearchHit>,
-        truncated: bool,
-    }
-
-    pub(crate) struct SearchRequest {
-        pub(crate) query: String,
-        pub(crate) limit: u32,
-    }
-
-    impl SearchRequest {
-        pub(crate) fn validate(&self) -> Result<(), SearchFailure> {
-            if self.query.trim().is_empty() || self.query.len() > MAX_QUERY_BYTES {
-                return Err(SearchFailure::InvalidQuery(
-                    "search query must contain text and be at most 16 KiB",
-                ));
-            }
-            if !(1..=MAX_LIMIT).contains(&self.limit) {
-                return Err(SearchFailure::InvalidQuery(
-                    "search limit must be between 1 and 50",
-                ));
-            }
-            Ok(())
-        }
-    }
+    use super::{
+        BatchEntry, SearchFailure, SearchOptions, SearchReport, run_query, validate_queries,
+        validate_query,
+    };
 
     pub(crate) struct SearchScope {
         pub(crate) path: PathBuf,
@@ -160,38 +396,82 @@ mod infer {
         pub(crate) fn search(
             &self,
             scope: &ResolvedScope,
-            request: &SearchRequest,
+            query: &str,
+            options: &SearchOptions,
         ) -> Result<SearchReport, Box<dyn Error>> {
-            request.validate()?;
-            scope.ensure_current()?;
-            let input = Input::Query(request.query.trim());
-            if self.model.token_count(input)? > FullEmbedder::MAX_TOKENS {
-                return Err(SearchFailure::InvalidQuery(
-                    "search query exceeds the model's token limit",
-                )
-                .into());
-            }
-            let mut embedded = model::embed(&self.model, &[input])?;
-            let vector = embedded
+            validate_query(query)?;
+            let mut reports = self.run(scope, &[query.trim()], options)?;
+            reports
                 .pop()
-                .ok_or_else(|| io::Error::other("missing query vector"))?;
-            let limit = request.limit as usize;
-            let mut hits = match &scope.target {
-                SearchTarget::Sqlite(path) => {
-                    storage::search_sqlite(path, &scope.key, &self.identity, &vector, limit)?
+                .ok_or_else(|| io::Error::other("missing search report").into())
+        }
+
+        /// Embeds each distinct query once and answers every query in its original order.
+        pub(crate) fn search_batch(
+            &self,
+            scope: &ResolvedScope,
+            queries: &[String],
+            options: &SearchOptions,
+        ) -> Result<Vec<BatchEntry>, Box<dyn Error>> {
+            validate_queries(queries)?;
+            let mut unique: Vec<&str> = Vec::new();
+            for query in queries {
+                let query = query.trim();
+                if !unique.contains(&query) {
+                    unique.push(query);
                 }
-                SearchTarget::Postgres(connection) => storage::search_postgres(
-                    connection,
-                    &scope.key,
-                    &self.identity,
-                    &vector,
-                    limit,
-                )?,
+            }
+            let reports = self.run(scope, &unique, options)?;
+            Ok(queries
+                .iter()
+                .map(|query| {
+                    let index = unique
+                        .iter()
+                        .position(|candidate| *candidate == query.trim())
+                        .unwrap_or_default();
+                    BatchEntry {
+                        query: query.clone(),
+                        report: reports[index].clone(),
+                    }
+                })
+                .collect())
+        }
+
+        fn run(
+            &self,
+            scope: &ResolvedScope,
+            queries: &[&str],
+            options: &SearchOptions,
+        ) -> Result<Vec<SearchReport>, Box<dyn Error>> {
+            let filter = options.validate()?;
+            scope.ensure_current()?;
+            let inputs: Vec<Input<'_>> = queries.iter().map(|query| Input::Query(query)).collect();
+            for input in &inputs {
+                if self.model.token_count(*input)? > FullEmbedder::MAX_TOKENS {
+                    return Err(SearchFailure::InvalidQuery(
+                        "search query exceeds the model's token limit",
+                    )
+                    .into());
+                }
+            }
+            let vectors = model::embed(&self.model, &inputs)?;
+            let read = |reader: &mut dyn storage::SnapshotReader| {
+                queries
+                    .iter()
+                    .zip(&vectors)
+                    .map(|(query, vector)| run_query(reader, query, vector, options, &filter))
+                    .collect::<Result<Vec<_>, _>>()
+            };
+            let reports = match &scope.target {
+                SearchTarget::Sqlite(path) => {
+                    storage::read_sqlite(path, &scope.key, &self.identity, read)?
+                }
+                SearchTarget::Postgres(connection) => {
+                    storage::read_postgres(connection, &scope.key, &self.identity, read)?
+                }
             };
             scope.ensure_current()?;
-            let truncated = hits.len() > limit;
-            hits.truncate(limit);
-            Ok(SearchReport { hits, truncated })
+            Ok(reports)
         }
     }
 }

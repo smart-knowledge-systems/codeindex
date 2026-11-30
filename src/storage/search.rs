@@ -6,45 +6,197 @@ use std::{
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, auto_extension::RawAutoExtension, ffi};
 
-use crate::retrieval::{SearchFailure, SearchHit};
+use crate::{
+    lexical::QueryPlan,
+    ranking::{Candidate, EntryKind, PathFilter},
+    retrieval::SearchFailure,
+};
 
-use super::{IndexIdentity, SqliteState, check_sqlite_header, check_version, sqlite_state};
+use super::{IndexIdentity, SCHEMA_VERSION, SqliteState, check_sqlite_header, sqlite_state};
+
+const SEMANTIC_POOL: usize = 400;
+const KEYWORD_POOL: usize = 400;
+const SYMBOL_POOL: usize = 100;
+const COMMIT_POOL: usize = 50;
+#[cfg(any(feature = "inference", test))]
+const POSTGRES_FETCH_ROWS: i32 = 256;
 
 // Put invalid cosine distances first so a bad stored vector fails the search.
-const SQLITE_SEARCH: &str = "
-    WITH scores AS (
-        SELECT key, title, start_line, end_line, ordinal,
-               1.0 - vec_distance_cosine(embedding, ?2) AS score
-        FROM embeddings WHERE root = ?1 AND kind = 'chunk'
-    ), ranked AS (
-        SELECT key, title, start_line, end_line, score,
-               row_number() OVER (PARTITION BY key ORDER BY score DESC NULLS FIRST, ordinal) AS rank
-        FROM scores
-    )
-    SELECT key, title, start_line, end_line, score FROM ranked WHERE rank = 1
-    ORDER BY score DESC NULLS FIRST, key COLLATE BINARY LIMIT ?3
+const SQLITE_SEMANTIC: &str = "
+    SELECT key, ordinal, title, start_line, end_line,
+           1.0 - vec_distance_cosine(embedding, ?2) AS score, 0.0
+    FROM embeddings WHERE root = ?1 AND kind = ?3
+    ORDER BY score DESC NULLS FIRST, key COLLATE BINARY, ordinal
 ";
 
-#[cfg(feature = "inference")]
-const POSTGRES_SEARCH: &str = "
-    WITH scores AS (
-        SELECT key, title, start_line, end_line, ordinal,
-               1.0 - (embedding OPERATOR(public.<=>) $2::text::public.vector) AS score
-        FROM cidx_rust.embeddings WHERE root = $1 AND kind = 'chunk'
-    ), ranked AS (
-        SELECT key, title, start_line, end_line, score,
-               row_number() OVER (PARTITION BY key ORDER BY score DESC NULLS FIRST, ordinal) AS rank
-        FROM scores
-    )
-    SELECT key, title, start_line, end_line, score FROM ranked WHERE rank = 1
-    ORDER BY score DESC NULLS FIRST, key COLLATE \"C\" LIMIT $3
+// FTS5 bm25 is lower for better matches. The path, declaration and title column counts triple.
+const SQLITE_KEYWORD: &str = "
+    SELECT t.key, t.ordinal, e.title, e.start_line, e.end_line,
+           1.0 - vec_distance_cosine(e.embedding, ?2) AS score,
+           -bm25(embedding_terms, 3.0, 1.0) AS keyword
+    FROM embedding_terms t
+    JOIN embeddings e
+      ON e.root = t.root AND e.kind = t.kind AND e.key = t.key AND e.ordinal = t.ordinal
+    WHERE embedding_terms MATCH ?3 AND t.root = ?1 AND t.kind = ?4
+    ORDER BY keyword DESC, t.key COLLATE BINARY, t.ordinal
 ";
 
-fn validate_query(
-    identity: &IndexIdentity,
-    query: &[f32],
-    limit: usize,
-) -> Result<(i32, i64), Box<dyn Error>> {
+const SQLITE_SYMBOL: &str = "
+    SELECT key, ordinal, title, start_line, end_line,
+           1.0 - vec_distance_cosine(embedding, ?2) AS score, 0.0
+    FROM embeddings WHERE root = ?1 AND kind = 'chunk' AND symbol = ?3
+    ORDER BY key COLLATE BINARY, ordinal
+";
+
+const SQLITE_CONTENT: &str = "SELECT content FROM embeddings WHERE root = ?1 AND kind = 'chunk' AND key = ?2 AND ordinal = ?3";
+
+#[cfg(any(feature = "inference", test))]
+const POSTGRES_SEMANTIC: &str = "
+    SELECT key, ordinal, title, start_line, end_line,
+           1.0 - (embedding OPERATOR(public.<=>) $2::text::public.vector) AS score,
+           0.0::float8
+    FROM cidx_rust.embeddings WHERE root = $1 AND kind = $3
+    ORDER BY score DESC NULLS FIRST, key COLLATE \"C\", ordinal
+";
+
+// Weights {D, C, B, A}: path, declaration and title lexemes carry A and count triple.
+#[cfg(any(feature = "inference", test))]
+const POSTGRES_KEYWORD: &str = "
+    SELECT key, ordinal, title, start_line, end_line,
+           1.0 - (embedding OPERATOR(public.<=>) $2::text::public.vector) AS score,
+           ts_rank('{0.1, 0.1, 0.1, 0.3}'::real[], terms, $4::text::tsquery, 1)::float8
+               AS keyword
+    FROM cidx_rust.embeddings
+    WHERE root = $1 AND kind = $3 AND terms @@ $4::text::tsquery
+    ORDER BY keyword DESC, key COLLATE \"C\", ordinal
+";
+
+#[cfg(any(feature = "inference", test))]
+const POSTGRES_SYMBOL: &str = "
+    SELECT key, ordinal, title, start_line, end_line,
+           1.0 - (embedding OPERATOR(public.<=>) $2::text::public.vector) AS score,
+           0.0::float8
+    FROM cidx_rust.embeddings WHERE root = $1 AND kind = 'chunk' AND symbol = $3
+    ORDER BY key COLLATE \"C\", ordinal
+";
+
+#[cfg(any(feature = "inference", test))]
+const POSTGRES_CONTENT: &str = "SELECT content FROM cidx_rust.embeddings
+     WHERE root = $1 AND kind = 'chunk' AND key = $2 AND ordinal = $3";
+
+/// One query's inputs to every retrieval channel.
+pub(crate) struct CandidateQuery<'a> {
+    pub(crate) vector: &'a [f32],
+    pub(crate) plan: &'a QueryPlan,
+    pub(crate) filter: &'a PathFilter,
+}
+
+impl CandidateQuery<'_> {
+    /// Commits have no path, so a language or directory filter excludes them.
+    fn includes_commits(&self) -> bool {
+        self.filter.is_empty()
+    }
+
+    fn sqlite_match(&self) -> Option<String> {
+        let terms: Vec<String> = self
+            .plan
+            .terms
+            .iter()
+            .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+            .collect();
+        (!terms.is_empty()).then(|| terms.join(" OR "))
+    }
+
+    #[cfg(any(feature = "inference", test))]
+    fn postgres_query(&self) -> Option<String> {
+        let terms: Vec<String> = self
+            .plan
+            .terms
+            .iter()
+            .map(|term| format!("'{}'", term.replace('\\', "\\\\").replace('\'', "''")))
+            .collect();
+        (!terms.is_empty()).then(|| terms.join(" | "))
+    }
+}
+
+/// Reads candidates and chunk text from one repository snapshot.
+pub(crate) trait SnapshotReader {
+    fn candidates(&mut self, query: &CandidateQuery<'_>) -> Result<Vec<Candidate>, Box<dyn Error>>;
+    fn chunk_content(&mut self, key: &str, ordinal: i64) -> Result<String, Box<dyn Error>>;
+}
+
+struct Row {
+    key: String,
+    ordinal: i64,
+    title: String,
+    start_line: Option<i64>,
+    end_line: Option<i64>,
+    score: Option<f64>,
+    keyword: Option<f64>,
+}
+
+impl Row {
+    fn candidate(self, kind: EntryKind, exact_symbol: bool) -> Result<Candidate, Box<dyn Error>> {
+        let cosine = self
+            .score
+            .filter(|score| score.is_finite())
+            .ok_or_else(|| io::Error::other("index contains an invalid embedding"))?;
+        let keyword = self
+            .keyword
+            .filter(|score| score.is_finite())
+            .unwrap_or(0.0);
+        let lines = match (kind, self.start_line, self.end_line) {
+            (EntryKind::Commit, None, None) => None,
+            (EntryKind::File, Some(start), Some(end)) if start >= 1 && end >= start => {
+                Some((start.try_into()?, end.try_into()?))
+            }
+            _ => return Err(io::Error::other("index contains an invalid source citation").into()),
+        };
+        Ok(Candidate {
+            kind,
+            key: self.key,
+            ordinal: self.ordinal,
+            title: self.title,
+            lines,
+            cosine,
+            keyword,
+            exact_symbol,
+        })
+    }
+}
+
+fn stored_kind(kind: EntryKind) -> &'static str {
+    match kind {
+        EntryKind::File => "chunk",
+        EntryKind::Commit => "commit",
+    }
+}
+
+/// Collects up to `pool` rows whose file passes the filter, stopping at the first full pool.
+fn collect_pool(
+    rows: impl Iterator<Item = Result<Row, Box<dyn Error>>>,
+    kind: EntryKind,
+    exact_symbol: bool,
+    filter: &PathFilter,
+    pool: usize,
+    output: &mut Vec<Candidate>,
+) -> Result<(), Box<dyn Error>> {
+    let mut taken = 0;
+    for row in rows {
+        if taken == pool {
+            break;
+        }
+        let row = row?;
+        if kind == EntryKind::File && !filter.includes(&row.key) {
+            continue;
+        }
+        output.push(row.candidate(kind, exact_symbol)?);
+        taken += 1;
+    }
+    Ok(())
+}
+
+fn validate_query(identity: &IndexIdentity, query: &[f32]) -> Result<i32, Box<dyn Error>> {
     let dimensions = identity.validate(&[])?;
     if query.len() != identity.dimensions
         || query.iter().any(|value| !value.is_finite())
@@ -52,32 +204,30 @@ fn validate_query(
     {
         return Err(io::Error::other("invalid query embedding").into());
     }
-    let limit = i64::try_from(limit)?
-        .checked_add(1)
-        .ok_or_else(|| io::Error::other("invalid search limit"))?;
-    Ok((dimensions, limit))
+    Ok(dimensions)
 }
 
-fn hit(
-    path: String,
-    title: String,
-    start_line: i64,
-    end_line: i64,
-    score: Option<f64>,
-) -> Result<SearchHit, Box<dyn Error>> {
-    let score = score
-        .filter(|score| score.is_finite())
-        .ok_or_else(|| io::Error::other("index contains an invalid chunk embedding"))?;
-    if start_line < 1 || end_line < start_line {
-        return Err(io::Error::other("index contains an invalid source citation").into());
+fn check_search_version(backend: &str, version: i32) -> Result<(), Box<dyn Error>> {
+    if (1..SCHEMA_VERSION).contains(&version) {
+        return Err(SearchFailure::ReindexRequired.into());
     }
-    Ok(SearchHit {
-        path,
-        title,
-        start_line: start_line.try_into()?,
-        end_line: end_line.try_into()?,
-        score: score.clamp(-1.0, 1.0),
-    })
+    super::check_version(backend, version)?;
+    Ok(())
+}
+
+fn require_snapshot(
+    identity: &IndexIdentity,
+    stored: (&str, &str, i32),
+    lexical: bool,
+) -> Result<(), Box<dyn Error>> {
+    let dimensions = identity.validate(&[])?;
+    identity
+        .require_match(stored, dimensions)
+        .map_err(|_| SearchFailure::ModelMismatch)?;
+    if !lexical {
+        return Err(SearchFailure::ReindexRequired.into());
+    }
+    Ok(())
 }
 
 pub(crate) fn resolve_sqlite_search_path(path: &Path) -> io::Result<PathBuf> {
@@ -129,57 +279,255 @@ fn enable_sqlite_vec(connection: &Connection) -> io::Result<()> {
     }
 }
 
-pub(crate) fn search_sqlite(
+struct SqliteReader<'a> {
+    transaction: rusqlite::Transaction<'a>,
+    root: &'a str,
+    identity: &'a IndexIdentity,
+}
+
+fn sqlite_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
+    Ok(Row {
+        key: row.get(0)?,
+        ordinal: row.get(1)?,
+        title: row.get(2)?,
+        start_line: row.get(3)?,
+        end_line: row.get(4)?,
+        score: row.get(5)?,
+        keyword: row.get(6)?,
+    })
+}
+
+impl SqliteReader<'_> {
+    fn pool(
+        &self,
+        sql: &str,
+        params: &[&dyn rusqlite::ToSql],
+        (kind, exact_symbol): (EntryKind, bool),
+        filter: &PathFilter,
+        pool: usize,
+        output: &mut Vec<Candidate>,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut statement = self.transaction.prepare(sql)?;
+        let rows = statement.query_map(params, sqlite_row)?;
+        collect_pool(
+            rows.map(|row| row.map_err(Box::<dyn Error>::from)),
+            kind,
+            exact_symbol,
+            filter,
+            pool,
+            output,
+        )
+    }
+}
+
+impl SnapshotReader for SqliteReader<'_> {
+    fn candidates(&mut self, query: &CandidateQuery<'_>) -> Result<Vec<Candidate>, Box<dyn Error>> {
+        validate_query(self.identity, query.vector)?;
+        let vector: Vec<u8> = query
+            .vector
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let root = self.root;
+        let filter = query.filter;
+        let mut kinds = vec![(EntryKind::File, SEMANTIC_POOL, KEYWORD_POOL)];
+        if query.includes_commits() {
+            kinds.push((EntryKind::Commit, COMMIT_POOL, COMMIT_POOL));
+        }
+        let mut output = Vec::new();
+        let expression = query.sqlite_match();
+        for (kind, semantic_pool, keyword_pool) in kinds {
+            let stored = stored_kind(kind);
+            self.pool(
+                SQLITE_SEMANTIC,
+                rusqlite::params![root, vector, stored],
+                (kind, false),
+                filter,
+                semantic_pool,
+                &mut output,
+            )?;
+            if let Some(expression) = &expression {
+                self.pool(
+                    SQLITE_KEYWORD,
+                    rusqlite::params![root, vector, expression, stored],
+                    (kind, false),
+                    filter,
+                    keyword_pool,
+                    &mut output,
+                )?;
+            }
+        }
+        for symbol in &query.plan.symbols {
+            self.pool(
+                SQLITE_SYMBOL,
+                rusqlite::params![root, vector, symbol],
+                (EntryKind::File, true),
+                filter,
+                SYMBOL_POOL,
+                &mut output,
+            )?;
+        }
+        Ok(output)
+    }
+
+    fn chunk_content(&mut self, key: &str, ordinal: i64) -> Result<String, Box<dyn Error>> {
+        Ok(self.transaction.query_row(
+            SQLITE_CONTENT,
+            rusqlite::params![self.root, key, ordinal],
+            |row| row.get(0),
+        )?)
+    }
+}
+
+/// Runs `read` against one consistent SQLite snapshot of `root`.
+pub(crate) fn read_sqlite<T>(
     path: &Path,
     root: &str,
     identity: &IndexIdentity,
-    query: &[f32],
-    limit: usize,
-) -> Result<Vec<SearchHit>, Box<dyn Error>> {
-    let (dimensions, limit) = validate_query(identity, query, limit)?;
+    read: impl FnOnce(&mut dyn SnapshotReader) -> Result<T, Box<dyn Error>>,
+) -> Result<T, Box<dyn Error>> {
     let mut connection = open_sqlite_reader(path)?;
     enable_sqlite_vec(&connection)?;
     let transaction = connection.transaction()?;
     match sqlite_state(&transaction)? {
-        SqliteState::Owned(version) => check_version("SQLite", version)?,
+        SqliteState::Owned(version) => check_search_version("SQLite", version)?,
         SqliteState::Empty => return Err(SearchFailure::MissingSnapshot.into()),
     }
-    let (backend, fingerprint, width): (String, String, i32) = transaction
+    let (backend, fingerprint, width, lexical): (String, String, i32, bool) = transaction
         .query_row(
-            "SELECT backend, fingerprint, dimensions FROM repositories WHERE root = ?1",
+            "SELECT backend, fingerprint, dimensions, lexical FROM repositories WHERE root = ?1",
             [root],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?
         .ok_or(SearchFailure::MissingSnapshot)?;
-    identity
-        .require_match((&backend, &fingerprint, width), dimensions)
-        .map_err(|_| SearchFailure::ModelMismatch)?;
-    let query: Vec<u8> = query.iter().flat_map(|value| value.to_le_bytes()).collect();
-    let mut statement = transaction.prepare(SQLITE_SEARCH)?;
-    let mut rows = statement.query(rusqlite::params![root, query, limit])?;
-    let mut hits = Vec::new();
-    while let Some(row) = rows.next()? {
-        hits.push(hit(
-            row.get(0)?,
-            row.get(1)?,
-            row.get(2)?,
-            row.get(3)?,
-            row.get(4)?,
-        )?);
-    }
-    Ok(hits)
+    require_snapshot(identity, (&backend, &fingerprint, width), lexical)?;
+    let mut reader = SqliteReader {
+        transaction,
+        root,
+        identity,
+    };
+    read(&mut reader)
 }
 
-#[cfg(feature = "inference")]
-pub(crate) fn search_postgres(
+#[cfg(any(feature = "inference", test))]
+struct PostgresReader<'a, 'client> {
+    transaction: postgres::Transaction<'client>,
+    root: &'a str,
+    identity: &'a IndexIdentity,
+}
+
+#[cfg(any(feature = "inference", test))]
+fn postgres_row(row: &postgres::Row) -> Result<Row, Box<dyn Error>> {
+    Ok(Row {
+        key: row.try_get(0)?,
+        ordinal: row.try_get(1)?,
+        title: row.try_get(2)?,
+        start_line: row.try_get(3)?,
+        end_line: row.try_get(4)?,
+        score: row.try_get(5)?,
+        keyword: row.try_get(6)?,
+    })
+}
+
+#[cfg(any(feature = "inference", test))]
+impl PostgresReader<'_, '_> {
+    fn pool(
+        &mut self,
+        sql: &str,
+        params: &[&(dyn postgres::types::ToSql + Sync)],
+        (kind, exact_symbol): (EntryKind, bool),
+        filter: &PathFilter,
+        pool: usize,
+        output: &mut Vec<Candidate>,
+    ) -> Result<(), Box<dyn Error>> {
+        let portal = self.transaction.bind(sql, params)?;
+        let start = output.len();
+        loop {
+            let rows = self
+                .transaction
+                .query_portal(&portal, POSTGRES_FETCH_ROWS)?;
+            let fetched = rows.len();
+            let wanted = pool - (output.len() - start);
+            collect_pool(
+                rows.iter().map(postgres_row),
+                kind,
+                exact_symbol,
+                filter,
+                wanted,
+                output,
+            )?;
+            if output.len() - start == pool || fetched < POSTGRES_FETCH_ROWS as usize {
+                return Ok(());
+            }
+        }
+    }
+}
+
+#[cfg(any(feature = "inference", test))]
+impl SnapshotReader for PostgresReader<'_, '_> {
+    fn candidates(&mut self, query: &CandidateQuery<'_>) -> Result<Vec<Candidate>, Box<dyn Error>> {
+        validate_query(self.identity, query.vector)?;
+        let components: Vec<_> = query.vector.iter().map(f32::to_string).collect();
+        let vector = format!("[{}]", components.join(","));
+        let root = self.root;
+        let filter = query.filter;
+        let mut kinds = vec![(EntryKind::File, SEMANTIC_POOL, KEYWORD_POOL)];
+        if query.includes_commits() {
+            kinds.push((EntryKind::Commit, COMMIT_POOL, COMMIT_POOL));
+        }
+        let mut output = Vec::new();
+        let expression = query.postgres_query();
+        for (kind, semantic_pool, keyword_pool) in kinds {
+            let stored = stored_kind(kind);
+            self.pool(
+                POSTGRES_SEMANTIC,
+                &[&root, &vector, &stored],
+                (kind, false),
+                filter,
+                semantic_pool,
+                &mut output,
+            )?;
+            if let Some(expression) = &expression {
+                self.pool(
+                    POSTGRES_KEYWORD,
+                    &[&root, &vector, &stored, expression],
+                    (kind, false),
+                    filter,
+                    keyword_pool,
+                    &mut output,
+                )?;
+            }
+        }
+        for symbol in &query.plan.symbols {
+            self.pool(
+                POSTGRES_SYMBOL,
+                &[&root, &vector, symbol],
+                (EntryKind::File, true),
+                filter,
+                SYMBOL_POOL,
+                &mut output,
+            )?;
+        }
+        Ok(output)
+    }
+
+    fn chunk_content(&mut self, key: &str, ordinal: i64) -> Result<String, Box<dyn Error>> {
+        Ok(self
+            .transaction
+            .query_one(POSTGRES_CONTENT, &[&self.root, &key, &ordinal])?
+            .try_get(0)?)
+    }
+}
+
+/// Runs `read` against one repeatable-read PostgreSQL snapshot of `root`.
+#[cfg(any(feature = "inference", test))]
+pub(crate) fn read_postgres<T>(
     connection: &str,
     root: &str,
     identity: &IndexIdentity,
-    query: &[f32],
-    limit: usize,
-) -> Result<Vec<SearchHit>, Box<dyn Error>> {
-    let (dimensions, limit) = validate_query(identity, query, limit)?;
+    read: impl FnOnce(&mut dyn SnapshotReader) -> Result<T, Box<dyn Error>>,
+) -> Result<T, Box<dyn Error>> {
     let mut config = super::postgres_config(connection)?;
     config.connect_timeout(std::time::Duration::from_secs(5));
     let mut client = config
@@ -205,112 +553,333 @@ pub(crate) fn search_postgres(
     if metadata.try_get::<_, &str>(0)? != super::POSTGRES_FORMAT_ID {
         return Err(io::Error::other("PostgreSQL schema does not belong to cidx").into());
     }
-    check_version("PostgreSQL", metadata.try_get(1)?)?;
+    check_search_version("PostgreSQL", metadata.try_get(1)?)?;
     let stored = transaction
         .query_opt(
-            "SELECT backend, fingerprint, dimensions FROM cidx_rust.repositories WHERE root = $1",
+            "SELECT backend, fingerprint, dimensions, lexical
+             FROM cidx_rust.repositories WHERE root = $1",
             &[&root],
         )?
         .ok_or(SearchFailure::MissingSnapshot)?;
-    identity
-        .require_match(
-            (stored.try_get(0)?, stored.try_get(1)?, stored.try_get(2)?),
-            dimensions,
-        )
-        .map_err(|_| SearchFailure::ModelMismatch)?;
-    let components: Vec<_> = query.iter().map(f32::to_string).collect();
-    let query = format!("[{}]", components.join(","));
-    transaction
-        .query(POSTGRES_SEARCH, &[&root, &query, &limit])?
-        .into_iter()
-        .map(|row| {
-            hit(
-                row.try_get(0)?,
-                row.try_get(1)?,
-                row.try_get(2)?,
-                row.try_get(3)?,
-                row.try_get(4)?,
-            )
-        })
-        .collect()
+    require_snapshot(
+        identity,
+        (stored.try_get(0)?, stored.try_get(1)?, stored.try_get(2)?),
+        stored.try_get(3)?,
+    )?;
+    let mut reader = PostgresReader {
+        transaction,
+        root,
+        identity,
+    };
+    read(&mut reader)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{IndexedEmbedding, init_sqlite, write_sqlite};
+    use crate::{
+        retrieval::{SearchOptions, SearchReport, run_query},
+        storage::{IndexedEmbedding, init_postgres, init_sqlite, write_postgres, write_sqlite},
+    };
 
-    #[test]
-    fn scopes_results_and_selects_the_strongest_citation_per_file() {
-        let scratch = tempfile::tempdir().unwrap();
-        let path = resolve_sqlite_search_path(&scratch.path().join("index.db")).unwrap();
-        let mut model = IndexIdentity {
+    const ROOT: &str = "/fixture";
+    const QUERY: [f32; 2] = [1.0, 0.0];
+
+    fn identity(fingerprint: &str) -> IndexIdentity {
+        IndexIdentity {
             backend: "fixture".into(),
-            fingerprint: "one".into(),
+            fingerprint: fingerprint.into(),
             dimensions: 2,
-        };
-        let root = "/fixture";
-        let query = [1.0, 0.0];
-        let chunk = |key: &str, ordinal, title: &str, embedding| IndexedEmbedding {
+        }
+    }
+
+    fn chunk(
+        key: &str,
+        ordinal: usize,
+        (start, end): (usize, usize),
+        symbol: Option<&str>,
+        content: &str,
+        embedding: [f32; 2],
+    ) -> IndexedEmbedding {
+        IndexedEmbedding {
             kind: "chunk",
             key: key.into(),
             ordinal,
-            title: title.into(),
-            start_line: Some(ordinal + 1),
-            end_line: Some(ordinal + 1),
-            symbol: None,
-            content: String::new(),
-            embedding,
+            title: symbol.unwrap_or(key).into(),
+            start_line: Some(start),
+            end_line: Some(end),
+            symbol: symbol.map(str::to_owned),
+            content: content.into(),
+            embedding: embedding.to_vec(),
+        }
+    }
+
+    fn snapshot() -> Vec<IndexedEmbedding> {
+        vec![
+            chunk(
+                "src/search.rs",
+                0,
+                (10, 12),
+                Some("search_sqlite"),
+                "fn search_sqlite() {\n    rank()\n}\n",
+                [0.0, 1.0],
+            ),
+            chunk(
+                "src/search.rs",
+                1,
+                (13, 13),
+                None,
+                "// helpers\n",
+                [0.6, 0.8],
+            ),
+            chunk(
+                "src/rank.rs",
+                0,
+                (1, 1),
+                Some("rank"),
+                "fn rank() { fuse(); }\n",
+                [1.0, 0.0],
+            ),
+            chunk(
+                "docs/guide.md",
+                0,
+                (1, 2),
+                None,
+                "# Guide\nHow search ranking works\n",
+                [0.8, 0.6],
+            ),
+            IndexedEmbedding {
+                kind: "commit",
+                key: "abc123".into(),
+                ordinal: 0,
+                title: "add search ranking".into(),
+                start_line: None,
+                end_line: None,
+                symbol: None,
+                content: String::new(),
+                embedding: vec![1.0, 0.0],
+            },
+        ]
+    }
+
+    fn paths(report: &SearchReport) -> Vec<&str> {
+        report.hits.iter().map(|hit| hit.path.as_str()).collect()
+    }
+
+    /// Checks one backend through the shared query operation.
+    fn check_ranking(
+        search: impl Fn(&str, &SearchOptions) -> Result<SearchReport, Box<dyn Error>>,
+    ) {
+        let prose = search("how does ranking work", &SearchOptions::default()).unwrap();
+        assert_eq!(
+            paths(&prose),
+            ["docs/guide.md", "src/rank.rs", "abc123", "src/search.rs"]
+        );
+        assert_eq!(prose.hits[2].kind, EntryKind::Commit);
+        assert_eq!(prose.hits[2].start_line, None);
+        assert_eq!(prose.hits[3].start_line, Some(13));
+        assert!(!prose.truncated);
+
+        let symbol = search("search_sqlite", &SearchOptions::default()).unwrap();
+        assert_eq!(symbol.hits[0].path, "src/search.rs");
+        assert_eq!(symbol.hits[0].title, "search_sqlite");
+        assert!(symbol.hits[0].score > 1.0);
+
+        let filtered = search(
+            "how does ranking work",
+            &SearchOptions {
+                languages: vec!["md".into()],
+                ..SearchOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(paths(&filtered), ["docs/guide.md"]);
+
+        let options = SearchOptions {
+            limit: 1,
+            directories: vec!["src".into()],
+            include_snippet: true,
+            explain: true,
+            ..SearchOptions::default()
         };
-        assert!(search_sqlite(&path, root, &model, &query, 1).is_err());
+        let detailed = search("how does ranking work", &options).unwrap();
+        assert_eq!(paths(&detailed), ["src/rank.rs"]);
+        assert!(detailed.truncated);
+        let hit = &detailed.hits[0];
+        assert_eq!(hit.snippet.as_deref(), Some("1 | fn rank() { fuse(); }"));
+        let components = hit.explain.as_ref().unwrap();
+        assert!((components.semantic - 1.0).abs() < 1e-6);
+        assert!(
+            detailed
+                .explain
+                .as_ref()
+                .unwrap()
+                .terms
+                .contains(&"ranking".to_owned())
+        );
+        assert_eq!(detailed.compact(), "src/rank.rs:1:0.800\n");
+        assert!(detailed.pretty().contains("[explain] semantic=1.000"));
+
+        let strict = SearchOptions {
+            min_score: 0.82,
+            ..SearchOptions::default()
+        };
+        assert_eq!(
+            paths(&search("how does ranking work", &strict).unwrap()),
+            ["docs/guide.md"]
+        );
+    }
+
+    fn sqlite_search(
+        path: &Path,
+        model: &IndexIdentity,
+        query: &str,
+        options: &SearchOptions,
+    ) -> Result<SearchReport, Box<dyn Error>> {
+        let filter = options.validate()?;
+        read_sqlite(path, ROOT, model, |reader| {
+            run_query(reader, query, &QUERY, options, &filter)
+        })
+    }
+
+    fn failure(result: Result<SearchReport, Box<dyn Error>>) -> SearchFailure {
+        let error = result.err().expect("search should fail");
+        match error.downcast::<SearchFailure>() {
+            Ok(failure) => *failure,
+            Err(error) => panic!("unexpected error: {error}"),
+        }
+    }
+
+    #[test]
+    fn fuses_channels_against_a_sqlite_snapshot() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = resolve_sqlite_search_path(&scratch.path().join("index.db")).unwrap();
+        let model = identity("one");
+        let options = SearchOptions::default();
+        assert!(sqlite_search(&path, &model, "rank", &options).is_err());
         assert!(!path.exists());
         init_sqlite(&path).unwrap();
-        let missing = search_sqlite(&path, root, &model, &query, 1).err().unwrap();
         assert!(matches!(
-            missing.downcast_ref::<SearchFailure>(),
-            Some(SearchFailure::MissingSnapshot)
+            failure(sqlite_search(&path, &model, "rank", &options)),
+            SearchFailure::MissingSnapshot
         ));
-        let commit = IndexedEmbedding {
-            kind: "commit",
-            start_line: None,
-            end_line: None,
-            ..chunk("commit", 0, "ignored", vec![1.0, 0.0])
+        write_sqlite(&path, ROOT, &model, &snapshot(), || Ok(())).unwrap();
+        let other = chunk("src/zzz.rs", 0, (1, 1), Some("rank"), "rank", [1.0, 0.0]);
+        write_sqlite(&path, "/other", &model, &[other], || Ok(())).unwrap();
+        check_ranking(|query, options| sqlite_search(&path, &model, query, options));
+
+        write_sqlite(&path, ROOT, &model, &snapshot()[2..3], || Ok(())).unwrap();
+        let replaced = sqlite_search(&path, &model, "search_sqlite", &options).unwrap();
+        assert_eq!(paths(&replaced), ["src/rank.rs"]);
+        assert!(matches!(
+            failure(sqlite_search(&path, &identity("two"), "rank", &options)),
+            SearchFailure::ModelMismatch
+        ));
+    }
+
+    #[test]
+    fn asks_for_a_reindex_when_a_snapshot_predates_keyword_search() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = resolve_sqlite_search_path(&scratch.path().join("index.db")).unwrap();
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                &[
+                    super::super::SQLITE_METADATA_MIGRATION,
+                    super::super::SQLITE_EMBEDDINGS_MIGRATION,
+                ]
+                .concat(),
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO repositories VALUES (?1, 'fixture', 'one', 2)",
+                [ROOT],
+            )
+            .unwrap();
+        let vector: Vec<u8> = QUERY.iter().flat_map(|value| value.to_le_bytes()).collect();
+        connection
+            .execute(
+                "INSERT INTO embeddings VALUES (?1, 'chunk', 'a.rs', 0, 'a', 1, 1, ?2)",
+                rusqlite::params![ROOT, vector],
+            )
+            .unwrap();
+        drop(connection);
+        let model = identity("one");
+        let options = SearchOptions::default();
+        assert!(matches!(
+            failure(sqlite_search(&path, &model, "a", &options)),
+            SearchFailure::ReindexRequired
+        ));
+        init_sqlite(&path).unwrap();
+        assert!(matches!(
+            failure(sqlite_search(&path, &model, "a", &options)),
+            SearchFailure::ReindexRequired
+        ));
+        write_sqlite(&path, ROOT, &model, &snapshot(), || Ok(())).unwrap();
+        assert_eq!(
+            sqlite_search(&path, &model, "search_sqlite", &options)
+                .unwrap()
+                .hits[0]
+                .path,
+            "src/search.rs"
+        );
+    }
+
+    /// Runs only against an empty scratch database named by `CIDX_TEST_SCRATCH_DATABASE_URL`.
+    #[test]
+    fn fuses_channels_against_a_postgres_snapshot() {
+        let Ok(connection) = std::env::var("CIDX_TEST_SCRATCH_DATABASE_URL") else {
+            eprintln!("skipping: CIDX_TEST_SCRATCH_DATABASE_URL is not set");
+            return;
         };
-        write_sqlite(
-            &path,
-            root,
-            &model,
-            &[
-                chunk("b.rs", 0, "b", vec![1.0, 0.0]),
-                chunk("a.rs", 0, "weaker", vec![0.0, 1.0]),
-                chunk("a.rs", 1, "strongest", vec![1.0, 0.0]),
-                chunk("a.rs", 2, "tied later", vec![1.0, 0.0]),
-                chunk("d.rs", 0, "d", vec![-1.0, 0.0]),
-                commit,
-            ],
-            || Ok(()),
-        )
-        .unwrap();
-        write_sqlite(
-            &path,
-            "/other",
-            &model,
-            &[chunk("0.rs", 0, "ignored", vec![1.0, 0.0])],
-            || Ok(()),
-        )
-        .unwrap();
-        let hits = search_sqlite(&path, root, &model, &query, 1).unwrap();
-        assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].path, "a.rs");
-        assert_eq!(hits[0].title, "strongest");
-        assert_eq!((hits[0].start_line, hits[0].end_line), (2, 2));
-        assert!((hits[0].score - 1.0).abs() < f64::EPSILON);
-        assert_eq!(hits[1].path, "b.rs");
-        model.fingerprint = "two".into();
-        let mismatch = search_sqlite(&path, root, &model, &query, 1).err().unwrap();
+        let mut client = super::super::connect_postgres(&connection).unwrap();
+        let existing: bool = client
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'cidx_rust')",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert!(
+            !existing,
+            "the scratch database must not contain a cidx schema"
+        );
+        client
+            .batch_execute(
+                &[
+                    super::super::POSTGRES_METADATA_MIGRATION,
+                    super::super::POSTGRES_EMBEDDINGS_MIGRATION,
+                ]
+                .concat(),
+            )
+            .unwrap();
+        client
+            .execute(
+                "INSERT INTO cidx_rust.repositories VALUES ($1, 'fixture', 'one', 2)",
+                &[&ROOT],
+            )
+            .unwrap();
+        drop(client);
+        let model = identity("one");
+        let search = |query: &str, options: &SearchOptions| {
+            let filter = options.validate()?;
+            read_postgres(&connection, ROOT, &model, |reader| {
+                run_query(reader, query, &QUERY, options, &filter)
+            })
+        };
         assert!(matches!(
-            mismatch.downcast_ref::<SearchFailure>(),
-            Some(SearchFailure::ModelMismatch)
+            failure(search("a", &SearchOptions::default())),
+            SearchFailure::ReindexRequired
         ));
+        init_postgres(&connection).unwrap();
+        assert!(matches!(
+            failure(search("a", &SearchOptions::default())),
+            SearchFailure::ReindexRequired
+        ));
+        write_postgres(&connection, ROOT, &model, &snapshot(), || Ok(())).unwrap();
+        let other = chunk("src/zzz.rs", 0, (1, 1), Some("rank"), "rank", [1.0, 0.0]);
+        write_postgres(&connection, "/other", &model, &[other], || Ok(())).unwrap();
+        check_ranking(search);
     }
 }
