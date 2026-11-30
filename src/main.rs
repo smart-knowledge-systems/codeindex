@@ -1,6 +1,8 @@
 mod chunks;
 mod commits;
 mod index_input;
+#[cfg(any(feature = "inference", test))]
+mod lexical;
 #[cfg(feature = "inference")]
 mod mcp;
 #[cfg(feature = "inference")]

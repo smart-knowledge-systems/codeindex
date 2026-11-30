@@ -1,0 +1,315 @@
+//! Code-aware terms for keyword retrieval and the query plan that weights them.
+
+use serde::Serialize;
+
+const MIN_TERM_CHARS: usize = 2;
+const MAX_TERM_CHARS: usize = 64;
+const MIN_KEYWORD_WEIGHT: f64 = 0.2;
+const MAX_KEYWORD_WEIGHT: f64 = 0.7;
+
+const STOPWORDS: &[&str] = &[
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does", "for", "from", "how",
+    "in", "is", "it", "of", "on", "or", "that", "the", "this", "to", "we", "what", "when", "where",
+    "which", "who", "why", "with",
+];
+
+/// Each group lists interchangeable words. Expansion adds the others and keeps the original.
+const EQUIVALENTS: &[&[&str]] = &[
+    &["auth", "authentication", "authenticate", "login", "signin"],
+    &["delete", "remove", "erase", "destroy"],
+    &["create", "add", "insert"],
+    &["config", "configuration", "settings", "options"],
+    &["error", "failure", "exception"],
+    &["search", "query", "lookup", "find"],
+    &["fetch", "retrieve", "load"],
+    &["init", "initialize", "setup"],
+    &["db", "database"],
+    &["repo", "repository"],
+    &["dir", "directory", "folder"],
+    &["embed", "embedding", "vector"],
+    &["parse", "parser", "parsing"],
+    &["test", "tests", "spec"],
+];
+
+/// Words of a text: maximal runs of alphanumeric characters and underscores.
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|word| !word.is_empty())
+}
+
+/// Splits snake_case, camelCase and PascalCase words, keeping acronyms such as `HTTPServer` whole.
+fn subwords(word: &str) -> Vec<&str> {
+    let chars: Vec<(usize, char)> = word.char_indices().collect();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (position, &(index, current)) in chars.iter().enumerate() {
+        if current == '_' {
+            parts.push(&word[start..index]);
+            start = index + current.len_utf8();
+            continue;
+        }
+        let Some(&(_, previous)) = position.checked_sub(1).and_then(|p| chars.get(p)) else {
+            continue;
+        };
+        let next_is_lower = chars
+            .get(position + 1)
+            .is_some_and(|&(_, next)| next.is_lowercase());
+        let camel = previous.is_lowercase() && current.is_uppercase();
+        let acronym_end = previous.is_uppercase() && current.is_uppercase() && next_is_lower;
+        if (camel || acronym_end) && start < index {
+            parts.push(&word[start..index]);
+            start = index;
+        }
+    }
+    parts.push(&word[start..]);
+    parts.retain(|part| !part.is_empty());
+    parts
+}
+
+fn usable(term: &str) -> bool {
+    (MIN_TERM_CHARS..=MAX_TERM_CHARS).contains(&term.chars().count())
+}
+
+/// Lowercased terms for each word followed by its identifier parts when it has more than one.
+pub(crate) fn terms(text: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    for word in words(text) {
+        let parts = subwords(word);
+        let whole = word.to_lowercase();
+        if usable(&whole) {
+            terms.push(whole);
+        }
+        if parts != [word] {
+            terms.extend(
+                parts
+                    .into_iter()
+                    .map(str::to_lowercase)
+                    .filter(|part| usable(part)),
+            );
+        }
+    }
+    terms
+}
+
+/// Whether a whitespace-separated query token is written like code rather than prose.
+pub(crate) fn is_identifier(token: &str) -> bool {
+    let call = token
+        .trim_end_matches([',', ';', ':', '?', '!', '.'])
+        .ends_with("()");
+    let core = token.trim_matches(|c: char| !(c.is_alphanumeric() || c == '_' || c == '`'));
+    let backticked = core.len() > 2 && core.starts_with('`') && core.ends_with('`');
+    let core = core.trim_matches('`');
+    let joins_words = |separator: &str| {
+        let mut parts = core.split(separator);
+        core.contains(separator)
+            && parts.all(|part| part.chars().next().is_some_and(char::is_alphanumeric))
+    };
+    let inner_underscore = core.trim_matches('_').contains('_');
+    let camel_hump = core
+        .chars()
+        .zip(core.chars().skip(1))
+        .any(|(previous, current)| previous.is_lowercase() && current.is_uppercase());
+    call || backticked
+        || inner_underscore
+        || camel_hump
+        || ["::", ".", "->", "#"].into_iter().any(joins_words)
+}
+
+fn query_tokens(query: &str) -> impl Iterator<Item = &str> {
+    query
+        .split_whitespace()
+        .filter(|token| token.chars().any(char::is_alphanumeric))
+}
+
+/// Share of query tokens that look like code identifiers, from 0 to 1.
+pub(crate) fn identifier_density(query: &str) -> f64 {
+    let (identifiers, total) = query_tokens(query).fold((0_u32, 0_u32), |(ids, total), token| {
+        (ids + u32::from(is_identifier(token)), total + 1)
+    });
+    if total == 0 {
+        return 0.0;
+    }
+    f64::from(identifiers) / f64::from(total)
+}
+
+/// Keyword channel weight. It rises linearly with identifier density.
+pub(crate) fn keyword_weight(density: f64) -> f64 {
+    MIN_KEYWORD_WEIGHT + (MAX_KEYWORD_WEIGHT - MIN_KEYWORD_WEIGHT) * density.clamp(0.0, 1.0)
+}
+
+/// Adds equivalent words and simple singular forms after the original terms.
+pub(crate) fn expand(terms: &[String]) -> Vec<String> {
+    let mut expanded: Vec<String> = Vec::new();
+    let mut push = |term: &str| {
+        if !expanded.iter().any(|existing| existing == term) {
+            expanded.push(term.to_owned());
+        }
+    };
+    terms.iter().for_each(|term| push(term));
+    for term in terms {
+        if let Some(group) = EQUIVALENTS
+            .iter()
+            .find(|group| group.contains(&term.as_str()))
+        {
+            group.iter().for_each(|equivalent| push(equivalent));
+        }
+        let singular = term
+            .strip_suffix('s')
+            .filter(|stem| stem.len() >= 3 && !stem.ends_with('s'));
+        if let Some(singular) = singular {
+            push(singular);
+        }
+    }
+    expanded
+}
+
+/// Declared names the query may refer to exactly, with their original case.
+fn symbol_candidates(query: &str) -> Vec<String> {
+    let tokens: Vec<&str> = query_tokens(query).collect();
+    let single = tokens.len() == 1;
+    let mut symbols: Vec<String> = Vec::new();
+    for token in tokens {
+        if !(single || is_identifier(token)) {
+            continue;
+        }
+        for word in words(token) {
+            let word = word.to_owned();
+            if usable(&word) && !symbols.contains(&word) {
+                symbols.push(word);
+            }
+        }
+    }
+    symbols
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct QueryPlan {
+    pub(crate) terms: Vec<String>,
+    pub(crate) symbols: Vec<String>,
+    pub(crate) identifier_density: f64,
+    pub(crate) keyword_weight: f64,
+}
+
+pub(crate) fn plan(query: &str) -> QueryPlan {
+    let original: Vec<String> = terms(query)
+        .into_iter()
+        .filter(|term| !STOPWORDS.contains(&term.as_str()))
+        .collect();
+    let identifier_density = identifier_density(query);
+    QueryPlan {
+        terms: expand(&original),
+        symbols: symbol_candidates(query),
+        identifier_density,
+        keyword_weight: keyword_weight(identifier_density),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_identifiers_and_paths_while_keeping_the_original() {
+        assert_eq!(
+            terms("parseCommit HTTPServer read_file_v2 src/storage/search.rs x"),
+            [
+                "parsecommit",
+                "parse",
+                "commit",
+                "httpserver",
+                "http",
+                "server",
+                "read_file_v2",
+                "read",
+                "file",
+                "v2",
+                "src",
+                "storage",
+                "search",
+                "rs",
+            ]
+        );
+        assert_eq!(
+            terms("__init__ café_Ünïcode"),
+            ["__init__", "init", "café_ünïcode", "café", "ünïcode"]
+        );
+    }
+
+    #[test]
+    fn measures_identifier_density_by_query_token() {
+        let cases = [
+            ("where is rate limiting implemented", 0.0),
+            ("Chunker", 0.0),
+            ("search_sqlite", 1.0),
+            ("SearchSession::open", 1.0),
+            ("open the `index` file", 0.25),
+            ("parse() in SearchSession", 2.0 / 3.0),
+            ("embeddings.rs storage", 0.5),
+            ("- !", 0.0),
+        ];
+        for (query, expected) in cases {
+            assert!(
+                (identifier_density(query) - expected).abs() < 1e-9,
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn raises_keyword_weight_continuously_with_density() {
+        assert!((keyword_weight(0.0) - MIN_KEYWORD_WEIGHT).abs() < 1e-12);
+        assert!((keyword_weight(1.0) - MAX_KEYWORD_WEIGHT).abs() < 1e-12);
+        assert!((keyword_weight(2.0) - MAX_KEYWORD_WEIGHT).abs() < 1e-12);
+        let samples: Vec<f64> = (0..=10)
+            .map(|step| keyword_weight(f64::from(step) / 10.0))
+            .collect();
+        assert!(samples.windows(2).all(|pair| pair[1] > pair[0]));
+        assert!(
+            (keyword_weight(0.5) - (MIN_KEYWORD_WEIGHT + MAX_KEYWORD_WEIGHT) / 2.0).abs() < 1e-12
+        );
+    }
+
+    #[test]
+    fn expands_equivalents_after_the_original_terms() {
+        let original = vec!["login".to_owned(), "commits".to_owned(), "class".to_owned()];
+        assert_eq!(
+            expand(&original),
+            [
+                "login",
+                "commits",
+                "class",
+                "auth",
+                "authentication",
+                "authenticate",
+                "signin",
+                "commit",
+            ]
+        );
+    }
+
+    #[test]
+    fn plans_terms_symbols_and_weight_from_one_query() {
+        let plan = plan("where does SearchSession::open delete the index");
+        assert_eq!(plan.symbols, ["SearchSession", "open"]);
+        assert_eq!(
+            plan.terms,
+            [
+                "searchsession",
+                "search",
+                "session",
+                "open",
+                "delete",
+                "index",
+                "query",
+                "lookup",
+                "find",
+                "remove",
+                "erase",
+                "destroy",
+            ]
+        );
+        assert!((plan.identifier_density - 1.0 / 6.0).abs() < 1e-9);
+        assert_eq!(super::plan("Chunker").symbols, ["Chunker"]);
+        assert!(super::plan("the code for chunker").symbols.is_empty());
+    }
+}
