@@ -142,7 +142,8 @@ pub(crate) fn keyword_weight(density: f64) -> f64 {
     MIN_KEYWORD_WEIGHT + (MAX_KEYWORD_WEIGHT - MIN_KEYWORD_WEIGHT) * density.clamp(0.0, 1.0)
 }
 
-/// Adds equivalent words and simple singular forms after the original terms.
+/// Adds equivalent words and simple singular forms after the original terms. Words ending in
+/// `ss`, `us` or `is`, such as class, status or analysis, are usually already singular.
 pub(crate) fn expand(terms: &[String]) -> Vec<String> {
     let mut expanded: Vec<String> = Vec::new();
     let mut push = |term: &str| {
@@ -160,7 +161,7 @@ pub(crate) fn expand(terms: &[String]) -> Vec<String> {
         }
         let singular = term
             .strip_suffix('s')
-            .filter(|stem| stem.len() >= 3 && !stem.ends_with('s'));
+            .filter(|stem| stem.len() >= 3 && !stem.ends_with(['s', 'u', 'i']));
         if let Some(singular) = singular {
             push(singular);
         }
@@ -280,13 +281,17 @@ mod tests {
 
     #[test]
     fn expands_equivalents_after_the_original_terms() {
-        let original = vec!["login".to_owned(), "commits".to_owned(), "class".to_owned()];
+        let original: Vec<String> = ["login", "commits", "class", "status", "analysis"]
+            .map(str::to_owned)
+            .to_vec();
         assert_eq!(
             expand(&original),
             [
                 "login",
                 "commits",
                 "class",
+                "status",
+                "analysis",
                 "auth",
                 "authentication",
                 "authenticate",
