@@ -132,7 +132,7 @@ impl Directory {
     }
 }
 
-fn open_regular(dir: &Dir, name: &OsStr) -> io::Result<File> {
+pub(super) fn open_regular(dir: &Dir, name: &OsStr) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
     #[cfg(unix)]

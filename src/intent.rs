@@ -386,10 +386,25 @@ pub(crate) fn write_output(
         ))
         .into()
     };
+    let inspect_error = |error: io::Error| {
+        io::Error::new(
+            error.kind(),
+            format!("could not inspect {}: {error}", path.display()),
+        )
+    };
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
     let permissions = match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => {
             if !force {
-                let existing = read_bounded(std::fs::File::open(path)?).map_err(|_| refuse())?;
+                let name = path.file_name().ok_or_else(refuse)?;
+                let file =
+                    cap_std::fs::Dir::open_ambient_dir(directory, cap_std::ambient_authority())
+                        .and_then(|dir| crate::walker::open_regular(&dir, name))
+                        .map_err(inspect_error)?;
+                let existing = read_bounded(file).map_err(|_| refuse())?;
                 if !kind.generated(&existing) {
                     return Err(refuse());
                 }
@@ -399,11 +414,7 @@ pub(crate) fn write_output(
         Ok(_) if force => None,
         Ok(_) => return Err(refuse()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
-    let directory = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
+        Err(error) => return Err(inspect_error(error).into()),
     };
     let mut builder = tempfile::Builder::new();
     builder.prefix(".cidx-out-");
