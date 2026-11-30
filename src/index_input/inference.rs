@@ -6,6 +6,7 @@ use serde::Serialize;
 use crate::{
     chunks, commits,
     freshness::{self, Candidates, LiveTree},
+    graph::Reference,
     location::Location,
     model::{self, BATCH_SIZE, embed},
     retrieval::SearchFailure,
@@ -28,13 +29,13 @@ pub(crate) struct IndexReport {
     dimensions: usize,
 }
 
-/// Chunks and embeds one checked source.
+/// Chunks and embeds one checked source and returns its rows and graph references.
 fn embed_source(
     model: &FullEmbedder,
     path: &str,
     source: &str,
     max_tokens: usize,
-) -> Result<Vec<IndexedEmbedding>, Box<dyn Error>> {
+) -> Result<(Vec<IndexedEmbedding>, Vec<Reference>), Box<dyn Error>> {
     let report = chunks::extract_file(Path::new(path), source, max_tokens, |title, text| {
         model.token_count(Input::Document {
             text,
@@ -67,7 +68,7 @@ fn embed_source(
             });
         }
     }
-    Ok(rows)
+    Ok((rows, report.references))
 }
 
 /// Embeds the redacted subjects that fit the model and returns their rows and the skipped count.
@@ -168,14 +169,16 @@ pub(crate) fn persist(
     let revision = commits::head_pinned(root)?;
     let mut rows = Vec::new();
     let mut files = Vec::new();
+    let mut references = Vec::new();
     let sources = root.visit(|path, source| {
-        let chunks = embed_source(&model, path, source, max_tokens)?;
+        let (chunks, found) = embed_source(&model, path, source, max_tokens)?;
         files.push(FileState {
             path: path.to_owned(),
             sha256: sha256_hex(source.as_bytes()),
             chunks: chunks.len(),
         });
         rows.extend(chunks);
+        references.push((path.to_owned(), found));
         Ok(())
     })?;
     let chunks_embedded = rows.len();
@@ -189,6 +192,8 @@ pub(crate) fn persist(
         removed_files: Vec::new(),
         removed_commits: Vec::new(),
         rows,
+        references,
+        references_complete: true,
         coverage: coverage(revision.clone(), &sources),
         written_at,
     };
@@ -210,6 +215,8 @@ pub(crate) struct UpdateReport {
     files_embedded: Vec<String>,
     files_removed: Vec<String>,
     files_unchanged: usize,
+    /// The snapshot predated the graph, so the update read every file's references.
+    graph_backfilled: bool,
     /// Named paths that are not eligible and hold no stored rows.
     ignored: Vec<String>,
     /// The walker rules differ from the snapshot's, so the update considered every file.
@@ -288,18 +295,27 @@ pub(crate) fn update(
     let plan = freshness::plan_update(&state.files, &live.files, &candidates);
 
     let wanted: BTreeSet<&str> = plan.embed.iter().map(String::as_str).collect();
+    // A snapshot written before the graph needs every file's references, not only changed ones.
+    let backfill = !state.graph;
     let mut rows = Vec::new();
     let mut files = Vec::new();
-    if !wanted.is_empty() {
+    let mut references = Vec::new();
+    if !wanted.is_empty() || backfill {
         root.visit(|path, source| {
             if wanted.contains(path) {
-                let chunks = embed_source(model, path, source, max_tokens)?;
+                let (chunks, found) = embed_source(model, path, source, max_tokens)?;
                 files.push(FileState {
                     path: path.to_owned(),
                     sha256: sha256_hex(source.as_bytes()),
                     chunks: chunks.len(),
                 });
                 rows.extend(chunks);
+                references.push((path.to_owned(), found));
+            } else if backfill {
+                references.push((
+                    path.to_owned(),
+                    chunks::references_for(Path::new(path), source),
+                ));
             }
             Ok(())
         })?;
@@ -337,6 +353,7 @@ pub(crate) fn update(
         files_embedded: files.iter().map(|file| file.path.clone()).collect(),
         files_removed: removed_files.clone(),
         files_unchanged: plan.unchanged,
+        graph_backfilled: backfill,
         ignored: plan.ignored,
         rules_changed,
         chunks_embedded,
@@ -352,6 +369,8 @@ pub(crate) fn update(
         removed_files,
         removed_commits,
         rows,
+        references,
+        references_complete: backfill,
         coverage: coverage(revision, &live.report),
         written_at,
     };
