@@ -1,16 +1,14 @@
 use std::{error::Error, io, path::Path};
 
-use gemlet::{BatchOptions, FullEmbedder, FullOptions, Input};
+use gemlet::{FullEmbedder, Input};
 use serde::Serialize;
 
 use crate::{
     chunks, commits,
-    storage::{self, IndexIdentity, IndexedEmbedding},
+    model::{self, BATCH_SIZE, embed},
+    storage::{self, IndexedEmbedding},
     walker,
 };
-
-const BATCH_SIZE: usize = 4;
-const DIMENSIONS: usize = 768;
 
 pub(crate) enum IndexTarget<'a> {
     Sqlite(&'a Path),
@@ -38,18 +36,7 @@ pub(crate) fn persist(
     let key = root
         .to_str()
         .ok_or_else(|| io::Error::other("the repository root must be valid UTF-8"))?;
-    let model = FullEmbedder::load(FullOptions {
-        model_dir,
-        ..FullOptions::default()
-    })?;
-    let metadata = model
-        .identity()
-        .ok_or_else(|| io::Error::other("gemlet model identity is missing"))?;
-    let identity = IndexIdentity {
-        backend: metadata.backend.clone(),
-        fingerprint: metadata.fingerprint.clone(),
-        dimensions: DIMENSIONS,
-    };
+    let (model, identity) = model::load(model_dir)?;
 
     let mut rows = Vec::new();
     let sources = walker::visit(&root, |path, source| {
@@ -135,21 +122,4 @@ pub(crate) fn persist(
         model_fingerprint: identity.fingerprint,
         dimensions: identity.dimensions,
     })
-}
-
-fn embed(model: &FullEmbedder, inputs: &[Input<'_>]) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
-    let result = model.embed(
-        inputs,
-        BatchOptions {
-            batch_size: BATCH_SIZE,
-            dimensions: DIMENSIONS,
-        },
-    )?;
-    if result.embeddings.len() != inputs.len() {
-        return Err(io::Error::other(
-            "gemlet returned a different number of embeddings than inputs",
-        )
-        .into());
-    }
-    Ok(result.embeddings)
 }

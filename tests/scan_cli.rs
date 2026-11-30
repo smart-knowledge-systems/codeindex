@@ -84,4 +84,12 @@ fn walks_and_scans_without_returning_credentials() {
             {"path": "sensitive.rs", "reason": "credential_content", "rules": ["github-token"]}
         ])
     );
+
+    let administrative_root = Command::new(env!("CARGO_BIN_EXE_cidx"))
+        .arg("scan")
+        .arg(root.join(".git"))
+        .output()
+        .unwrap();
+    assert!(!administrative_root.status.success());
+    assert!(administrative_root.stdout.is_empty());
 }

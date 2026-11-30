@@ -177,6 +177,12 @@ pub(super) fn visit(
     mut accept: impl FnMut(&str, &str) -> Result<(), Box<dyn Error>>,
 ) -> Result<ScanReport, Box<dyn Error>> {
     let root = root.canonicalize()?;
+    if root
+        .components()
+        .any(|part| part.as_os_str().eq_ignore_ascii_case(".git"))
+    {
+        return Err(io::Error::other("scan root cannot be inside a .git directory").into());
+    }
     let root_dir = Dir::open_ambient_dir(&root, ambient_authority())?;
     let index_rules = load_ignore(&root_dir, &root, ".indexignore")?;
     let mut defaults = GitignoreBuilder::new(&root);

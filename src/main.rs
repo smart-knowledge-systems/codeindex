@@ -1,6 +1,8 @@
 mod chunks;
 mod commits;
 mod index_input;
+#[cfg(feature = "inference")]
+mod model;
 mod secrets;
 mod storage;
 mod walker;

@@ -43,3 +43,18 @@ fn opens_a_rust_index_twice_and_rejects_an_unrelated_database() {
         .unwrap();
     assert_eq!(identity, 0);
 }
+
+#[test]
+fn rejects_current_version_metadata_without_snapshot_tables() {
+    let scratch = tempfile::tempdir().unwrap();
+    let index = scratch.path().join("incomplete.db");
+    let connection = rusqlite::Connection::open(&index).unwrap();
+    connection
+        .execute_batch(include_str!("../migrations/0001_index_metadata.sqlite.sql"))
+        .unwrap();
+    connection.pragma_update(None, "user_version", 2).unwrap();
+    let result = initialize(&index);
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("incomplete SQLite snapshot schema"));
+}

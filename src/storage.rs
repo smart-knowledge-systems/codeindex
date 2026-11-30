@@ -161,12 +161,22 @@ fn migrate_sqlite(transaction: &Connection) -> Result<(), Box<dyn Error>> {
             transaction.execute_batch(SQLITE_EMBEDDINGS_MIGRATION)?;
         }
         SqliteState::Owned(1) => transaction.execute_batch(SQLITE_EMBEDDINGS_MIGRATION)?,
-        SqliteState::Owned(version) => return Ok(check_version("SQLite", version)?),
+        SqliteState::Owned(version) => check_version("SQLite", version)?,
     }
     match sqlite_state(transaction)? {
-        SqliteState::Empty => Err(io::Error::other("SQLite migration lost index metadata").into()),
-        SqliteState::Owned(version) => Ok(check_version("SQLite", version)?),
+        SqliteState::Empty => {
+            return Err(io::Error::other("SQLite migration lost index metadata").into());
+        }
+        SqliteState::Owned(version) => check_version("SQLite", version)?,
     }
+    transaction
+        .prepare(
+            "SELECT r.backend, r.fingerprint, r.dimensions, e.kind, e.key,
+                    e.ordinal, e.title, e.start_line, e.end_line, e.embedding
+             FROM repositories r JOIN embeddings e ON e.root = r.root LIMIT 0",
+        )
+        .map_err(|_| io::Error::other("incomplete SQLite snapshot schema"))?;
+    Ok(())
 }
 
 pub(super) fn init_sqlite(path: &Path) -> Result<InitReport, Box<dyn Error>> {
@@ -253,6 +263,13 @@ fn migrate_postgres(client: &mut Client) -> Result<(), Box<dyn Error>> {
     } else {
         check_version("PostgreSQL", version)?;
     }
+    transaction
+        .prepare(
+            "SELECT r.backend, r.fingerprint, r.dimensions, e.kind, e.key,
+                    e.ordinal, e.title, e.start_line, e.end_line, e.embedding
+             FROM cidx_rust.repositories r JOIN cidx_rust.embeddings e ON e.root = r.root LIMIT 0",
+        )
+        .map_err(|_| io::Error::other("incomplete PostgreSQL snapshot schema"))?;
     transaction.commit()?;
     Ok(())
 }
