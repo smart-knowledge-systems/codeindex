@@ -4,7 +4,11 @@
 
 ## Dataset
 
-Each query has an `id`, the `query` text, a `kind`, the `expected_files` that answer it, and a short `rationale`. `ident` queries name a symbol. `nl` queries describe behavior in prose. Paths are relative to the corpus root and must exist at the pinned revision. The unit test `shipped_labels_exist_in_the_pinned_corpus_when_available` checks each path with `git cat-file -e` and skips the existence check when the revision is not in the local object store.
+Each query has an `id`, the `query` text, a `kind`, the `expected_files` that answer it, and a short `rationale`. `ident` queries name a symbol. `nl` queries describe behavior in prose. Paths are relative to the corpus root and must exist at the pinned revision. After editing labels, check them against a clone of the corpus (see [Check out the corpus](#check-out-the-corpus)) with the ignored unit test, which fails if the clone lacks the revision or any labeled path:
+
+```sh
+CIDX_EVAL_CORPUS="$SCRATCH/corpus" cargo test --locked --bin cidx shipped_labels_exist_in_the_corpus_clone -- --ignored
+```
 
 The queries come from the TypeScript eval sets `eval/dataset.json` and `eval/cross-repo-dataset.json` on `main`. Their labels were repaired against the pinned revision, where several labeled files had been deleted or split. The identifier queries are new and target exported or central functions. These source queries were dropped:
 

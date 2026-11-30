@@ -748,56 +748,60 @@ mod tests {
         assert_eq!(summary.warm_p95_ms, Some(19.0));
     }
 
-    #[test]
-    fn shipped_labels_exist_in_the_pinned_corpus_when_available() {
-        use std::process::{Command, Stdio};
+    fn shipped_dataset() -> Dataset {
+        serde_json::from_str(include_str!("../eval/codeindex-0732641.json")).unwrap()
+    }
 
-        let dataset: Dataset =
-            serde_json::from_str(include_str!("../eval/codeindex-0732641.json")).unwrap();
+    #[test]
+    fn shipped_dataset_is_valid() {
+        let dataset = shipped_dataset();
         dataset.validate().unwrap();
-        assert!(
-            dataset
-                .queries
-                .iter()
-                .filter(|q| q.kind == Kind::Nl)
-                .count()
-                >= 16
-        );
-        assert!(
-            dataset
-                .queries
-                .iter()
-                .filter(|q| q.kind == Kind::Ident)
-                .count()
-                >= 8
-        );
+        let count = |kind| dataset.queries.iter().filter(|q| q.kind == kind).count();
+        assert!(count(Kind::Nl) >= 16);
+        assert!(count(Kind::Ident) >= 8);
         assert_eq!(
             dataset.corpus.revision,
             "0732641983aad6ee98d2b364e823ac2a86e4a6df"
         );
+    }
 
-        let exists = |object: &str| {
-            Command::new("git")
-                .current_dir(env!("CARGO_MANIFEST_DIR"))
-                .args(["cat-file", "-e", object])
-                .stderr(Stdio::null())
-                .status()
-                .expect("git should be installed")
-                .success()
-        };
-        if !exists("0732641^{commit}") {
-            return;
-        }
-        let files: BTreeSet<_> = dataset
+    #[test]
+    #[ignore = "needs CIDX_EVAL_CORPUS set to a clone of the labeled corpus"]
+    fn shipped_labels_exist_in_the_corpus_clone() {
+        use std::process::Command;
+
+        let corpus = PathBuf::from(
+            std::env::var_os("CIDX_EVAL_CORPUS")
+                .expect("CIDX_EVAL_CORPUS should name a clone of the labeled corpus"),
+        );
+        let dataset = shipped_dataset();
+        let commit = crate::commits::resolve_commit(&corpus, &dataset.corpus.revision)
+            .unwrap()
+            .expect("the corpus clone should contain the labeled revision");
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&corpus)
+            .args(["ls-tree", "-r", "-z", "--name-only", &commit])
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .env_remove("GIT_COMMON_DIR")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let tree: BTreeSet<_> = output
+            .stdout
+            .split(|&byte| byte == 0)
+            .map(String::from_utf8_lossy)
+            .collect();
+        let missing: Vec<_> = dataset
             .queries
             .iter()
             .flat_map(|q| &q.expected_files)
+            .filter(|path| !tree.contains(path.as_str()))
             .collect();
-        for path in files {
-            assert!(
-                exists(&format!("0732641:{path}")),
-                "missing corpus path {path}"
-            );
-        }
+        assert!(missing.is_empty(), "missing corpus paths {missing:?}");
     }
 }
