@@ -663,14 +663,32 @@ fn run_repo(target: storage::Target<'_>, command: RepoCommand) -> Result<(), Box
             registry::register(target, &repository, force)?;
             write_report(&repository)
         }
-        RepoCommand::List => write_report(
-            &registry::repositories(target)?
-                .into_iter()
-                .map(|status| status.repository)
-                .collect::<Vec<_>>(),
-        ),
-        RepoCommand::Status { name: Some(name) } => write_report(&registry::named(target, &name)?),
-        RepoCommand::Status { name: None } => write_report(&registry::repositories(target)?),
+        RepoCommand::Status { name: Some(name) } => {
+            let local_host = if matches!(target, storage::Target::Postgres(_)) {
+                registry::host().ok()
+            } else {
+                None
+            };
+            write_report(&registry::named(target, &name)?.report(
+                target,
+                local_host.as_deref(),
+                true,
+            ))
+        }
+        RepoCommand::List | RepoCommand::Status { name: None } => {
+            let include_status = matches!(command, RepoCommand::Status { .. });
+            let local_host = if matches!(target, storage::Target::Postgres(_)) {
+                registry::host().ok()
+            } else {
+                None
+            };
+            write_report(
+                &registry::repositories(target)?
+                    .into_iter()
+                    .map(|entry| entry.report(target, local_host.as_deref(), include_status))
+                    .collect::<Vec<_>>(),
+            )
+        }
         RepoCommand::Purge { force: false, .. } => {
             Err(io::Error::other("repo purge requires --force").into())
         }

@@ -19,14 +19,37 @@ pub(crate) struct Repository {
     pub(crate) added_at: i64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub(crate) struct RepositoryStatus {
-    #[serde(flatten)]
     pub(crate) repository: Repository,
     pub(crate) indexed: bool,
     pub(crate) revision: Option<String>,
     pub(crate) indexed_files: Option<i64>,
     pub(crate) eligible_files: Option<i64>,
+}
+
+impl RepositoryStatus {
+    pub(crate) fn report(
+        &self,
+        target: Target<'_>,
+        local_host: Option<&str>,
+        include_status: bool,
+    ) -> serde_json::Value {
+        let mut entry = serde_json::json!({
+            "name": self.repository.name,
+            "added_at": self.repository.added_at,
+        });
+        if matches!(target, Target::Sqlite(_)) || local_host == Some(&self.repository.host) {
+            entry["root"] = serde_json::json!(self.repository.root);
+        }
+        if include_status {
+            entry["indexed"] = serde_json::json!(self.indexed);
+            entry["revision"] = serde_json::json!(self.revision);
+            entry["indexed_files"] = serde_json::json!(self.indexed_files);
+            entry["eligible_files"] = serde_json::json!(self.eligible_files);
+        }
+        entry
+    }
 }
 
 pub(crate) fn validate_name(name: &str) -> io::Result<()> {
@@ -511,6 +534,22 @@ pub(super) mod tests {
             }
         }
         register(target, &remote, true).unwrap();
+        for include_status in [false, true] {
+            let entry =
+                named(target, &remote.name)
+                    .unwrap()
+                    .report(target, Some(&host), include_status);
+            assert_eq!(
+                entry.get("root").is_some(),
+                matches!(target, Target::Sqlite(_))
+            );
+            assert_eq!(entry.get("indexed").is_some(), include_status);
+            let own =
+                named(target, &local.name)
+                    .unwrap()
+                    .report(target, Some(&host), include_status);
+            assert_eq!(own["root"], local.root);
+        }
         let edges = crate::cross_repo::report(target, 1).unwrap();
         assert_eq!(edges["total"], 1);
         assert_eq!(edges["edges"][0]["target_repo"], "registry-remote");
