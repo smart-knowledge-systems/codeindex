@@ -978,7 +978,7 @@ How to use it.
         assert_eq!(indexed["docs"], "1 file (md 1). Sections: Guide.");
         let stored = storage::read_summaries(location.target(), &location.key).unwrap();
         let agents_md = crate::intent::intent(&stored, crate::intent::DEFAULT_LIMIT).markdown;
-        let fresh = crate::intent::drift(&stored, &agents_md, "AGENTS.md".into(), 0.3);
+        let fresh = crate::intent::drift(&stored.directories, &agents_md, "AGENTS.md".into(), 0.3);
         assert_eq!((fresh.fresh, fresh.stale), (3, 0));
 
         std::fs::write(
@@ -998,7 +998,8 @@ fn gamma() {}
             "1 file (rs 1). Declares: alpha, beta, gamma."
         );
         let stored = storage::read_summaries(location.target(), &location.key).unwrap();
-        let drifted = crate::intent::drift(&stored, &agents_md, "AGENTS.md".into(), 0.3);
+        let drifted =
+            crate::intent::drift(&stored.directories, &agents_md, "AGENTS.md".into(), 0.3);
         let statuses: Vec<(&str, crate::intent::DriftStatus)> = drifted
             .sections
             .iter()

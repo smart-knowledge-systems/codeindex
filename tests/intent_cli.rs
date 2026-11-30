@@ -123,15 +123,21 @@ impl Fixture {
         }
     }
 
+    fn scoped_command(&self, mut process: Command, args: &[&str]) -> Command {
+        process
+            .env("CIDX_DATA_DIR", "/nonexistent/cidx-test-data")
+            .args(args)
+            .arg("--path")
+            .arg(&self.root)
+            .arg("--db")
+            .arg(&self.db);
+        process
+    }
+
     fn run(&self, args: &[&str]) -> Output {
-        let mut all = args.to_vec();
-        all.extend([
-            "--path",
-            self.root.to_str().unwrap(),
-            "--db",
-            self.db.to_str().unwrap(),
-        ]);
-        cidx(&all)
+        self.scoped_command(command(env!("CARGO_BIN_EXE_cidx")), args)
+            .output()
+            .unwrap()
     }
 
     fn set_summary(&self, path: &str, summary: &str) {
@@ -247,6 +253,105 @@ fn intent_writes_agents_md_that_drift_compares_with_the_index() {
         serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
     assert_eq!(statuses(&saved), pairs(&[("src/store", "stale")]));
     assert!(saved["sections"][0]["similarity"].as_f64().unwrap() < 0.7);
+}
+
+#[test]
+fn drift_refuses_an_explicit_directory() {
+    let fixture = Fixture::new(true);
+    let path = fixture.root.to_str().unwrap();
+    let stderr = failure(&fixture.run(&["drift", "--agents-md", path]));
+    assert!(stderr.contains(path), "{stderr}");
+    assert!(stderr.contains("expected a regular file"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn drift_refuses_an_explicit_fifo_without_blocking() {
+    use std::{io::Read, process::Stdio, sync::mpsc, thread, time::Duration};
+
+    let fixture = Fixture::new(true);
+    let fifo = fixture.root.join("pipe.md");
+    assert!(command("mkfifo").arg(&fifo).status().unwrap().success());
+    let path = fifo.to_str().unwrap();
+    let mut child = fixture
+        .scoped_command(
+            command(env!("CARGO_BIN_EXE_cidx")),
+            &["drift", "--agents-md", path],
+        )
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let (result, received) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut text = String::new();
+        let read = stderr.read_to_string(&mut text).map(|_| text);
+        result.send(read).unwrap();
+    });
+    let diagnostic = received.recv_timeout(Duration::from_secs(10));
+    if diagnostic.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().unwrap();
+    reader.join().unwrap();
+    let stderr = diagnostic.expect("drift blocked on a FIFO").unwrap();
+    assert!(!status.success());
+    assert!(stderr.contains(path), "{stderr}");
+    assert!(stderr.contains("expected a regular file"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn drift_follows_root_agents_md_only_inside_the_repository() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new(true);
+    let link = fixture.root.join("AGENTS.md");
+    let target = fixture.root.join("CLAUDE.md");
+    std::fs::write(&target, stdout(&fixture.run(&["intent"]))).unwrap();
+    symlink("CLAUDE.md", &link).unwrap();
+
+    let path = link.to_str().unwrap();
+    let explicit = json(&fixture.run(&["drift", "--json", "--agents-md", path]));
+    let default = json(&fixture.run(&["drift", "--json"]));
+    assert_eq!(default["sections"], explicit["sections"]);
+    assert_eq!(default["fresh"], 3);
+
+    std::fs::remove_file(&link).unwrap();
+    let outside = fixture._scratch.path().join("outside.md");
+    std::fs::rename(target, &outside).unwrap();
+    symlink(outside, &link).unwrap();
+    for args in [&["drift"][..], &["drift", "--agents-md", path]] {
+        let rejected = failure(&fixture.run(args));
+        assert!(rejected.contains("AGENTS.md"), "{rejected}");
+        assert!(rejected.contains("inside the repository"), "{rejected}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn new_intent_output_respects_the_child_umask() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new(true);
+    let output = fixture.root.join("AGENTS.md");
+    let mut process = command("sh");
+    process.args([
+        "-c",
+        r#"umask 027 && exec "$@""#,
+        "cidx-test",
+        env!("CARGO_BIN_EXE_cidx"),
+    ]);
+    stdout(
+        &fixture
+            .scoped_command(process, &["intent", "--out", output.to_str().unwrap()])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        output.metadata().unwrap().permissions().mode() & 0o777,
+        0o640
+    );
 }
 
 #[test]
@@ -387,6 +492,10 @@ fn rejects_bad_requests_and_snapshots_without_summaries() {
             &["intent", "--json", "--out", "x.md"],
             "cannot be used with",
         ),
+        (
+            &["drift", "--json", "--out", "x.json"],
+            "cannot be used with",
+        ),
     ] {
         let stderr = failure(&fixture.run(args));
         assert!(stderr.contains(message), "{args:?}: {stderr}");
@@ -476,17 +585,25 @@ mod mcp {
         )
         .unwrap();
         std::fs::create_dir(fixture.root.join("docs")).unwrap();
-        std::fs::write(fixture.root.join("docs/AGENTS.md"), "## src\n\nNotes.\n").unwrap();
-        std::fs::write(scratch.join("outside.md"), "## src\n\nOutside.\n").unwrap();
-        std::os::unix::fs::symlink(scratch.join("outside.md"), fixture.root.join("link.md"))
+        std::fs::write(fixture.root.join("docs/x.MD"), "## src\n\nNotes.\n").unwrap();
+        std::fs::create_dir(fixture.root.join(".git")).unwrap();
+        std::fs::write(fixture.root.join("docs/.gitignore"), "ignored.md\n").unwrap();
+        for path in [".env", ".git/config", ".git/details.md", "docs/ignored.md"] {
+            std::fs::write(fixture.root.join(path), "## private\n\nNotes.\n").unwrap();
+        }
+        #[cfg(unix)]
+        {
+            std::fs::write(scratch.join("outside.md"), "## src\n\nOutside.\n").unwrap();
+            std::os::unix::fs::symlink(scratch.join("outside.md"), fixture.root.join("link.md"))
+                .unwrap();
+            std::fs::create_dir(fixture.root.join("docs/deep")).unwrap();
+            std::fs::write(
+                fixture.root.join("docs/deep/notes.md"),
+                "## src\n\nNotes.\n",
+            )
             .unwrap();
-        std::fs::create_dir(fixture.root.join("docs/deep")).unwrap();
-        std::fs::write(
-            fixture.root.join("docs/deep/notes.md"),
-            "## src\n\nNotes.\n",
-        )
-        .unwrap();
-        std::os::unix::fs::symlink("docs", fixture.root.join("linked-docs")).unwrap();
+            std::os::unix::fs::symlink("docs", fixture.root.join("linked-docs")).unwrap();
+        }
         let mut child = McpChild(
             command(env!("CARGO_BIN_EXE_cidx"))
                 .env("CIDX_DATA_DIR", "/nonexistent/cidx-test-data")
@@ -556,10 +673,21 @@ mod mcp {
         let cli = cli_json(&fixture.run(&["drift", "--json"]));
         assert_eq!(drift["structuredContent"], cli);
         assert_eq!(drift["structuredContent"]["fresh"], 3);
-        let nested = tool("drift", json!({"agentsMdPath": "docs/AGENTS.md"}));
-        assert_eq!(nested["structuredContent"]["agents_md"], "docs/AGENTS.md");
+        let nested = tool("drift", json!({"agentsMdPath": "docs/x.MD"}));
+        assert_eq!(nested["structuredContent"]["agents_md"], "docs/x.MD");
         assert_eq!(nested["structuredContent"]["stale"], 1);
 
+        for path in [".env", ".git/config", ".git/details.md", "docs/ignored.md"] {
+            let rejected = tool("drift", json!({"agents_md_path": path}));
+            assert_eq!(rejected["isError"], true, "{path}: {rejected}");
+            assert!(
+                rejected["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(path),
+                "{rejected}"
+            );
+        }
         for (name, arguments, message) in [
             (
                 "intent",
@@ -584,16 +712,6 @@ mod mcp {
             ),
             (
                 "drift",
-                json!({"agents_md_path": "link.md"}),
-                "could not open link.md",
-            ),
-            (
-                "drift",
-                json!({"agents_md_path": "linked-docs/deep/notes.md"}),
-                "could not open linked-docs/deep/notes.md",
-            ),
-            (
-                "drift",
                 json!({"agents_md_path": "missing.md"}),
                 "missing.md not found",
             ),
@@ -609,6 +727,32 @@ mod mcp {
             assert!(text.contains(message), "{name}: {text}");
             assert!(!text.contains(scratch.to_str().unwrap()), "{text}");
         }
+        #[cfg(unix)]
+        {
+            for path in ["link.md", "linked-docs/deep/notes.md"] {
+                let rejected = tool("drift", json!({"agents_md_path": path}));
+                assert_eq!(rejected["isError"], true, "{rejected}");
+                let text = rejected["content"][0]["text"].as_str().unwrap();
+                assert!(text.contains(&format!("could not open {path}")), "{text}");
+                assert!(!text.contains(scratch.to_str().unwrap()), "{text}");
+            }
+            let root_agents = fixture.root.join("AGENTS.md");
+            std::fs::rename(&root_agents, fixture.root.join("CLAUDE.md")).unwrap();
+            std::os::unix::fs::symlink("CLAUDE.md", &root_agents).unwrap();
+            let linked = tool("drift", json!({}));
+            assert_eq!(linked["structuredContent"], cli);
+            std::fs::remove_file(&root_agents).unwrap();
+            std::os::unix::fs::symlink("docs/ignored.md", &root_agents).unwrap();
+            let rejected = tool("drift", json!({}));
+            assert_eq!(rejected["isError"], true, "{rejected}");
+            assert!(
+                rejected["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("AGENTS.md")
+            );
+        }
+
         let listed = tool(
             "searchChanged",
             json!({"changed_since": "1970-01-01", "include_summary": true, "limit": 1}),

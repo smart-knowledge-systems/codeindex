@@ -20,7 +20,7 @@ pub(crate) use graph::{EdgeCounts, StoredGraph, read_graph};
 mod summaries;
 #[cfg(any(feature = "inference", test))]
 pub(crate) use summaries::SummaryFailure;
-pub(crate) use summaries::{StoredSummaries, read_summaries};
+pub(crate) use summaries::{StoredSummaries, read_directory_summaries, read_summaries};
 
 #[cfg(any(feature = "inference", test))]
 use std::collections::HashMap;

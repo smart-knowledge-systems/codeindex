@@ -394,7 +394,7 @@ enum Command {
         #[arg(long, default_value_t = intent::DEFAULT_THRESHOLD)]
         threshold: f64,
         /// Print JSON instead of a table.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "out")]
         json: bool,
         /// Write the JSON report to this file instead of stdout.
         #[arg(long)]
@@ -454,24 +454,34 @@ fn read_agents_md(
     location: &location::Location,
     explicit: Option<&Path>,
 ) -> Result<(String, String), Box<dyn Error>> {
-    let (file, shown) = match explicit {
-        Some(path) => (
-            open_explicit_agents_md(path).map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!("could not read {}: {error}", path.display()),
-                )
-            })?,
-            path.display().to_string(),
-        ),
-        None => (
-            location
-                .root
-                .open_file(intent::AGENTS_MD)
-                .map_err(missing_agents_md)?
-                .into_std(),
-            intent::AGENTS_MD.to_owned(),
-        ),
+    let shown = explicit.map_or_else(
+        || intent::AGENTS_MD.to_owned(),
+        |path| path.display().to_string(),
+    );
+    let explicit_root_path = explicit.is_some_and(|path| {
+        path.file_name()
+            .is_some_and(|name| name == intent::AGENTS_MD)
+            && path.parent().is_some_and(|parent| {
+                let parent = if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
+                parent
+                    .canonicalize()
+                    .is_ok_and(|parent| parent == location.root.path())
+            })
+    });
+    let file = match explicit {
+        Some(path) if !explicit_root_path => open_explicit_agents_md(path).map_err(|error| {
+            io::Error::new(error.kind(), format!("could not read {shown}: {error}"))
+        })?,
+        _ => location
+            .root
+            .resolve_root_file(intent::AGENTS_MD)
+            .and_then(|path| location.root.open_file(&path))
+            .map_err(|error| root_agents_md_error(&shown, error))?
+            .into_std(),
     };
     Ok((intent::read_bounded(file)?, shown))
 }
@@ -496,12 +506,13 @@ fn open_explicit_agents_md(path: &Path) -> io::Result<std::fs::File> {
     Ok(file)
 }
 
-fn missing_agents_md(error: io::Error) -> io::Error {
-    if error.kind() == io::ErrorKind::NotFound {
-        io::Error::other("AGENTS.md not found. Generate it with cidx intent --out AGENTS.md")
+fn root_agents_md_error(path: &str, error: io::Error) -> io::Error {
+    let message = if error.kind() == io::ErrorKind::NotFound {
+        format!("{path} not found. Generate it with cidx intent --out AGENTS.md")
     } else {
-        error
-    }
+        format!("could not open {path} as a regular file inside the repository: {error}")
+    };
+    io::Error::new(error.kind(), message)
 }
 
 #[derive(Args)]
@@ -1202,8 +1213,13 @@ fn run() -> Result<(), Box<dyn Error>> {
             let stored = storage::read_summaries(location.target(), &location.key)?;
             let report = intent::intent(&stored, limit);
             if report.truncated {
+                let advice = if report.total <= intent::MAX_LIMIT {
+                    ". Raise --limit to include the rest"
+                } else {
+                    ""
+                };
                 eprintln!(
-                    "cidx: wrote {} of {} directories. Raise --limit to include the rest",
+                    "cidx: wrote {} of {} directories{advice}",
                     report.directories, report.total
                 );
             }
@@ -1227,9 +1243,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         } => {
             let threshold = intent::threshold(threshold)?;
             let location = scope.store.locate(&scope.path)?;
-            let stored = storage::read_summaries(location.target(), &location.key)?;
+            let summaries = storage::read_directory_summaries(location.target(), &location.key)?;
             let (text, shown) = read_agents_md(&location, agents_md.as_deref())?;
-            let report = intent::drift(&stored, &text, shown, threshold);
+            let report = intent::drift(&summaries, &text, shown, threshold);
             match out {
                 Some(path) => {
                     let encoded = serde_json::to_string_pretty(&report)? + "\n";
