@@ -2,7 +2,11 @@ mod chunks;
 mod commits;
 mod index_input;
 #[cfg(feature = "inference")]
+mod mcp;
+#[cfg(feature = "inference")]
 mod model;
+#[cfg(any(feature = "inference", test))]
+mod retrieval;
 mod secrets;
 mod storage;
 mod walker;
@@ -69,6 +73,50 @@ enum Command {
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=1000))]
         limit: u32,
     },
+    /// Find indexed Rust files by semantic similarity.
+    #[cfg(feature = "inference")]
+    Search {
+        query: String,
+        #[arg(long, default_value_t = retrieval::DEFAULT_LIMIT)]
+        limit: u32,
+        #[command(flatten)]
+        scope: SearchArgs,
+    },
+    /// Serve semantic search for one indexed root over MCP stdio.
+    #[cfg(feature = "inference")]
+    Mcp {
+        #[command(flatten)]
+        scope: SearchArgs,
+    },
+}
+
+#[cfg(feature = "inference")]
+#[derive(Args)]
+struct SearchArgs {
+    /// Scan root used when indexing.
+    #[arg(long, default_value = ".")]
+    path: PathBuf,
+    /// SQLite database path (default: .cidx-rust.db under the selected directory).
+    #[arg(long, conflicts_with = "postgres")]
+    db: Option<PathBuf>,
+    /// Use the local PostgreSQL socket configured in CIDX_DATABASE_URL.
+    #[arg(long)]
+    postgres: bool,
+    /// Locate the matching model in an Ollama store or Hugging Face snapshot.
+    #[arg(long)]
+    model_dir: Option<PathBuf>,
+}
+
+#[cfg(feature = "inference")]
+impl From<SearchArgs> for retrieval::SearchScope {
+    fn from(args: SearchArgs) -> Self {
+        Self {
+            path: args.path,
+            db: args.db,
+            postgres: args.postgres,
+            model_dir: args.model_dir,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -148,6 +196,20 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         Command::Commits { path, limit } => write_report(&commits::recent(&path, limit as usize)?),
         Command::Scan { path } => write_report(&walker::scan(&path)?),
+        #[cfg(feature = "inference")]
+        Command::Search {
+            query,
+            limit,
+            scope,
+        } => {
+            let request = retrieval::SearchRequest { query, limit };
+            request.validate()?;
+            let scope = retrieval::SearchScope::from(scope).resolve()?;
+            let session = retrieval::SearchSession::open(&scope)?;
+            write_report(&session.search(&scope, &request)?)
+        }
+        #[cfg(feature = "inference")]
+        Command::Mcp { scope } => mcp::serve(scope.into()),
     }
 }
 

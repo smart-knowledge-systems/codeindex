@@ -12,6 +12,8 @@ The current index command writes one complete snapshot per canonical scan root, 
 
 ## Retrieval
 
+The first semantic search pass embeds requests with gemlet's query prompt. SQLite scores stored vectors with statically linked sqlite-vec and PostgreSQL uses pgvector cosine distance. Each backend selects the best chunk per file and returns its citation with the score. The CLI and MCP stdio tool share the same query operation, model check, result limit, and JSON fields. The read runs against a single repository snapshot.
+
 Retrieve semantic and BM25 candidates at chunk level and fuse their rankings. Raise BM25 weight continuously with identifier density so a mixed query can use both channels. Use a small explicit equivalence table for natural-language expansion. Keep original terms and preserve a separate route for exact symbol matches.
 
 Fold chunks into symbols, symbols into files, and files into directories. Use the strongest child as the initial aggregation rule so large symbols and files gain no advantage from extra chunks. Apply bounded summary and commit signals, and use the strongest chunk's source span as the first citation. Evaluate provenance-weighted HITS on import and call edges as an additional signal. Limit the influence of hubs so ubiquitous utility code cannot overwhelm query relevance. Expose ranking components for debugging and ablation.
