@@ -221,9 +221,7 @@ fn require_snapshot(
     lexical: bool,
 ) -> Result<(), Box<dyn Error>> {
     let dimensions = identity.validate(&[])?;
-    identity
-        .require_match(stored, dimensions)
-        .map_err(|_| SearchFailure::ModelMismatch)?;
+    identity.require_match(stored, dimensions)?;
     if !lexical {
         return Err(SearchFailure::ReindexRequired.into());
     }
@@ -579,7 +577,10 @@ mod tests {
     use super::*;
     use crate::{
         retrieval::{SearchOptions, SearchReport, run_query},
-        storage::{IndexedEmbedding, init_postgres, init_sqlite, write_postgres, write_sqlite},
+        storage::{
+            IndexedEmbedding, ModelPolicy, check_sqlite_model, init_postgres, init_sqlite,
+            write_postgres, write_sqlite,
+        },
     };
 
     const ROOT: &str = "/fixture";
@@ -590,6 +591,7 @@ mod tests {
             backend: "fixture".into(),
             fingerprint: fingerprint.into(),
             dimensions: 2,
+            source: "fixture".into(),
         }
     }
 
@@ -763,17 +765,56 @@ mod tests {
             failure(sqlite_search(&path, &model, "rank", &options)),
             SearchFailure::MissingSnapshot
         ));
-        write_sqlite(&path, ROOT, &model, &snapshot(), || Ok(())).unwrap();
+        write_sqlite(
+            &path,
+            ROOT,
+            &model,
+            ModelPolicy::RequireMatch,
+            &snapshot(),
+            || Ok(()),
+        )
+        .unwrap();
         let other = chunk("src/zzz.rs", 0, (1, 1), Some("rank"), "rank", [1.0, 0.0]);
-        write_sqlite(&path, "/other", &model, &[other], || Ok(())).unwrap();
+        write_sqlite(
+            &path,
+            "/other",
+            &model,
+            ModelPolicy::RequireMatch,
+            &[other],
+            || Ok(()),
+        )
+        .unwrap();
         check_ranking(|query, options| sqlite_search(&path, &model, query, options));
 
-        write_sqlite(&path, ROOT, &model, &snapshot()[2..3], || Ok(())).unwrap();
+        write_sqlite(
+            &path,
+            ROOT,
+            &model,
+            ModelPolicy::RequireMatch,
+            &snapshot()[2..3],
+            || Ok(()),
+        )
+        .unwrap();
         let replaced = sqlite_search(&path, &model, "search_sqlite", &options).unwrap();
         assert_eq!(paths(&replaced), ["src/rank.rs"]);
+        let replacement = identity("two");
         assert!(matches!(
-            failure(sqlite_search(&path, &identity("two"), "rank", &options)),
-            SearchFailure::ModelMismatch
+            failure(sqlite_search(&path, &replacement, "rank", &options)),
+            SearchFailure::ModelMismatch(_)
+        ));
+        write_sqlite(
+            &path,
+            ROOT,
+            &replacement,
+            ModelPolicy::Replace,
+            &snapshot(),
+            || Ok(()),
+        )
+        .unwrap();
+        check_ranking(|query, options| sqlite_search(&path, &replacement, query, options));
+        assert!(matches!(
+            failure(sqlite_search(&path, &model, "rank", &options)),
+            SearchFailure::ModelMismatch(_)
         ));
     }
 
@@ -807,6 +848,10 @@ mod tests {
         drop(connection);
         let model = identity("one");
         let options = SearchOptions::default();
+        check_sqlite_model(&path, ROOT, &model, ModelPolicy::RequireMatch).unwrap();
+        assert!(
+            check_sqlite_model(&path, ROOT, &identity("two"), ModelPolicy::RequireMatch).is_err()
+        );
         assert!(matches!(
             failure(sqlite_search(&path, &model, "a", &options)),
             SearchFailure::ReindexRequired
@@ -816,7 +861,15 @@ mod tests {
             failure(sqlite_search(&path, &model, "a", &options)),
             SearchFailure::ReindexRequired
         ));
-        write_sqlite(&path, ROOT, &model, &snapshot(), || Ok(())).unwrap();
+        write_sqlite(
+            &path,
+            ROOT,
+            &model,
+            ModelPolicy::RequireMatch,
+            &snapshot(),
+            || Ok(()),
+        )
+        .unwrap();
         assert_eq!(
             sqlite_search(&path, &model, "search_sqlite", &options)
                 .unwrap()
@@ -877,9 +930,56 @@ mod tests {
             failure(search("a", &SearchOptions::default())),
             SearchFailure::ReindexRequired
         ));
-        write_postgres(&connection, ROOT, &model, &snapshot(), || Ok(())).unwrap();
+        write_postgres(
+            &connection,
+            ROOT,
+            &model,
+            ModelPolicy::RequireMatch,
+            &snapshot(),
+            || Ok(()),
+        )
+        .unwrap();
         let other = chunk("src/zzz.rs", 0, (1, 1), Some("rank"), "rank", [1.0, 0.0]);
-        write_postgres(&connection, "/other", &model, &[other], || Ok(())).unwrap();
+        write_postgres(
+            &connection,
+            "/other",
+            &model,
+            ModelPolicy::RequireMatch,
+            &[other],
+            || Ok(()),
+        )
+        .unwrap();
         check_ranking(search);
+        let replacement = identity("two");
+        assert!(
+            write_postgres(
+                &connection,
+                ROOT,
+                &replacement,
+                ModelPolicy::RequireMatch,
+                &[],
+                || Ok(())
+            )
+            .is_err()
+        );
+        write_postgres(
+            &connection,
+            ROOT,
+            &replacement,
+            ModelPolicy::Replace,
+            &snapshot(),
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(matches!(
+            failure(search("rank", &SearchOptions::default())),
+            SearchFailure::ModelMismatch(_)
+        ));
+        check_ranking(|query, options| {
+            let filter = options.validate()?;
+            read_postgres(&connection, ROOT, &replacement, |reader| {
+                run_query(reader, query, &QUERY, options, &filter)
+            })
+        });
     }
 }

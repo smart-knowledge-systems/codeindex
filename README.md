@@ -12,7 +12,31 @@ The first window of a declaration or section uses its name as `document_title` w
 
 Byte ranges are zero-based with exclusive ends. Line ranges are one-based and inclusive. `declaration_start_byte` groups windows from the same declaration or section and is omitted for text chunks. Nested code declarations can overlap. For example, a Rust `impl` block or `mod` item is one declaration and each function, `const`, or `static` inside it is another. Markdown sections stop before their first child section and report a `heading_level` from 1 to 6. The report's `has_syntax_errors` and each structured window's `declaration_has_syntax_errors` identify parser recovery. A budget too small for a source character and its document prompt fails the command.
 
-Gemlet finds the tokenizer in the local Ollama or Hugging Face model cache. Use `--model-dir <path>` to choose a store or snapshot, or `--tokenizer <path>` to supply only the tokenizer JSON. The command does not load inference weights or require MLX.
+Gemlet uses the tokenizer from the verified cidx cache or a local Ollama or Hugging Face cache. Use `--model-dir <path>` to choose a store or snapshot, or `--tokenizer <path>` to supply only the tokenizer JSON. The command does not load inference weights or require MLX.
+
+## Model cache
+
+```sh
+cidx model fetch [--name NAME] [--version VERSION] [--base-url URL] [--max-bytes BYTES]
+cidx model status
+cidx model verify
+```
+
+`fetch` defaults to `embeddinggemma-2/1` and requests `https://cdn.fugl.dev/models/<name>/<version>/manifest.json`. Set `--base-url` or `CIDX_MODEL_BASE_URL` to the URL prefix before `<name>/<version>`. The flag takes precedence. Use HTTPS or an HTTP loopback address for a local fixture. Weights are pending publication and the default CDN hostname is not live yet.
+
+Fetch trusts whatever manifest the configured host serves. TLS protects the transfer, and the size and SHA-256 checks make the cache match that manifest. Nothing signs the manifest, so these checks provide integrity, not proof of who published the model. Set `--base-url` only to a host you trust. HTTPS certificates are checked against the Mozilla roots bundled with cidx, and the operating system trust store, including locally installed or enterprise certificate authorities, is not consulted. Redirects are refused. HTTPS fetches use the first valid proxy URL in `ALL_PROXY`, `HTTPS_PROXY`, or `HTTP_PROXY`, each read in upper and then lower case, and skip hosts listed in `NO_PROXY`. Loopback HTTP fetches ignore proxy variables.
+
+The manifest is a JSON object with a nonempty `files` array. Each entry gives the file's slash-separated relative `path`, byte `size`, and 64-character hexadecimal `sha256`. This manifest describes one empty file.
+
+```json
+{"files":[{"path":"example.bin","size":0,"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}]}
+```
+
+Serve files relative to the manifest, using an Ollama store or Hugging Face snapshot layout that Gemlet can load. The manifest is limited to 1 MiB and each path to 1024 bytes. Its files may total at most 32 GiB. Set `--max-bytes` or `CIDX_MODEL_MAX_BYTES` to change that limit, and the flag takes precedence. Fetch refuses to start when the cache's file system has less free space than the manifest total, or when the platform cannot report free space. Path components use ASCII letters, digits, periods, underscores, or hyphens and cannot be `.` or `..`. Names and versions begin with a lowercase ASCII letter or digit and use the same character set in lowercase. The root names `manifest.json` and `.verified` are reserved in any letter case, and two paths or parent directories cannot differ only in letter case.
+
+Verified versions are cached under `<data-dir>/models/<name>/<version>`. The data directory defaults to `$XDG_DATA_HOME/cidx` or `~/.local/share/cidx` on Linux and `~/Library/Application Support/cidx` on macOS. Set `CIDX_DATA_DIR` to override it. `status` and `verify` report each cached version's path and integrity as JSON. `verify` also exits unsuccessfully if any cached version fails its checks or no version is cached. Every entry in a version directory must be listed in its manifest, so an extra file such as a Finder `.DS_Store` fails verification. Remove the directory of a corrupt version reported by `status` and run `fetch` again to recover it. `status` also lists `.fetch-*` staging directories with `"staging": true`. One left by a killed fetch can be removed once all fetches have stopped. `verify` does not count staging directories as failures.
+
+Without `--model-dir`, chunking, indexing, and CLI and MCP search use the verified default cidx model when present and look in Ollama or Hugging Face caches when absent. Fetching the default model therefore changes the model these commands load. An index built with an Ollama or Hugging Face model refuses the cached model, and the error names the model source that was loaded. Pass that index's model to `--model-dir`, in the MCP server's launch arguments for MCP, or run `cidx index --replace-model` to rebuild the index with the cached model. Chunking checks the SHA-256 of the tokenizer it loads against the verified manifest. Indexing and search trust a verified file when its size and modification time match the values recorded at fetch, and hash any file that differs. When that hash passes, they record the file's new modification time in the marker so later loads skip it, and they warn and still load if the marker cannot be rewritten. This load-time check detects missing and unlisted entries, size changes, and content changes that also change the modification time. It does not detect a same-size change that keeps the recorded modification time, such as bit rot, a restore or copy that preserves modification times, or a file replaced and then reset with `touch -r`. `cidx model verify` hashes every file. Run it after restoring or copying the cache and periodically. When a load-time check detects a problem, the command stops instead of loading the model. If the default version cannot be located or opened, for example when the home directory is unknown, access is denied, or the version entry is not a directory, the commands warn on stderr and fall back to discovery. An unopened cache selects no model, and the index's model check still rejects a discovered model that differs. A cache that opens but fails verification has selected a model whose files are wrong, so loading stops instead of switching models. Pass the path from `model fetch` to `--model-dir` to select another compatible version.
 
 ## Repository scan
 
@@ -48,11 +72,12 @@ On Apple Silicon, build with `mlx` to embed sources with the full EmbeddingGemma
 cargo run --locked --features mlx -- index .
 cargo run --locked --features mlx -- index . --db /path/to/cidx-rust.db
 cargo run --locked --features mlx -- index . --postgres
+cargo run --locked --features mlx -- index . --replace-model
 ```
 
 The `inference` feature without `mlx` selects gemlet's Candle backend. Run `index` from a Git repository or point it at a directory inside one. SQLite defaults to `.cidx-rust.db` under the selected directory. The command writes 768-dimensional embeddings for eligible file chunks and up to 20 recent redacted commit subjects. Empty subjects and subjects exceeding the model's token limit are skipped. The JSON report includes the counts, backend, model fingerprint, and vector dimensions. Eligible files without a grammar are embedded in full up to the 512 KiB file limit, which can cost more than the legacy indexer’s default first 50 lines.
 
-Indexing pins the selected directory and checks its identity before writing. It stages all vectors in memory before replacing that directory's snapshot in a single transaction. Each 768-element vector takes 3 KiB before row metadata. Embedding and database failures preserve any previous snapshot. The index identifies the snapshot by the canonical directory path and refuses replacement across different backend, device, model fingerprint, or vector dimensions. Use a separate index when changing models or devices. Put the database outside the checkout with `--db`, or exclude `.cidx-rust.db` and its `.cidx-rust.db-*` sidecars from Git.
+Indexing pins the selected directory and checks its identity before writing. It stages all vectors in memory before replacing that directory's snapshot in a single transaction. Each 768-element vector takes 3 KiB before row metadata. Embedding and database failures preserve any previous snapshot. The index identifies the snapshot by the canonical directory path and refuses replacement across different backend, device, model fingerprint, or vector dimensions. Indexing reads the stored identity before embedding, so a mismatch fails before any source is embedded. Pass `--replace-model` to replace that directory's stored model identity and its whole snapshot in the same transaction as the new vectors. Other directories in the same index keep their snapshots. Use a separate index to keep the old model's snapshot. Put the database outside the checkout with `--db`, or exclude `.cidx-rust.db` and its `.cidx-rust.db-*` sidecars from Git.
 
 ## Index database
 

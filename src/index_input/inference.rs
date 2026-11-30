@@ -6,10 +6,11 @@ use serde::Serialize;
 use crate::{
     chunks, commits,
     model::{self, BATCH_SIZE, embed},
-    storage::{self, IndexedEmbedding},
+    storage::{self, IndexedEmbedding, ModelPolicy},
     walker,
 };
 
+#[derive(Clone, Copy)]
 pub(crate) enum IndexTarget<'a> {
     Sqlite(&'a Path),
     Postgres(&'a str),
@@ -31,12 +32,19 @@ pub(crate) fn persist(
     model_dir: Option<&Path>,
     max_tokens: usize,
     target: IndexTarget<'_>,
+    policy: ModelPolicy,
 ) -> Result<IndexReport, Box<dyn Error>> {
     let key = root
         .path()
         .to_str()
         .ok_or_else(|| io::Error::other("the repository root must be valid UTF-8"))?;
     let (model, identity) = model::load(model_dir)?;
+    match target {
+        IndexTarget::Sqlite(path) => storage::check_sqlite_model(path, key, &identity, policy)?,
+        IndexTarget::Postgres(connection) => {
+            storage::check_postgres_model(connection, key, &identity, policy)?
+        }
+    }
 
     let mut rows = Vec::new();
     let sources = root.visit(|path, source| {
@@ -115,10 +123,10 @@ pub(crate) fn persist(
     let validate_root = || root.ensure_current();
     match target {
         IndexTarget::Sqlite(path) => {
-            storage::write_sqlite(path, key, &identity, &rows, validate_root)?
+            storage::write_sqlite(path, key, &identity, policy, &rows, validate_root)?
         }
         IndexTarget::Postgres(connection) => {
-            storage::write_postgres(connection, key, &identity, &rows, validate_root)?
+            storage::write_postgres(connection, key, &identity, policy, &rows, validate_root)?
         }
     }
     Ok(IndexReport {
