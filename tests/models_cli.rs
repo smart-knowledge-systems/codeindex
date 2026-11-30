@@ -175,9 +175,32 @@ fn fetch_verify_and_use_the_default_model_cache() {
     let verify = model(&data, "verify");
     assert!(!verify.status.success());
     assert_eq!(report(&verify)[0]["verified"], false);
-    let chunks = chunks();
-    assert!(!chunks.status.success());
-    assert!(String::from_utf8_lossy(&chunks.stderr).contains("cached model"));
+    assert!(
+        chunks().status.success(),
+        "chunking reads only the tokenizer"
+    );
+
+    fs::write(
+        version_path(&data).join("tokenizer.json"),
+        [TOKENIZER, b"\n"].concat(),
+    )
+    .unwrap();
+    let chunks_output = chunks();
+    assert!(!chunks_output.status.success());
+    let stderr = String::from_utf8_lossy(&chunks_output.stderr);
+    assert!(stderr.contains("run cidx model fetch"), "{stderr}");
+
+    let explicit = data.path().join("explicit");
+    fs::create_dir(&explicit).unwrap();
+    fs::write(explicit.join("tokenizer.json"), TOKENIZER).unwrap();
+    let bypass = cidx(&data)
+        .arg("chunks")
+        .arg(&source)
+        .arg("--model-dir")
+        .arg(&explicit)
+        .output()
+        .unwrap();
+    assert!(bypass.status.success(), "{bypass:?}");
 }
 
 #[test]

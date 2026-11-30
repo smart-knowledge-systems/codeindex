@@ -163,11 +163,17 @@ impl TokenizerOptions {
         }
         let cached = match self.model_dir {
             Some(_) => None,
-            None => models::default_model_dir()?,
+            None => models::CachedModel::find(),
         };
-        Ok(FullTokenizer::load(
-            self.model_dir.as_deref().or(cached.as_deref()),
-        )?)
+        let tokenizer = FullTokenizer::load(
+            self.model_dir
+                .as_deref()
+                .or(cached.as_ref().map(models::CachedModel::path)),
+        )?;
+        if let Some(cached) = &cached {
+            cached.verify_tokenizer(tokenizer.fingerprint())?;
+        }
+        Ok(tokenizer)
     }
 }
 

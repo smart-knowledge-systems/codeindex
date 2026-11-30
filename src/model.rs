@@ -2,7 +2,7 @@ use std::{error::Error, io, path::Path};
 
 use gemlet::{BatchOptions, FullBackend, FullEmbedder, FullOptions, Input};
 
-use crate::storage::IndexIdentity;
+use crate::{models::CachedModel, storage::IndexIdentity};
 
 pub(crate) const BATCH_SIZE: usize = 4;
 const DIMENSIONS: usize = 768;
@@ -12,10 +12,13 @@ pub(crate) fn load(
 ) -> Result<(FullEmbedder, IndexIdentity), Box<dyn Error>> {
     let cached = match model_dir {
         Some(_) => None,
-        None => crate::models::default_model_dir()?,
+        None => CachedModel::find(),
     };
+    if let Some(cached) = &cached {
+        cached.verify_files()?;
+    }
     let options = FullOptions {
-        model_dir: model_dir.or(cached.as_deref()),
+        model_dir: model_dir.or(cached.as_ref().map(CachedModel::path)),
         ..FullOptions::default()
     };
     let device = device_identity(options.backend)?;

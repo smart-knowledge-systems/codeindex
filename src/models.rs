@@ -4,7 +4,7 @@ use std::{
     io::{self, Read, Write},
     net::IpAddr,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
@@ -26,18 +26,31 @@ const DEFAULT_BASE_URL: &str = "https://cdn.fugl.dev/models";
 const MANIFEST_FILE: &str = "manifest.json";
 const VERIFIED_MARKER: &str = ".verified";
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+/// The marker adds a modification time to each manifest entry.
+const MAX_MARKER_BYTES: u64 = 2 * MAX_MANIFEST_BYTES;
 const STAGING_PREFIX: &str = ".fetch-";
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Manifest {
     files: Vec<ModelFile>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct ModelFile {
     path: String,
     size: u64,
     sha256: String,
+    /// Recorded locally when the file was verified. Fetch replaces any remote value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    modified_ns: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Check {
+    /// Hash every listed file.
+    Full,
+    /// Hash only files whose size or modification time differs from the marker.
+    Recorded,
 }
 
 #[derive(Serialize)]
@@ -85,7 +98,7 @@ impl Cache {
         let model_path = self.data_dir.join("models").join(name);
         let path = model_path.join(version);
         if let Some(existing) = open_optional_dir(&model, version)? {
-            verify_dir(&existing)?;
+            verify_dir(&existing, Check::Full)?;
             return Ok(model_status(name, Some(version), path, Ok(())));
         }
 
@@ -95,35 +108,36 @@ impl Cache {
             .get(MANIFEST_FILE)?
             .take(MAX_MANIFEST_BYTES + 1)
             .read_to_end(&mut manifest_bytes)?;
-        let manifest = Manifest::parse(&manifest_bytes)?;
+        let mut manifest = Manifest::parse(&manifest_bytes, MAX_MANIFEST_BYTES)?;
 
         let stage = Builder::new()
             .prefix(STAGING_PREFIX)
             .tempdir_in(&model_path)?;
-        for file in &manifest.files {
+        for file in &mut manifest.files {
             let destination = stage.path().join(&file.path);
             let parent = destination.parent().expect("file path has a parent");
             fs::create_dir_all(parent)?;
             let mut temp = NamedTempFile::new_in(parent)?;
             file.check(remote.get(&file.path)?, temp.as_file_mut())?;
             temp.as_file().sync_all()?;
+            file.modified_ns = modified_ns(temp.as_file().metadata()?.modified());
             temp.persist(destination).map_err(|err| err.error)?;
         }
 
         let mut marker = fs::File::create_new(stage.path().join(VERIFIED_MARKER))?;
-        marker.write_all(&manifest_bytes)?;
+        marker.write_all(&serde_json::to_vec(&manifest)?)?;
         marker.sync_all()?;
         let stage_name = stage
             .path()
             .file_name()
             .expect("staging directory has a name");
-        verify_dir(&model.open_dir_nofollow(stage_name)?)?;
+        verify_dir(&model.open_dir_nofollow(stage_name)?, Check::Full)?;
         // Publish the complete tree in one rename. A concurrent winner is verified below.
         if let Err(err) = model.rename(stage_name, &model, version) {
             let Some(existing) = open_optional_dir(&model, version)? else {
                 return Err(err);
             };
-            verify_dir(&existing)?;
+            verify_dir(&existing, Check::Full)?;
         }
         Ok(model_status(name, Some(version), path, Ok(())))
     }
@@ -148,7 +162,7 @@ impl Cache {
             for version in versions {
                 let result = model
                     .open_dir_nofollow(&version)
-                    .and_then(|dir| verify_dir(&dir));
+                    .and_then(|dir| verify_dir(&dir, Check::Full));
                 let path = model_path.join(&version);
                 reports.push(model_status(&name, Some(&version), path, result));
             }
@@ -193,16 +207,49 @@ impl Cache {
     }
 }
 
-pub(crate) fn default_model_dir() -> io::Result<Option<PathBuf>> {
-    let Some((path, version)) = locate_default() else {
-        return Ok(None);
-    };
-    verify_dir(&version).map_err(|err| {
+/// The default model in the cidx cache, located but not yet verified.
+pub(crate) struct CachedModel {
+    path: PathBuf,
+    dir: Dir,
+}
+
+impl CachedModel {
+    pub(crate) fn find() -> Option<Self> {
+        locate_default().map(|(path, dir)| Self { path, dir })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Checks the bytes gemlet loaded, identified by their SHA-256, against the marker.
+    pub(crate) fn verify_tokenizer(&self, sha256: &str) -> io::Result<()> {
+        read_marker(&self.dir)
+            .and_then(|manifest| {
+                if manifest
+                    .files
+                    .iter()
+                    .any(|file| file.sha256.eq_ignore_ascii_case(sha256))
+                {
+                    Ok(())
+                } else {
+                    Err(invalid("the loaded tokenizer is not a verified file"))
+                }
+            })
+            .map_err(|err| self.failure(err))
+    }
+
+    #[cfg(feature = "inference")]
+    pub(crate) fn verify_files(&self) -> io::Result<()> {
+        verify_dir(&self.dir, Check::Recorded).map_err(|err| self.failure(err))
+    }
+
+    fn failure(&self, err: io::Error) -> io::Error {
         invalid(format!(
-            "cached model {DEFAULT_NAME}/{DEFAULT_VERSION} failed verification: {err}"
+            "cached model {DEFAULT_NAME}/{DEFAULT_VERSION} failed verification: {err}. Remove {} and run cidx model fetch",
+            self.path.display()
         ))
-    })?;
-    Ok(Some(path))
+    }
 }
 
 /// An unusable data directory means there is no cache to trust, so discovery proceeds.
@@ -287,6 +334,11 @@ fn open_or_create_dir(dir: &Dir, name: &str) -> io::Result<Dir> {
     dir.open_dir_nofollow(name)
 }
 
+fn modified_ns(modified: io::Result<SystemTime>) -> Option<u64> {
+    let elapsed = modified.ok()?.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    elapsed.as_nanos().try_into().ok()
+}
+
 fn open_regular(dir: &Dir, path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
@@ -320,9 +372,9 @@ fn model_status(
 }
 
 impl Manifest {
-    fn parse(bytes: &[u8]) -> io::Result<Self> {
-        if bytes.len() as u64 > MAX_MANIFEST_BYTES {
-            return Err(invalid("model manifest exceeds 1 MiB"));
+    fn parse(bytes: &[u8], limit: u64) -> io::Result<Self> {
+        if bytes.len() as u64 > limit {
+            return Err(invalid(format!("model manifest exceeds {limit} bytes")));
         }
         let manifest: Self = serde_json::from_slice(bytes)?;
         if manifest.files.is_empty() {
@@ -364,6 +416,12 @@ impl Manifest {
 }
 
 impl ModelFile {
+    fn matches_recorded(&self, metadata: &cap_std::fs::Metadata) -> bool {
+        self.modified_ns.is_some()
+            && metadata.len() == self.size
+            && modified_ns(metadata.modified().map(|time| time.into_std())) == self.modified_ns
+    }
+
     fn check(&self, mut reader: impl Read, mut output: impl Write) -> io::Result<()> {
         let mut digest = Sha256::new();
         let mut remaining = self.size;
@@ -400,15 +458,19 @@ impl ModelFile {
     }
 }
 
-fn verify_dir(root: &Dir) -> io::Result<()> {
+fn read_marker(root: &Dir) -> io::Result<Manifest> {
     let mut bytes = Vec::new();
     open_regular(root, Path::new(VERIFIED_MARKER))
         .map_err(|err| {
             io::Error::new(err.kind(), format!("could not open verified marker: {err}"))
         })?
-        .take(MAX_MANIFEST_BYTES + 1)
+        .take(MAX_MARKER_BYTES + 1)
         .read_to_end(&mut bytes)?;
-    let manifest = Manifest::parse(&bytes)?;
+    Manifest::parse(&bytes, MAX_MARKER_BYTES)
+}
+
+fn verify_dir(root: &Dir, mode: Check) -> io::Result<()> {
+    let manifest = read_marker(root)?;
     let mut files = BTreeMap::new();
     let mut directories = BTreeSet::new();
     for file in &manifest.files {
@@ -432,7 +494,11 @@ fn verify_dir(root: &Dir) -> io::Result<()> {
             if directories.remove(path.as_path()) {
                 pending.push((path, dir.open_dir_nofollow(name)?));
             } else if let Some(file) = files.remove(path.as_path()) {
-                file.check(open_regular(&dir, Path::new(&name))?, io::sink())?;
+                let opened = open_regular(&dir, Path::new(&name))?;
+                if mode == Check::Recorded && file.matches_recorded(&opened.metadata()?) {
+                    continue;
+                }
+                file.check(opened, io::sink())?;
             } else {
                 return Err(invalid("cached model contains an unlisted entry"));
             }
@@ -517,5 +583,56 @@ impl Remote {
             )));
         }
         Ok(response.into_body().into_reader())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    const WEIGHTS: &[u8] = b"synthetic weights";
+
+    fn record(root: &Path, files: &[(&str, &[u8])]) -> Dir {
+        let manifest = Manifest {
+            files: files
+                .iter()
+                .map(|(path, bytes)| {
+                    fs::write(root.join(path), bytes).unwrap();
+                    ModelFile {
+                        path: (*path).to_owned(),
+                        size: bytes.len() as u64,
+                        sha256: format!("{:x}", Sha256::digest(bytes)),
+                        modified_ns: modified_ns(fs::metadata(root.join(path)).unwrap().modified()),
+                    }
+                })
+                .collect(),
+        };
+        fs::write(
+            root.join(VERIFIED_MARKER),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        Dir::open_ambient_dir(root, ambient_authority()).unwrap()
+    }
+
+    #[test]
+    fn recorded_check_rehashes_a_file_whose_time_changed() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = record(scratch.path(), &[("weights", WEIGHTS)]);
+        verify_dir(&dir, Check::Recorded).unwrap();
+
+        let weights = scratch.path().join("weights");
+        let recorded = fs::metadata(&weights).unwrap().modified().unwrap();
+        fs::write(&weights, b"synthetic weightz").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&weights)
+            .unwrap()
+            .set_modified(recorded + Duration::from_secs(1))
+            .unwrap();
+        let err = verify_dir(&dir, Check::Recorded).unwrap_err();
+        assert!(err.to_string().contains("SHA-256 mismatch"), "{err}");
     }
 }
