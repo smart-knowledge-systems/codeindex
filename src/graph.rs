@@ -1,9 +1,11 @@
 //! Import, call and inheritance edges between repository files.
 
+mod rank;
 mod resolve;
 
 use serde::Serialize;
 
+pub(crate) use rank::rank_files;
 pub(crate) use resolve::{Declarations, resolve};
 
 /// Most references kept per file, so one generated file cannot dominate the edge table.
