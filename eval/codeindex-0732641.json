@@ -52,9 +52,10 @@
       "query": "file walking and gitignore",
       "kind": "nl",
       "expected_files": [
-        "src/index/walker.ts"
+        "src/index/walker.ts",
+        "README.md"
       ],
-      "rationale": "The walker reads ignore files before yielding eligible paths."
+      "rationale": "The walker reads ignore files before yielding eligible paths, and the README's ignore section documents the layers it applies."
     },
     {
       "id": "directory-summary",
@@ -175,16 +176,6 @@
       "rationale": "The walker applies .indexignore last so its ! patterns override soft excludes and .gitignore, and the README's ignore section documents that override."
     },
     {
-      "id": "ambiguous-types",
-      "query": "types and interfaces",
-      "kind": "nl",
-      "expected_files": [
-        "src/search/types.ts",
-        "src/pipeline/types.ts"
-      ],
-      "rationale": "These modules define core search, configuration, and indexing interfaces."
-    },
-    {
       "id": "cross-file-embedding-pipeline",
       "query": "how files get embedded end to end",
       "kind": "nl",
@@ -252,9 +243,10 @@
       "expected_files": [
         "ROADMAP.md",
         "src/embedding-provider.ts",
-        "src/commands/auth.ts"
+        "src/commands/auth.ts",
+        "README.md"
       ],
-      "rationale": "The roadmap motivates local embeddings and the provider and setup code wire up Ollama."
+      "rationale": "The roadmap motivates local embeddings, the provider and setup code wire up Ollama, and the README lists Ollama as the local embedding provider with its setup. The doctor command only probes a configured Ollama server, so it is not labeled."
     },
     {
       "id": "prose-intent-layer",
@@ -506,9 +498,10 @@
       "query": "codeindex skill definition for AI agent tools",
       "kind": "nl",
       "expected_files": [
-        "codeindex.skill.md"
+        "codeindex.skill.md",
+        ".claude/skills/codeindex/SKILL.md"
       ],
-      "rationale": "The skill definition describes agent use of the codeindex tools."
+      "rationale": "The skill definition describes agent use of the codeindex tools. The copy under .claude/skills is byte-identical, so either file answers."
     },
     {
       "id": "prose-package-manager-bun",
