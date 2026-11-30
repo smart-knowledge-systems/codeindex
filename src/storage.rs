@@ -699,27 +699,39 @@ pub(super) fn check_postgres_model(
     Ok(())
 }
 
+/// The repository row fields a write checks before changing a snapshot.
+#[cfg(any(feature = "inference", test))]
+struct StoredRow<'a> {
+    identity: (&'a str, &'a str, i32),
+    lexical: bool,
+    covered: bool,
+    generation: i64,
+}
+
 /// Checks the stored repository row a write may change, after any identity upsert.
 #[cfg(any(feature = "inference", test))]
 fn require_writable(
     identity: &IndexIdentity,
     dimensions: i32,
     write: &WriteSet,
-    stored: Option<((&str, &str, i32), bool, bool, i64)>,
+    stored: Option<StoredRow<'_>>,
 ) -> Result<(), Box<dyn Error>> {
     use crate::retrieval::SearchFailure;
 
-    let Some((stored, lexical, covered, generation)) = stored else {
+    let Some(stored) = stored else {
         return Err(SearchFailure::MissingSnapshot.into());
     };
-    identity.require_match(stored, dimensions)?;
-    if !write.full && !lexical {
+    identity.require_match(stored.identity, dimensions)?;
+    if !write.full && !stored.lexical {
         return Err(SearchFailure::ReindexRequired.into());
     }
-    if !write.full && !covered {
+    if !write.full && !stored.covered {
         return Err(SearchFailure::CoverageRequired.into());
     }
-    if write.base_generation.is_some_and(|base| base != generation) {
+    if write
+        .base_generation
+        .is_some_and(|base| base != stored.generation)
+    {
         return Err(SearchFailure::SnapshotChanged.into());
     }
     Ok(())
@@ -773,13 +785,11 @@ pub(super) fn write_sqlite(
         dimensions,
         write,
         stored.as_ref().map(
-            |(backend, fingerprint, width, lexical, covered, generation)| {
-                (
-                    (backend.as_str(), fingerprint.as_str(), *width),
-                    *lexical,
-                    *covered,
-                    *generation,
-                )
+            |(backend, fingerprint, width, lexical, covered, generation)| StoredRow {
+                identity: (backend.as_str(), fingerprint.as_str(), *width),
+                lexical: *lexical,
+                covered: *covered,
+                generation: *generation,
             },
         ),
     )?;
@@ -942,12 +952,12 @@ pub(super) fn write_postgres(
     let stored = stored
         .as_ref()
         .map(|row| -> Result<_, postgres::Error> {
-            Ok((
-                (row.try_get(0)?, row.try_get(1)?, row.try_get(2)?),
-                row.try_get(3)?,
-                row.try_get(4)?,
-                row.try_get(5)?,
-            ))
+            Ok(StoredRow {
+                identity: (row.try_get(0)?, row.try_get(1)?, row.try_get(2)?),
+                lexical: row.try_get(3)?,
+                covered: row.try_get(4)?,
+                generation: row.try_get(5)?,
+            })
         })
         .transpose()?;
     require_writable(identity, dimensions, write, stored)?;
