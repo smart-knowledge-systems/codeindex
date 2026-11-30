@@ -448,9 +448,10 @@ fn open_optional_dir(dir: &Dir, path: &str) -> io::Result<Option<Dir>> {
     }
 }
 
+/// Syncs the parent after creating the entry so a crash cannot drop it after the fetch publishes.
 fn open_or_create_dir(dir: &Dir, name: &str) -> io::Result<Dir> {
     match dir.create_dir(name) {
-        Ok(()) => {}
+        Ok(()) => sync_dir_handle(dir)?,
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
         Err(err) => return Err(err),
     }
@@ -720,12 +721,12 @@ fn replace_marker(root: &Dir, manifest: &Manifest) -> io::Result<()> {
     result
 }
 
-#[cfg(all(unix, any(feature = "inference", test)))]
+#[cfg(unix)]
 fn sync_dir_handle(dir: &Dir) -> io::Result<()> {
     dir.try_clone()?.into_std_file().sync_all()
 }
 
-#[cfg(all(not(unix), any(feature = "inference", test)))]
+#[cfg(not(unix))]
 fn sync_dir_handle(_: &Dir) -> io::Result<()> {
     Ok(())
 }
