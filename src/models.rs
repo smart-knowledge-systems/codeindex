@@ -522,9 +522,16 @@ impl ModelFile {
             let limit = buf
                 .len()
                 .min(remaining.saturating_add(1).try_into().unwrap_or(usize::MAX));
-            let count = reader.read(&mut buf[..limit]).map_err(|err| {
-                io::Error::new(err.kind(), format!("could not read {}: {err}", self.path))
-            })?;
+            let count = match reader.read(&mut buf[..limit]) {
+                Ok(count) => count,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    return Err(io::Error::new(
+                        err.kind(),
+                        format!("could not read {}: {err}", self.path),
+                    ));
+                }
+            };
             if count == 0 {
                 break;
             }
@@ -702,6 +709,37 @@ mod tests {
         )
         .unwrap();
         Dir::open_ambient_dir(root, ambient_authority()).unwrap()
+    }
+
+    struct InterruptedOnce<'a> {
+        interrupted: bool,
+        bytes: &'a [u8],
+    }
+
+    impl Read for InterruptedOnce<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if !std::mem::replace(&mut self.interrupted, true) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            self.bytes.read(buf)
+        }
+    }
+
+    #[test]
+    fn check_retries_an_interrupted_read() {
+        let file = ModelFile {
+            path: "weights".into(),
+            size: WEIGHTS.len() as u64,
+            sha256: format!("{:x}", Sha256::digest(WEIGHTS)),
+            modified_ns: None,
+        };
+        let reader = InterruptedOnce {
+            interrupted: false,
+            bytes: WEIGHTS,
+        };
+        let mut output = Vec::new();
+        file.check(reader, &mut output).unwrap();
+        assert_eq!(output, WEIGHTS);
     }
 
     #[test]
