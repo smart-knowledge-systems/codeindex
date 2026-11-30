@@ -2222,7 +2222,7 @@ pub(crate) mod shared_checks {
     pub(crate) fn check_prune(target: Target<'_>, orphan_chunk: impl FnOnce()) {
         let all_local = PruneScope {
             root: None,
-            host: &|| panic!("unregistered roots do not need a host identity"),
+            host: &registry::host,
             include_unregistered: false,
             include_other_hosts: false,
         };
@@ -2287,7 +2287,7 @@ pub(crate) mod shared_checks {
             target,
             PruneScope {
                 root: None,
-                host: &|| panic!("unregistered roots do not need a host identity"),
+                host: &registry::host,
                 include_unregistered: true,
                 include_other_hosts: false,
             },
@@ -2304,7 +2304,7 @@ pub(crate) mod shared_checks {
             target,
             PruneScope {
                 root: None,
-                host: &|| panic!("unregistered roots do not need a host identity"),
+                host: &registry::host,
                 include_unregistered: true,
                 include_other_hosts: false,
             },
@@ -2326,7 +2326,7 @@ pub(crate) mod shared_checks {
                 target,
                 PruneScope {
                     root: None,
-                    host: &|| panic!("unregistered roots do not need a host identity"),
+                    host: &registry::host,
                     include_unregistered: true,
                     include_other_hosts: false
                 },
