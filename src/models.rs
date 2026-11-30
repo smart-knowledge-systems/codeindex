@@ -149,6 +149,10 @@ impl Cache {
         let mut marker = fs::File::create_new(stage.path().join(VERIFIED_MARKER))?;
         marker.write_all(&serde_json::to_vec(&manifest)?)?;
         marker.sync_all()?;
+        for directory in manifest.directories() {
+            sync_dir(&stage.path().join(directory))?;
+        }
+        sync_dir(stage.path())?;
         let stage_name = stage
             .path()
             .file_name()
@@ -161,6 +165,7 @@ impl Cache {
             };
             verify_dir(&existing, Check::Full)?;
         }
+        sync_dir(&model_path)?;
         Ok(model_status(name, Some(version), path, Ok(())))
     }
 
@@ -327,6 +332,17 @@ fn available_bytes(_: &Path) -> io::Result<u64> {
     ))
 }
 
+/// Makes created or renamed entries durable. Only Unix can open a directory to sync it.
+#[cfg(unix)]
+fn sync_dir(path: &Path) -> io::Result<()> {
+    fs::File::open(path)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 fn platform_data_dir() -> io::Result<PathBuf> {
     #[cfg(not(target_os = "macos"))]
     if let Some(path) = env::var_os("XDG_DATA_HOME")
@@ -434,6 +450,14 @@ fn model_status(
 }
 
 impl Manifest {
+    fn directories(&self) -> BTreeSet<&Path> {
+        self.files
+            .iter()
+            .flat_map(|file| Path::new(&file.path).ancestors().skip(1))
+            .filter(|path| !path.as_os_str().is_empty())
+            .collect()
+    }
+
     fn total_bytes(&self) -> Option<u64> {
         self.files
             .iter()
@@ -539,17 +563,12 @@ fn read_marker(root: &Dir) -> io::Result<Manifest> {
 
 fn verify_dir(root: &Dir, mode: Check) -> io::Result<()> {
     let manifest = read_marker(root)?;
-    let mut files = BTreeMap::new();
-    let mut directories = BTreeSet::new();
-    for file in &manifest.files {
-        let path = Path::new(&file.path);
-        files.insert(path, file);
-        directories.extend(
-            path.ancestors()
-                .skip(1)
-                .filter(|p| !p.as_os_str().is_empty()),
-        );
-    }
+    let mut files: BTreeMap<_, _> = manifest
+        .files
+        .iter()
+        .map(|file| (Path::new(&file.path), file))
+        .collect();
+    let mut directories = manifest.directories();
     let mut pending = vec![(PathBuf::new(), root.try_clone()?)];
     // Gemlet discovers files by name, so every entry it could reach must be verified.
     while let Some((prefix, dir)) = pending.pop() {
