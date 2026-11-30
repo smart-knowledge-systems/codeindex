@@ -113,7 +113,15 @@ Search ranks chunks with three routes. These are cosine similarity, keyword matc
 
 The index does not store commit dates, so the legacy `--since` filter is not available. `--scope`, `--include-summary` and `--include-skeleton` are not implemented yet. The CLI flags and the MCP options `scope`, `since`, `includeSummary` and `includeSkeleton` fail with the same "not supported yet" error, and the MCP tools reject any other option they do not list.
 
-The CLI and the MCP stdio tools share the same operation and validation. The `search` tool accepts `query`, and the `batchSearch` tool accepts 1 to 10 `queries`. Both take `limit`, `min_score`, `lang` and `dir` as string arrays, `include_snippet`, and `explain`. `batchSearch` embeds each distinct query once and returns `{"results": [{"query", "hits", "truncated"}]}` in request order. Each response reports whether the limit omitted more ranked results. Search reads one snapshot per request and refuses an embedding model that differs from the one that wrote it. The MCP server fixes the repository and SQLite path or PostgreSQL connection settings at startup. Restart it if the checkout moves or is replaced.
+The CLI and the MCP stdio tools share the same operation and validation. The `search` tool accepts `query`, and the `batchSearch` tool accepts 1 to 10 `queries`. Both take `limit`, `min_score`, `lang` and `dir` as string arrays or comma-separated strings, `include_snippet`, and `explain`. The tools also accept the legacy spellings `topN`, `top_n`, `minScore` and `includeSnippet` as aliases, which their schemas do not list. `batchSearch` embeds each distinct query once and returns `{"results": [{"query", "hits", "truncated"}]}` in request order. Each response reports whether the limit omitted more ranked results. Search reads one snapshot per request and refuses an embedding model that differs from the one that wrote it. The MCP server fixes the repository and SQLite path or PostgreSQL connection settings at startup. Restart it if the checkout moves or is replaced.
+
+### Result shape
+
+JSON output is a breaking change from the legacy cidx array of `filePath` and `finalScore` objects. `search` and the MCP `search` tool return one object with `hits` and `truncated`. Each hit has `type` (`file` or `commit`), `path`, `title`, `start_line` and `end_line` for files, `score`, and the optional `snippet`, `snippet_truncated` and `explain` fields. `batchSearch` returns `{"results": [...]}` with one `{"query", "hits", "truncated"}` object per requested query. Rebuild the legacy shape with `jq`:
+
+```sh
+cidx search 'parse commit history' | jq '[.hits[] | select(.type == "file") | {filePath: .path, finalScore: .score}]'
+```
 
 PostgreSQL search reconnects to the configured Unix-socket endpoint for each request. If the endpoint is redirected, each connection still has to match the repository and model. Search sets a five-second connection and lock timeout and a 30-second server statement timeout.
 

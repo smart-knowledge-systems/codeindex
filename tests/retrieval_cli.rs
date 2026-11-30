@@ -186,6 +186,16 @@ fn shares_search_option_validation_between_the_cli_and_both_mcp_tools() {
             "languages must be names",
         ),
         (
+            &["--lang", "rust,r s"][..],
+            json!({"lang": "rust,r s"}),
+            "languages must be names",
+        ),
+        (
+            &["--dir", "src,/abs"][..],
+            json!({"dir": "src,/abs"}),
+            "directories must be relative",
+        ),
+        (
             &["--since", "2024-01-01"][..],
             json!({"since": "2024-01-01"}),
             "the since option is not supported yet",

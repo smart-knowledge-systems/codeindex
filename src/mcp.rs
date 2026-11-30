@@ -17,6 +17,23 @@ use crate::{
     },
 };
 
+/// A list given as an array or, like the legacy tools, as one comma-separated string.
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+enum ListParameter {
+    Many(Vec<String>),
+    One(String),
+}
+
+impl From<ListParameter> for Vec<String> {
+    fn from(list: ListParameter) -> Self {
+        match list {
+            ListParameter::Many(items) => items,
+            ListParameter::One(item) => vec![item],
+        }
+    }
+}
+
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct OptionParameters {
     /// Maximum results per query, from 1 to 50. Defaults to 10.
@@ -25,10 +42,10 @@ struct OptionParameters {
     /// Minimum fused score, from 0 to 2. Defaults to 0. Exact symbol matches score above 1.
     #[serde(alias = "minScore")]
     min_score: Option<f64>,
-    /// Languages or extensions to include, such as ["rust", "ts"] or [".proto"].
-    lang: Option<Vec<String>>,
-    /// Repository-relative directory prefixes to include, such as ["src/api", "lib"].
-    dir: Option<Vec<String>>,
+    /// Languages or extensions to include, such as ["rust", "ts"], "rust,ts" or [".proto"].
+    lang: Option<ListParameter>,
+    /// Repository-relative directory prefixes to include, such as ["src/api", "lib"] or "src/api,lib".
+    dir: Option<ListParameter>,
     /// Attach line-numbered text from each file's strongest chunk.
     #[serde(alias = "includeSnippet")]
     include_snippet: Option<bool>,
@@ -55,8 +72,8 @@ impl From<OptionParameters> for SearchOptions {
         Self {
             limit: parameters.limit.unwrap_or(DEFAULT_LIMIT),
             min_score: parameters.min_score.unwrap_or(DEFAULT_MIN_SCORE),
-            languages: parameters.lang.unwrap_or_default(),
-            directories: parameters.dir.unwrap_or_default(),
+            languages: parameters.lang.map(Vec::from).unwrap_or_default(),
+            directories: parameters.dir.map(Vec::from).unwrap_or_default(),
             include_snippet: parameters.include_snippet.unwrap_or_default(),
             explain: parameters.explain.unwrap_or_default(),
         }
