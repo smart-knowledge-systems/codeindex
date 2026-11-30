@@ -537,7 +537,7 @@ mod mcp {
 
     use serde_json::{Value, json};
 
-    use super::{Fixture, command, json as cli_json};
+    use super::{Fixture, cidx, command, json as cli_json, repository};
 
     struct McpChild(Child);
 
@@ -580,6 +580,18 @@ mod mcp {
     #[test]
     fn graph_tools_return_the_cli_reports() {
         let fixture = Fixture::new(true);
+        let (_outside, outside) = repository(&[("lib.rs", "pub fn lib() {}")]);
+        for (root, name) in [(&fixture.root, "fixture"), (&outside, "outside")] {
+            cli_json(&cidx(&[
+                "repo",
+                "add",
+                root.to_str().unwrap(),
+                "--db",
+                fixture.db.to_str().unwrap(),
+                "--name",
+                name,
+            ]));
+        }
         let mut child = McpChild(
             command(env!("CARGO_BIN_EXE_cidx"))
                 .env("CIDX_DATA_DIR", "/nonexistent/cidx-test-data")
@@ -733,6 +745,27 @@ mod mcp {
             let text = rejected["content"][0]["text"].as_str().unwrap();
             assert!(text.contains(message), "{text}");
         }
+        let repos = tool(&mut child, &output, 13, "listRepositories", json!({}));
+        assert_eq!(
+            repos["structuredContent"],
+            json!({"repositories": [
+                {"name": "fixture", "in_project": true, "coverage": "covered"},
+                {"name": "outside", "in_project": false, "coverage": "not_indexed"}
+            ]})
+        );
+        let report = cli_json(&cidx(&["cross-repo", "--db", fixture.db.to_str().unwrap()]));
+        for (id, args) in [(14, json!({})), (15, json!({"repoPath": outside}))] {
+            let reply = tool(&mut child, &output, id, "getCrossRepoEdges", args);
+            assert_eq!(reply["structuredContent"], report);
+        }
+        let refused = tool(
+            &mut child,
+            &output,
+            16,
+            "getCrossRepoEdges",
+            json!({"repoPath": "/unregistered"}),
+        );
+        assert_eq!(refused["isError"], true);
         drop(child.0.stdin.take());
         assert!(child.0.wait().unwrap().success());
         reader.join().unwrap();

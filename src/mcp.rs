@@ -165,6 +165,9 @@ struct NoParameters {}
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct CrossRepoParameters {
+    /// Registered repository root path on the server database. Defaults to the server root.
+    #[serde(rename = "repoPath", alias = "repo_path")]
+    repo_path: Option<String>,
     /// Maximum edges to show, from 1 to 500.
     limit: Option<usize>,
 }
@@ -266,7 +269,8 @@ enum Work {
     Check(health::CheckOptions),
     Health,
     Graph(GraphWork),
-    CrossRepo(usize),
+    CrossRepo(Option<String>, usize),
+    ListRepositories,
     Intent(usize),
     /// Compares the repository-relative AGENTS.md with the summaries at a threshold.
     Drift(String, f64),
@@ -536,9 +540,18 @@ impl Server {
         Parameters(args): Parameters<CrossRepoParameters>,
     ) -> CallToolResult {
         match list_limit(args.limit) {
-            Ok(limit) => self.submit(Work::CrossRepo(limit)).await,
+            Ok(limit) => self.submit(Work::CrossRepo(args.repo_path, limit)).await,
             Err(error) => tool_error(error.to_string()),
         }
+    }
+
+    #[tool(
+        name = "listRepositories",
+        description = "List registered repository names, whether each is the server project, and its stored snapshot coverage status.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn list_repositories(&self, Parameters(_): Parameters<NoParameters>) -> CallToolResult {
+        self.submit(Work::ListRepositories).await
     }
 
     #[tool(
@@ -738,10 +751,41 @@ fn run(
             .map_err(Into::into)
             .and_then(|()| storage::read_graph(location.target(), &location.key))
             .and_then(|graph| answer(&graph, work)),
-        Work::CrossRepo(limit) => scope
-            .ensure_current()
-            .map_err(Into::into)
-            .and_then(|()| crate::cross_repo::report(location.target(), limit)),
+        Work::CrossRepo(repo_path, limit) => (|| {
+            scope.ensure_current()?;
+            if let Some(path) = repo_path
+                && !path.is_empty()
+                && path != location.key
+                && !storage::registry::repositories(location.target())?
+                    .iter()
+                    .any(|repo| repo.repository.root == path)
+            {
+                return Err(crate::retrieval_scope::ScopeError(
+                    "repoPath must identify the server project or a repository registered in its index".into(),
+                ).into());
+            }
+            crate::cross_repo::report(location.target(), limit)
+        })(),
+        Work::ListRepositories => (|| {
+            scope.ensure_current()?;
+            let repositories: Vec<_> = storage::registry::repositories(location.target())?
+                .into_iter()
+                .map(|repo| {
+                    let coverage = match (repo.indexed, repo.indexed_files, repo.eligible_files) {
+                        (false, _, _) => "not_indexed",
+                        (true, Some(indexed), Some(eligible)) if indexed == eligible => "covered",
+                        (true, Some(_), Some(_)) => "partial",
+                        (true, _, _) => "untracked",
+                    };
+                    serde_json::json!({
+                        "name": repo.repository.name,
+                        "in_project": repo.repository.root == location.key,
+                        "coverage": coverage,
+                    })
+                })
+                .collect();
+            Ok(serde_json::json!({ "repositories": repositories }))
+        })(),
         Work::Intent(limit) => scope
             .ensure_current()
             .map_err(Into::into)

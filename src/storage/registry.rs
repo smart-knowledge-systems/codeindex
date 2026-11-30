@@ -26,6 +26,7 @@ pub(crate) struct RepositoryStatus {
     pub(crate) indexed: bool,
     pub(crate) revision: Option<String>,
     pub(crate) indexed_files: Option<i64>,
+    pub(crate) eligible_files: Option<i64>,
 }
 
 pub(crate) fn validate_name(name: &str) -> io::Result<()> {
@@ -156,7 +157,7 @@ fn read_repositories(
             }
             let mut query = tx.prepare(
                 "SELECT rr.name, rr.root, rr.host, rr.added_at, r.root IS NOT NULL,
-                        r.revision, r.indexed_files
+                        r.revision, r.indexed_files, r.eligible_files
                  FROM repository_registry rr LEFT JOIN repositories r ON rr.root = r.root
                  ORDER BY rr.name",
             )?;
@@ -172,6 +173,7 @@ fn read_repositories(
                         indexed: row.get(4)?,
                         revision: row.get(5)?,
                         indexed_files: row.get(6)?,
+                        eligible_files: row.get(7)?,
                     })
                 })?
                 .collect::<Result<_, _>>()?)
@@ -197,7 +199,7 @@ fn read_repositories(
             require_current_version("PostgreSQL", version)?;
             Ok(tx.query(
                 "SELECT rr.name, rr.root, rr.host, rr.added_at, r.root IS NOT NULL,
-                        r.revision, r.indexed_files
+                        r.revision, r.indexed_files, r.eligible_files
                  FROM cidx_rust.repository_registry rr LEFT JOIN cidx_rust.repositories r ON rr.root = r.root
                  ORDER BY rr.name COLLATE \"C\"", &[],
             )?.iter().map(|row| {
@@ -206,6 +208,7 @@ fn read_repositories(
                     indexed: row.try_get(4)?,
                     revision: row.try_get(5)?,
                     indexed_files: row.try_get(6)?,
+                    eligible_files: row.try_get(7)?,
                 })
             }).collect::<Result<_, postgres::Error>>()?)
         }
