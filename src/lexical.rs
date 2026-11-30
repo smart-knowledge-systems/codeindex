@@ -8,6 +8,8 @@ const MIN_KEYWORD_WEIGHT: f64 = 0.2;
 const MAX_KEYWORD_WEIGHT: f64 = 0.7;
 /// Bounds the keyword `MATCH` or `tsquery` a long query can build.
 pub(crate) const MAX_QUERY_TERMS: usize = 64;
+/// Bounds the exact-symbol lookups one query runs, each reading up to a full symbol pool.
+const MAX_SYMBOL_NAMES: usize = 16;
 
 const STOPWORDS: &[&str] = &[
     "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does", "for", "from", "how",
@@ -250,11 +252,16 @@ impl QueryPlan {
     /// which files declare them.
     pub(crate) fn symbol_names(&self) -> Vec<&str> {
         let mut names: Vec<&str> = Vec::new();
-        for target in &self.symbols {
-            for name in target.qualifiers.iter().chain([&target.name]) {
-                if !names.contains(&name.as_str()) {
-                    names.push(name);
-                }
+        let declared = self
+            .symbols
+            .iter()
+            .flat_map(|target| target.qualifiers.iter().chain([&target.name]));
+        for name in declared {
+            if names.len() == MAX_SYMBOL_NAMES {
+                break;
+            }
+            if !names.contains(&name.as_str()) {
+                names.push(name);
             }
         }
         names
@@ -422,5 +429,9 @@ mod tests {
         assert_eq!(capped.terms.len(), MAX_QUERY_TERMS);
         assert_eq!(capped.terms[..2], ["delete", "word0"]);
         assert!(!capped.terms.contains(&"remove".to_owned()));
+
+        let symbols: Vec<String> = (0..100).map(|index| format!("name_{index}")).collect();
+        let capped = super::plan(&symbols.join(" "));
+        assert_eq!(capped.symbol_names(), symbols[..MAX_SYMBOL_NAMES]);
     }
 }
