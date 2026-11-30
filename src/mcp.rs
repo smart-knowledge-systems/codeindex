@@ -526,7 +526,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Compare each section of an indexable repository Markdown (.md) file with the stored summary of its directory. Defaults to AGENTS.md, which can link to an eligible Markdown file inside the repository. A section is fresh when 1 minus the word similarity is at most threshold, stale otherwise, and missing when it is empty or its directory has no summary. Also lists summarized directories without a section. Same operation as cidx drift.",
+        description = "Compare each section of an indexable repository Markdown (.md) file with the stored summary of its directory. Defaults to AGENTS.md, which can link to an eligible Markdown file inside the repository. A section is fresh when 1 minus the word similarity rounded to three decimal places is at most threshold, stale otherwise, and missing when it is empty or its directory has no summary. Also lists summarized directories without a section. Same operation as cidx drift.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn drift(&self, Parameters(args): Parameters<DriftParameters>) -> CallToolResult {
