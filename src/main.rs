@@ -2,6 +2,7 @@ mod chunks;
 mod commits;
 mod evaluation;
 mod freshness;
+mod graph;
 mod health;
 mod hooks;
 mod index_input;
