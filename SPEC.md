@@ -12,7 +12,7 @@ The current index command writes one complete snapshot per canonical scan root, 
 
 ## Retrieval
 
-The first semantic search pass embeds requests with gemlet's query prompt. SQLite scores stored vectors with statically linked sqlite-vec and PostgreSQL uses pgvector cosine distance. Each backend selects the best chunk per file and returns its citation with the score. The CLI and MCP stdio tool share the same query operation, model check, result limit, and JSON fields. The read runs against a single repository snapshot.
+Search embeds requests with gemlet's query prompt. SQLite scores stored vectors with statically linked sqlite-vec and PostgreSQL uses pgvector cosine distance. Keyword candidates come from SQLite FTS5 bm25 or PostgreSQL `ts_rank` over the same code-aware term stream, which cidx builds itself so neither backend re-splits identifiers. The fusion is a weighted sum of cosine and the max-normalized keyword score rather than reciprocal rank fusion, so a semantic-only match keeps the cosine's absolute scale and the two keyword scorers share one range. The CLI and MCP stdio tool share the same query operation, model check, result limit, and JSON fields. The read runs against a single repository snapshot.
 
 Retrieve semantic and BM25 candidates at chunk level and fuse their rankings. Raise BM25 weight continuously with identifier density so a mixed query can use both channels. Use a small explicit equivalence table for natural-language expansion. Keep original terms and preserve a separate route for exact symbol matches.
 

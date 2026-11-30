@@ -77,7 +77,7 @@ cargo run --locked --features mlx -- index . --replace-model
 
 The `inference` feature without `mlx` selects gemlet's Candle backend. Run `index` from a Git repository or point it at a directory inside one. SQLite defaults to `.cidx-rust.db` under the selected directory. The command writes 768-dimensional embeddings for eligible file chunks and up to 20 recent redacted commit subjects. Empty subjects and subjects exceeding the model's token limit are skipped. The JSON report includes the counts, backend, model fingerprint, and vector dimensions. Eligible files without a grammar are embedded in full up to the 512 KiB file limit, which can cost more than the legacy indexer’s default first 50 lines.
 
-Indexing pins the selected directory and checks its identity before writing. It stages all vectors in memory before replacing that directory's snapshot in a single transaction. Each 768-element vector takes 3 KiB before row metadata. Embedding and database failures preserve any previous snapshot. The index identifies the snapshot by the canonical directory path and refuses replacement across different backend, device, model fingerprint, or vector dimensions. Indexing reads the stored identity before embedding, so a mismatch fails before any source is embedded. Pass `--replace-model` to replace that directory's stored model identity and its whole snapshot in the same transaction as the new vectors. Other directories in the same index keep their snapshots. Use a separate index to keep the old model's snapshot. Put the database outside the checkout with `--db`, or exclude `.cidx-rust.db` and its `.cidx-rust.db-*` sidecars from Git.
+Indexing pins the selected directory and checks its identity before writing. It stages all vectors, chunk text, declaration names and keyword terms in memory before replacing that directory's snapshot in a single transaction. Each 768-element vector takes 3 KiB before row metadata. Embedding and database failures preserve any previous snapshot. The index identifies the snapshot by the canonical directory path and refuses replacement across different backend, device, model fingerprint, or vector dimensions. Indexing reads the stored identity before embedding, so a mismatch fails before any source is embedded. Pass `--replace-model` to replace that directory's stored model identity and its whole snapshot in the same transaction as the new vectors. Other directories in the same index keep their snapshots. Use a separate index to keep the old model's snapshot. Put the database outside the checkout with `--db`, or exclude `.cidx-rust.db` and its `.cidx-rust.db-*` sidecars from Git.
 
 ## Index database
 
@@ -87,18 +87,33 @@ cargo run -- init --db /path/to/cidx-rust.db
 cargo run -- init --postgres
 ```
 
-`init` creates or upgrades the versioned Rust index and checks that its snapshot tables and columns are available. `index` applies the same migrations when it writes. SQLite defaults to `.cidx-rust.db` and rejects databases owned by another application. PostgreSQL reads `CIDX_DATABASE_URL`, requires a Unix-domain socket, and uses a dedicated `cidx_rust` schema. Install pgvector on the server and enable the `vector` extension in the `public` schema, or run initialization with a role that can create it.
+`init` creates or upgrades the versioned Rust index and checks that its snapshot tables and columns are available. Schema 3 adds chunk text, declaration names and a keyword index, using SQLite FTS5 or a PostgreSQL `tsvector` column with a GIN index. An index from an earlier schema upgrades in place, but search refuses each snapshot written before the upgrade until `cidx index` rewrites it. `index` applies the same migrations when it writes. SQLite defaults to `.cidx-rust.db` and rejects databases owned by another application. PostgreSQL reads `CIDX_DATABASE_URL`, requires a Unix-domain socket, and uses a dedicated `cidx_rust` schema. Install pgvector on the server and enable the `vector` extension in the `public` schema, or run initialization with a role that can create it.
 
-## Semantic search
+## Search
 
 ```sh
 cargo run --locked --features mlx -- search 'parse commit history' --path .
+cargo run --locked --features mlx -- search write_sqlite --lang rust --dir src --include-snippet --format pretty
 cargo run --locked --features mlx -- mcp --path .
 ```
 
 Use the same directory, database, and model as `index`. Both commands accept `--db <path>`, `--postgres`, and `--model-dir <path>`. The `inference` feature enables the same commands with Candle. Search queries must fit the model's token budget.
 
-The CLI and the MCP stdio `search` tool use the same ranker. The tool accepts `query` and an optional `limit`. Results include the repository-relative file path, the strongest chunk's title and line range, and the cosine similarity score. The default is 10 files and the maximum is 50. The response reports whether the limit omitted more ranked files. Search reads the existing snapshot and refuses an embedding model that differs from the one that wrote it. The MCP server fixes the repository and SQLite path or PostgreSQL connection settings at startup. Restart it if the checkout moves or is replaced.
+Search ranks chunks with three routes. These are cosine similarity, keyword matches from the index, and exact matches on declared symbol names. Keyword terms split snake_case, camelCase and paths and keep the original word. Query terms also expand through a small table of equivalent words, such as auth and login or delete and remove. Each chunk scores `(1 - w) * max(cosine, 0) + w * keyword`, where `keyword` is the backend's BM25 or `ts_rank` score divided by the query's best keyword score. The weight `w` rises from 0.2 to 0.7 with the share of query tokens written like code. A file whose declaration the query names exactly gains 1, so it scores above 1 and ranks first. Each file takes its strongest chunk's score and citation. The indexed commit subjects also rank, scaled by 0.5, and appear with `"type": "commit"` and the commit hash as `path`.
+
+| Flag | Default | Effect |
+| --- | --- | --- |
+| `--top-n <n>` (`--limit`) | 10 | Results to return, from 1 to 50. |
+| `--min-score <f>` | 0 | Drops results below the fused score. EmbeddingGemma 2 scores unrelated code near cosine 0.6, so a fixed cutoff does not separate relevance across queries. Use 1 to keep only exact symbol matches. |
+| `--lang <list>` | all | Languages or extensions, such as `rust,ts` or `.proto`. Excludes commits. |
+| `--dir <list>` | all | Repository-relative directory prefixes, such as `src/api,lib`. Excludes commits. |
+| `--include-snippet` | off | Adds up to 40 line-numbered lines of the strongest chunk's stored text and sets `snippet_truncated` when it cuts lines. |
+| `--explain` | off | Adds the query's terms, symbols, identifier density and keyword weight, and each result's semantic, keyword, exact-symbol and commit-weight components. |
+| `--format <f>` | `json` | `json`, `pretty`, or `compact` (`path:line:score`, or `hash:score` for commits). `--pretty` and `--json` are aliases. |
+
+The index does not store commit dates, so the legacy `--since` filter is not available. `--scope`, `--include-summary` and `--include-skeleton` are not implemented yet.
+
+The CLI and the MCP stdio tools share the same operation and validation. The `search` tool accepts `query`, and the `batchSearch` tool accepts 1 to 10 `queries`. Both take `limit`, `min_score`, `lang` and `dir` as string arrays, `include_snippet`, and `explain`. `batchSearch` embeds each distinct query once and returns `{"results": [{"query", "hits", "truncated"}]}` in request order. Each response reports whether the limit omitted more ranked results. Search reads one snapshot per request and refuses an embedding model that differs from the one that wrote it. The MCP server fixes the repository and SQLite path or PostgreSQL connection settings at startup. Restart it if the checkout moves or is replaced.
 
 PostgreSQL search reconnects to the configured Unix-socket endpoint for each request. If the endpoint is redirected, each connection still has to match the repository and model. Search sets a five-second connection and lock timeout and a 30-second server statement timeout.
 
