@@ -328,6 +328,32 @@ fn drift_follows_root_agents_md_only_inside_the_repository() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn new_intent_output_respects_the_child_umask() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new(true);
+    let output = fixture.root.join("AGENTS.md");
+    let mut process = command("sh");
+    process.args([
+        "-c",
+        r#"umask 027 && exec "$@""#,
+        "cidx-test",
+        env!("CARGO_BIN_EXE_cidx"),
+    ]);
+    stdout(
+        &fixture
+            .scoped_command(process, &["intent", "--out", output.to_str().unwrap()])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        output.metadata().unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+}
+
 #[test]
 fn explicit_outputs_keep_files_that_cidx_did_not_write() {
     let fixture = Fixture::new(true);
