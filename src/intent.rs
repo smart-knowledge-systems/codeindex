@@ -61,14 +61,13 @@ fn depth(path: &str) -> usize {
 }
 
 fn heading(path: &str) -> String {
-    let flat: String = path
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    if path == ROOT {
-        "./".to_owned()
+    if path.starts_with(char::is_whitespace)
+        || path.starts_with('"')
+        || path.chars().any(char::is_control)
+    {
+        format!("{}/", serde_json::to_string(path).expect("paths serialize"))
     } else {
-        format!("{flat}/")
+        format!("{path}/")
     }
 }
 
@@ -194,21 +193,31 @@ pub(crate) struct DriftReport {
 }
 
 /// A section's directory, as the legacy parser read it.
-fn section_path(header: &str) -> String {
+fn section_path(header: &str, generated: bool) -> String {
     let header = header.trim();
     let header = header.strip_suffix("[REVIEW]").unwrap_or(header).trim_end();
     match header {
         "." | "./" => ROOT.to_owned(),
-        _ => header.strip_suffix('/').unwrap_or(header).to_owned(),
+        _ => {
+            let path = header.strip_suffix('/').unwrap_or(header);
+            if generated && let Ok(decoded) = serde_json::from_str::<String>(path) {
+                return decoded;
+            }
+            path.to_owned()
+        }
     }
 }
 
 /// `## ` sections and their text without the file list or cidx omission notes.
 fn sections(markdown: &str) -> Vec<(String, String)> {
+    let generated = markdown
+        .lines()
+        .take(4)
+        .any(|line| line.starts_with(GENERATED_MARKER));
     let mut sections: Vec<(String, Vec<&str>)> = Vec::new();
     for line in markdown.lines() {
         if let Some(header) = line.strip_prefix("## ") {
-            sections.push((section_path(header), Vec::new()));
+            sections.push((section_path(header, generated), Vec::new()));
         } else if let Some((_, body)) = sections.last_mut()
             && !line.starts_with(FILES_LABEL)
             && !line.starts_with(OMISSION_NOTE)
@@ -478,6 +487,16 @@ mod tests {
         assert!(report.markdown.contains("omitted 2 more directories"));
         assert!(!report.markdown.contains("## lib/"));
         assert_eq!(intent(&index, 3).directories, 3);
+    }
+
+    #[test]
+    fn generated_headings_round_trip_directory_names_with_controls() {
+        let path = " notes\nwork\u{7f}";
+        let index = stored(&[(path, "project notes")], &[]);
+        let report = intent(&index, 1);
+        let drift = drift(&index, &report.markdown, "AGENTS.md".into(), 0.0);
+        assert_eq!(drift.sections[0].path, path);
+        assert_eq!(drift.sections[0].status, DriftStatus::Fresh);
     }
 
     #[test]
