@@ -1255,7 +1255,21 @@ mod tests {
         });
 
         let target = crate::storage::Target::Postgres(&connection);
-        crate::storage::shared_checks::check_incremental_writes(target);
+        crate::storage::shared_checks::check_incremental_writes(target, |root| {
+            let mut client = super::super::connect_postgres(&connection).unwrap();
+            client
+                .query(
+                    "SELECT key, ordinal::bigint,
+                            array_to_string(tsvector_to_array(terms), ' ')
+                     FROM cidx_rust.embeddings WHERE root = $1 AND kind = 'chunk'
+                     ORDER BY key COLLATE \"C\", ordinal",
+                    &[&root],
+                )
+                .unwrap()
+                .iter()
+                .map(|row| (row.get(0), row.get(1), row.get(2)))
+                .collect()
+        });
         crate::storage::shared_checks::check_prune(target, || {
             let mut client = super::super::connect_postgres(&connection).unwrap();
             client

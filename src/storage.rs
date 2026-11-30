@@ -1487,7 +1487,12 @@ pub(crate) mod shared_checks {
     }
 
     /// Replaces one file, removes another and swaps a commit without touching other files.
-    pub(crate) fn check_incremental_writes(target: Target<'_>) {
+    /// `keyword_terms` lists each stored chunk of the root with its keyword terms, by key and
+    /// ordinal.
+    pub(crate) fn check_incremental_writes(
+        target: Target<'_>,
+        keyword_terms: impl Fn(&str) -> Vec<(String, i64, String)>,
+    ) {
         let root = "/incremental";
         let model = identity("one");
         let missing = change(&[], &[], Vec::new());
@@ -1581,6 +1586,17 @@ pub(crate) mod shared_checks {
             (2, 2, 2)
         );
         assert_eq!(after.generation, before.generation + 1);
+        let terms = keyword_terms(root);
+        let keys: Vec<(&str, i64)> = terms
+            .iter()
+            .map(|(key, ordinal, _)| (key.as_str(), *ordinal))
+            .collect();
+        assert_eq!(keys, [("edit.rs", 0), ("keep.rs", 0)]);
+        let edited = &terms[0].2;
+        assert!(
+            edited.contains("after") && !edited.contains("before"),
+            "{edited}"
+        );
         assert_eq!(after.commits, ["c2"]);
         let coverage = after.coverage.unwrap();
         assert_eq!(
@@ -1686,7 +1702,20 @@ mod file_state_tests {
                 .unwrap()
                 .is_none()
         );
-        check_incremental_writes(Target::Sqlite(&path));
+        check_incremental_writes(Target::Sqlite(&path), |root| {
+            let connection = Connection::open(&path).unwrap();
+            let mut statement = connection
+                .prepare(
+                    "SELECT key, ordinal, body FROM embedding_terms
+                     WHERE root = ?1 AND kind = 'chunk' ORDER BY key, ordinal",
+                )
+                .unwrap();
+            statement
+                .query_map([root], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        });
         check_prune(Target::Sqlite(&path), || {
             let connection = Connection::open(&path).unwrap();
             connection
