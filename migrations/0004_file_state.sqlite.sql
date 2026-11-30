@@ -7,6 +7,7 @@ ALTER TABLE repositories ADD COLUMN eligible_files INTEGER CHECK (eligible_files
 ALTER TABLE repositories ADD COLUMN indexed_files INTEGER CHECK (indexed_files >= 0);
 ALTER TABLE repositories ADD COLUMN indexed_at INTEGER;
 ALTER TABLE repositories ADD COLUMN updated_at INTEGER;
+ALTER TABLE repositories ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;
 
 ALTER TABLE embeddings ADD COLUMN committed_at INTEGER;
 

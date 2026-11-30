@@ -82,6 +82,8 @@ pub(crate) enum SearchFailure {
     ReindexRequired,
     /// The snapshot was written before cidx recorded file state and coverage.
     CoverageRequired,
+    /// Another write changed the snapshot after this one read it. Retrying plans again.
+    SnapshotChanged,
     #[cfg(feature = "inference")]
     ScopeChanged,
     InvalidQuery(&'static str),
@@ -107,6 +109,9 @@ impl std::fmt::Display for SearchFailure {
             }
             Self::CoverageRequired => {
                 "the index predates file tracking. Run cidx index again to record it"
+            }
+            Self::SnapshotChanged => {
+                "another write changed the snapshot while this one was prepared. Run the command again"
             }
             #[cfg(feature = "inference")]
             Self::ScopeChanged => {

@@ -164,6 +164,9 @@ pub(crate) fn persist(
             storage::check_postgres_model(connection, key, &identity, policy)?
         }
     }
+    let base_generation = storage::read_state(location.target(), key)?
+        .and_then(|state| state.snapshot)
+        .map_or(0, |snapshot| snapshot.generation);
     let root = &location.root;
     let revision = commits::head_pinned(root)?;
     let mut rows = Vec::new();
@@ -191,6 +194,7 @@ pub(crate) fn persist(
         rows,
         coverage: coverage(revision.clone(), &sources),
         written_at,
+        base_generation: Some(base_generation),
     };
     write(location, &identity, policy, &write_set)?;
     Ok(IndexReport {
@@ -354,6 +358,7 @@ pub(crate) fn update(
         rows,
         coverage: coverage(revision, &live.report),
         written_at,
+        base_generation: Some(state.generation),
     };
     write(location, identity, ModelPolicy::RequireMatch, &write_set)?;
     Ok(report)

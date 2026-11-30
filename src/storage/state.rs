@@ -51,6 +51,8 @@ pub(crate) struct SnapshotState {
     pub(crate) chunk_files: u64,
     /// The chunk counts the file state records, which equal `chunks` in a consistent snapshot.
     pub(crate) file_chunks: u64,
+    /// Counts the root's snapshot writes, so a write can tell that another landed after it read.
+    pub(crate) generation: i64,
     pub(crate) commits: Vec<String>,
     pub(crate) files: BTreeMap<String, StoredFile>,
 }
@@ -73,44 +75,47 @@ fn repository_columns(version: i32) -> &'static str {
         ..=2 => {
             "backend, fingerprint, dimensions, false, CAST(NULL AS TEXT), CAST(NULL AS TEXT),
              CAST(NULL AS BIGINT), CAST(NULL AS BIGINT), CAST(NULL AS BIGINT),
-             CAST(NULL AS BIGINT)"
+             CAST(NULL AS BIGINT), CAST(0 AS BIGINT)"
         }
         3 => {
             "backend, fingerprint, dimensions, lexical, CAST(NULL AS TEXT), CAST(NULL AS TEXT),
              CAST(NULL AS BIGINT), CAST(NULL AS BIGINT), CAST(NULL AS BIGINT),
-             CAST(NULL AS BIGINT)"
+             CAST(NULL AS BIGINT), CAST(0 AS BIGINT)"
         }
         _ => {
             "backend, fingerprint, dimensions, lexical, revision, rules_sha256, eligible_files,
-             indexed_files, indexed_at, updated_at"
+             indexed_files, indexed_at, updated_at, generation"
         }
     }
 }
 
-type RepositoryRow = (
-    StoredIdentity,
-    bool,
-    Option<String>,
-    Option<String>,
-    Option<i64>,
-    Option<i64>,
-    Option<i64>,
-    Option<i64>,
-);
+/// The repository row in `repository_columns` order.
+struct RepositoryRow {
+    identity: StoredIdentity,
+    lexical: bool,
+    revision: Option<String>,
+    rules_sha256: Option<String>,
+    eligible_files: Option<i64>,
+    indexed_files: Option<i64>,
+    indexed_at: Option<i64>,
+    updated_at: Option<i64>,
+    generation: i64,
+}
 
-fn coverage(row: &RepositoryRow) -> Result<Option<StoredCoverage>, Box<dyn Error>> {
-    let (_, _, revision, rules_sha256, eligible, indexed, indexed_at, updated_at) = row;
-    let Some(rules_sha256) = rules_sha256 else {
-        return Ok(None);
-    };
-    Ok(Some(StoredCoverage {
-        revision: revision.clone(),
-        rules_sha256: rules_sha256.clone(),
-        eligible_files: u64::try_from(eligible.unwrap_or_default())?,
-        indexed_files: u64::try_from(indexed.unwrap_or_default())?,
-        indexed_at: *indexed_at,
-        updated_at: *updated_at,
-    }))
+impl RepositoryRow {
+    fn coverage(&self) -> Result<Option<StoredCoverage>, Box<dyn Error>> {
+        let Some(rules_sha256) = &self.rules_sha256 else {
+            return Ok(None);
+        };
+        Ok(Some(StoredCoverage {
+            revision: self.revision.clone(),
+            rules_sha256: rules_sha256.clone(),
+            eligible_files: u64::try_from(self.eligible_files.unwrap_or_default())?,
+            indexed_files: u64::try_from(self.indexed_files.unwrap_or_default())?,
+            indexed_at: self.indexed_at,
+            updated_at: self.updated_at,
+        }))
+    }
 }
 
 fn read_sqlite_state(
@@ -152,20 +157,21 @@ fn read_sqlite_state(
             ),
             [root],
             |row| {
-                Ok((
-                    StoredIdentity {
+                Ok(RepositoryRow {
+                    identity: StoredIdentity {
                         backend: row.get(0)?,
                         fingerprint: row.get(1)?,
                         dimensions: row.get(2)?,
                     },
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                    row.get(8)?,
-                    row.get(9)?,
-                ))
+                    lexical: row.get(3)?,
+                    revision: row.get(4)?,
+                    rules_sha256: row.get(5)?,
+                    eligible_files: row.get(6)?,
+                    indexed_files: row.get(7)?,
+                    indexed_at: row.get(8)?,
+                    updated_at: row.get(9)?,
+                    generation: row.get(10)?,
+                })
             },
         )
         .optional()?;
@@ -213,9 +219,10 @@ fn read_sqlite_state(
     Ok(Some(IndexState {
         schema_version: version,
         snapshot: Some(SnapshotState {
-            coverage: coverage(&repository)?,
-            identity: repository.0,
-            lexical: repository.1,
+            coverage: repository.coverage()?,
+            generation: repository.generation,
+            identity: repository.identity,
+            lexical: repository.lexical,
             chunks: u64::try_from(chunks)?,
             chunk_files: u64::try_from(chunk_files)?,
             file_chunks: u64::try_from(file_chunks)?,
@@ -282,20 +289,21 @@ fn read_postgres_state(connection: &str, root: &str) -> Result<Option<IndexState
             snapshot: None,
         }));
     };
-    let repository: RepositoryRow = (
-        StoredIdentity {
+    let repository = RepositoryRow {
+        identity: StoredIdentity {
             backend: row.try_get(0)?,
             fingerprint: row.try_get(1)?,
             dimensions: row.try_get(2)?,
         },
-        row.try_get(3)?,
-        row.try_get(4)?,
-        row.try_get(5)?,
-        row.try_get(6)?,
-        row.try_get(7)?,
-        row.try_get(8)?,
-        row.try_get(9)?,
-    );
+        lexical: row.try_get(3)?,
+        revision: row.try_get(4)?,
+        rules_sha256: row.try_get(5)?,
+        eligible_files: row.try_get(6)?,
+        indexed_files: row.try_get(7)?,
+        indexed_at: row.try_get(8)?,
+        updated_at: row.try_get(9)?,
+        generation: row.try_get(10)?,
+    };
     let counts = transaction.query_one(
         "SELECT count(*), count(DISTINCT key) FROM cidx_rust.embeddings
          WHERE root = $1 AND kind = 'chunk'",
@@ -344,9 +352,10 @@ fn read_postgres_state(connection: &str, root: &str) -> Result<Option<IndexState
     Ok(Some(IndexState {
         schema_version: version,
         snapshot: Some(SnapshotState {
-            coverage: coverage(&repository)?,
-            identity: repository.0,
-            lexical: repository.1,
+            coverage: repository.coverage()?,
+            generation: repository.generation,
+            identity: repository.identity,
+            lexical: repository.lexical,
             chunks: u64::try_from(counts.try_get::<_, i64>(0)?)?,
             chunk_files: u64::try_from(counts.try_get::<_, i64>(1)?)?,
             file_chunks: u64::try_from(file_chunks)?,

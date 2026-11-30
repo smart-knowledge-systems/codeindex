@@ -7,7 +7,8 @@ ALTER TABLE cidx_rust.repositories
     ADD COLUMN eligible_files bigint CHECK (eligible_files >= 0),
     ADD COLUMN indexed_files bigint CHECK (indexed_files >= 0),
     ADD COLUMN indexed_at bigint,
-    ADD COLUMN updated_at bigint;
+    ADD COLUMN updated_at bigint,
+    ADD COLUMN generation bigint NOT NULL DEFAULT 0;
 
 ALTER TABLE cidx_rust.embeddings ADD COLUMN committed_at bigint;
 

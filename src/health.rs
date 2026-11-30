@@ -800,6 +800,7 @@ mod tests {
                 chunks: files.len() as u64,
                 chunk_files: files.len() as u64,
                 file_chunks: files.len() as u64,
+                generation: 1,
                 commits: Vec::new(),
                 files,
             }),

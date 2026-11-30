@@ -140,6 +140,10 @@ pub(crate) struct WriteSet {
     pub(crate) coverage: Coverage,
     /// Unix milliseconds.
     pub(crate) written_at: i64,
+    /// The snapshot generation the write was planned from, 0 when the root had no snapshot. The
+    /// write fails with `SnapshotChanged` when the stored generation differs. `None` skips the
+    /// check.
+    pub(crate) base_generation: Option<i64>,
 }
 
 #[cfg(any(feature = "inference", test))]
@@ -470,6 +474,7 @@ fn migrate_sqlite(transaction: &Connection) -> Result<(), Box<dyn Error>> {
         .prepare(
             "SELECT r.backend, r.fingerprint, r.dimensions, r.lexical, r.revision, r.rules,
                     r.rules_sha256, r.eligible_files, r.indexed_files, r.indexed_at, r.updated_at,
+                    r.generation,
                     e.kind, e.key, e.ordinal, e.title, e.start_line, e.end_line, e.symbol,
                     e.content, e.committed_at, e.embedding, t.names, t.body, t.scope,
                     f.path, f.sha256, f.chunks, f.indexed_at, f.revision
@@ -586,6 +591,7 @@ fn migrate_postgres(client: &mut Client) -> Result<(), Box<dyn Error>> {
         .prepare(
             "SELECT r.backend, r.fingerprint, r.dimensions, r.lexical, r.revision, r.rules,
                     r.rules_sha256, r.eligible_files, r.indexed_files, r.indexed_at, r.updated_at,
+                    r.generation,
                     e.kind, e.key, e.ordinal, e.title, e.start_line, e.end_line, e.symbol,
                     e.content, e.committed_at, e.terms, e.embedding,
                     f.path, f.sha256, f.chunks, f.indexed_at, f.revision
@@ -699,11 +705,11 @@ fn require_writable(
     identity: &IndexIdentity,
     dimensions: i32,
     write: &WriteSet,
-    stored: Option<((&str, &str, i32), bool, bool)>,
+    stored: Option<((&str, &str, i32), bool, bool, i64)>,
 ) -> Result<(), Box<dyn Error>> {
     use crate::retrieval::SearchFailure;
 
-    let Some((stored, lexical, covered)) = stored else {
+    let Some((stored, lexical, covered, generation)) = stored else {
         return Err(SearchFailure::MissingSnapshot.into());
     };
     identity.require_match(stored, dimensions)?;
@@ -712,6 +718,9 @@ fn require_writable(
     }
     if !write.full && !covered {
         return Err(SearchFailure::CoverageRequired.into());
+    }
+    if write.base_generation.is_some_and(|base| base != generation) {
+        return Err(SearchFailure::SnapshotChanged.into());
     }
     Ok(())
 }
@@ -742,9 +751,9 @@ pub(super) fn write_sqlite(
             rusqlite::params![root, identity.backend, identity.fingerprint, dimensions],
         )?;
     }
-    let stored: Option<(String, String, i32, bool, bool)> = transaction
+    let stored: Option<(String, String, i32, bool, bool, i64)> = transaction
         .query_row(
-            "SELECT backend, fingerprint, dimensions, lexical, rules_sha256 IS NOT NULL
+            "SELECT backend, fingerprint, dimensions, lexical, rules_sha256 IS NOT NULL, generation
              FROM repositories WHERE root = ?1",
             [root],
             |row| {
@@ -754,6 +763,7 @@ pub(super) fn write_sqlite(
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )
@@ -762,15 +772,16 @@ pub(super) fn write_sqlite(
         identity,
         dimensions,
         write,
-        stored
-            .as_ref()
-            .map(|(backend, fingerprint, width, lexical, covered)| {
+        stored.as_ref().map(
+            |(backend, fingerprint, width, lexical, covered, generation)| {
                 (
                     (backend.as_str(), fingerprint.as_str(), *width),
                     *lexical,
                     *covered,
+                    *generation,
                 )
-            }),
+            },
+        ),
     )?;
     let prior: HashMap<String, (String, i64)> = {
         let mut statement =
@@ -879,7 +890,8 @@ pub(super) fn write_sqlite(
     transaction.execute(
         "UPDATE repositories SET lexical = 1, revision = ?2, rules = ?3, rules_sha256 = ?4,
              eligible_files = ?5, indexed_files = (SELECT count(*) FROM files WHERE root = ?1),
-             updated_at = ?6, indexed_at = CASE WHEN ?7 THEN ?6 ELSE indexed_at END
+             updated_at = ?6, indexed_at = CASE WHEN ?7 THEN ?6 ELSE indexed_at END,
+             generation = generation + 1
          WHERE root = ?1",
         rusqlite::params![
             root,
@@ -923,7 +935,7 @@ pub(super) fn write_postgres(
     }
     // Serialize identity checks and snapshot changes for the same root.
     let stored = transaction.query_opt(
-        "SELECT backend, fingerprint, dimensions, lexical, rules_sha256 IS NOT NULL
+        "SELECT backend, fingerprint, dimensions, lexical, rules_sha256 IS NOT NULL, generation
          FROM cidx_rust.repositories WHERE root = $1 FOR UPDATE",
         &[&root],
     )?;
@@ -934,6 +946,7 @@ pub(super) fn write_postgres(
                 (row.try_get(0)?, row.try_get(1)?, row.try_get(2)?),
                 row.try_get(3)?,
                 row.try_get(4)?,
+                row.try_get(5)?,
             ))
         })
         .transpose()?;
@@ -1020,7 +1033,8 @@ pub(super) fn write_postgres(
         "UPDATE cidx_rust.repositories SET lexical = true, revision = $2, rules = $3,
              rules_sha256 = $4, eligible_files = $5,
              indexed_files = (SELECT count(*) FROM cidx_rust.files WHERE root = $1),
-             updated_at = $6, indexed_at = CASE WHEN $7 THEN $6 ELSE indexed_at END
+             updated_at = $6, indexed_at = CASE WHEN $7 THEN $6 ELSE indexed_at END,
+             generation = generation + 1
          WHERE root = $1",
         &[
             &root,
@@ -1064,6 +1078,7 @@ pub(crate) fn full_write(rows: Vec<IndexedEmbedding>) -> WriteSet {
         removed_commits: Vec::new(),
         rows,
         written_at: 1_000,
+        base_generation: None,
     }
 }
 
@@ -1440,6 +1455,7 @@ pub(crate) mod shared_checks {
                 eligible_files: 2,
             },
             written_at: 5_000,
+            base_generation: None,
         }
     }
 
@@ -1482,7 +1498,7 @@ pub(crate) mod shared_checks {
         assert_eq!(coverage.indexed_at, Some(1_000));
 
         let other = identity("two");
-        let edit = change(
+        let mut edit = change(
             &[("edit.rs", "sha-edit-2", 1), ("new.rs", "sha-new", 0)],
             &["gone.rs"],
             vec![chunk("edit.rs", 0, "fn after() {}"), commit("c2")],
@@ -1497,6 +1513,24 @@ pub(crate) mod shared_checks {
             )),
             SearchFailure::ModelMismatch(_)
         ));
+        // A write planned before another landed must not overwrite it.
+        edit.base_generation = Some(before.generation - 1);
+        assert!(matches!(
+            failure(write(
+                target,
+                root,
+                &model,
+                ModelPolicy::RequireMatch,
+                &edit
+            )),
+            SearchFailure::SnapshotChanged
+        ));
+        let unchanged = read_state(target, root).unwrap().unwrap().snapshot.unwrap();
+        assert_eq!(
+            (unchanged.generation, unchanged.files.len()),
+            (before.generation, 3)
+        );
+        edit.base_generation = Some(before.generation);
         write(target, root, &model, ModelPolicy::RequireMatch, &edit).unwrap();
 
         let state = read_state(target, root).unwrap().unwrap();
@@ -1519,6 +1553,7 @@ pub(crate) mod shared_checks {
             (after.chunks, after.chunk_files, after.file_chunks),
             (2, 2, 2)
         );
+        assert_eq!(after.generation, before.generation + 1);
         assert_eq!(after.commits, ["c2"]);
         let coverage = after.coverage.unwrap();
         assert_eq!(
