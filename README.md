@@ -22,7 +22,7 @@ cargo run -- scan [DIRECTORY]
 
 `scan` defaults to the current directory. It reports eligible `.rs` files with repository-relative paths and byte counts. It also reports entries skipped for credential filenames or contents, binary or invalid UTF-8 data, or sizes above 512 KiB. Credential findings name the matching rules. The scan is local and read-only. Detection uses format and value heuristics.
 
-The walker applies soft build and dependency defaults, then `.gitignore` files from the root down, then the root `.indexignore`. Use `.indexignore` negations to override ignore rules and reopen an excluded directory before including files in it. Git metadata, local index databases, sensitive paths, and symlinks are excluded independently of ignore negations. Ignore rules apply from the selected directory down. Read errors, invalid ignore rules, and non-UTF-8 candidate paths fail the scan.
+The walker applies soft build and dependency defaults, then `.gitignore` files from the root down, then the root `.indexignore`. Use `.indexignore` negations to override ignore rules and reopen an excluded directory before including files in it. Git metadata, local index databases, sensitive paths, and symlinks are excluded independently of ignore negations. Ignore rules apply from the selected directory down. Git-local and global excludes are outside that rule set. Read errors, invalid ignore rules, and non-UTF-8 candidate paths fail the scan.
 
 ## Commit subjects
 
@@ -51,6 +51,8 @@ cargo run -- init --postgres
 `init` creates or validates the versioned Rust index schema. SQLite defaults to `.cidx-rust.db` and rejects databases owned by another application. The PostgreSQL form reads `CIDX_DATABASE_URL`, requires a Unix-domain socket, and uses a dedicated `cidx_rust` schema in the selected database.
 
 ## Development
+
+The minimum Rust version is 1.91.
 
 Fresh source builds, including CI, require SSH read access to the pinned gemlet repository on `git.fugl.dev`. The CLI contract tests use a synthetic tokenizer fixture and run without a model cache.
 
