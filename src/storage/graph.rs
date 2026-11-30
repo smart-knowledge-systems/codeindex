@@ -330,7 +330,7 @@ pub(super) fn postgres_inputs(
 
 /// Rows per statement, so one bind message stays small on large repositories.
 #[cfg(any(feature = "inference", test))]
-const POSTGRES_BATCH: usize = 5_000;
+pub(super) const POSTGRES_BATCH: usize = 5_000;
 
 #[cfg(any(feature = "inference", test))]
 pub(super) fn write_postgres(

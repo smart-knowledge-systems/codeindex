@@ -287,6 +287,9 @@ pub(crate) struct UpdateReport {
     /// re-embed them. `status` lists them among the changed files, and an update that re-embeds
     /// them completes the graph.
     graph_pending_files: usize,
+    /// The snapshot had no directory summaries, as after the schema 6 upgrade. Every write
+    /// rebuilds them from all stored files, so this update recorded them for every directory.
+    summaries_backfilled: bool,
     /// Named paths that are neither eligible nor stored, such as a typo or an excluded file.
     unknown: Vec<String>,
     /// The walker rules differ from the snapshot's, so the update considered every file.
@@ -557,6 +560,7 @@ pub(crate) fn update(
         graph_backfilled: backfill,
         graph_complete: !backfill || references_complete,
         graph_pending_files: graph_pending,
+        summaries_backfilled: !state.summaries,
         unknown: plan.unknown,
         rules_changed,
         commit_too_large,
@@ -755,8 +759,21 @@ mod tests {
         assert_eq!(coverage.max_tokens, Some(64));
     }
 
-    /// Rewrites a schema 5 SQLite index to the schema 4 shape, as before the graph migration.
+    /// Rewrites a schema 6 SQLite index to the schema 5 shape, as before directory summaries.
+    fn downgrade_to_schema_5(db: &Path) {
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE directories;
+                 ALTER TABLE repositories DROP COLUMN summaries;
+                 PRAGMA user_version = 5;",
+            )
+            .unwrap();
+    }
+
+    /// Rewrites a schema 6 SQLite index to the schema 4 shape, as before the graph migration.
     fn downgrade_to_schema_4(db: &Path) {
+        downgrade_to_schema_5(db);
         rusqlite::Connection::open(db)
             .unwrap()
             .execute_batch(
@@ -889,6 +906,151 @@ mod tests {
                 ("c.py".to_owned(), "b".to_owned()),
             ]
         );
+    }
+
+    /// Summaries follow the snapshot through a full index, a limited update that edits and
+    /// deletes files, an update that drops newly excluded files, and the schema 6 upgrade, and a
+    /// generated AGENTS.md reads as fresh until the code it describes changes.
+    #[test]
+    fn rebuilds_directory_summaries_with_each_snapshot_write() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repository = scratch.path().join("repo");
+        std::fs::create_dir_all(repository.join("src")).unwrap();
+        std::fs::create_dir_all(repository.join("docs")).unwrap();
+        git(&repository, &["init", "-q"]);
+        std::fs::write(
+            repository.join("src/lib.rs"),
+            "fn alpha() {}
+fn beta() {}
+",
+        )
+        .unwrap();
+        std::fs::write(
+            repository.join("src/old.rs"),
+            "fn old() {}
+",
+        )
+        .unwrap();
+        std::fs::write(
+            repository.join("docs/guide.md"),
+            "# Guide
+
+How to use it.
+",
+        )
+        .unwrap();
+        git(&repository, &["add", "."]);
+        git(&repository, &["commit", "-qm", "initial"]);
+        let db = scratch.path().join("index.db");
+        let location = Location::open(&repository, Some(&db), false).unwrap();
+        let tokenizer = FullTokenizer::from_file(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/word-level-tokenizer.json"
+        )))
+        .unwrap();
+        let model = FixtureModel(tokenizer);
+        let identity = shared_checks::identity("one");
+        persist_with(
+            &location,
+            &model,
+            &identity,
+            64,
+            ModelPolicy::RequireMatch,
+            1_000,
+        )
+        .unwrap();
+        let summaries =
+            || storage::read_summaries(location.target(), &location.key).map(|s| s.directories);
+        let indexed = summaries().unwrap();
+        assert_eq!(indexed.keys().collect::<Vec<_>>(), [".", "docs", "src"]);
+        assert_eq!(
+            indexed["src"],
+            "2 files (rs 2). Declares: alpha, old, beta."
+        );
+        assert_eq!(indexed["docs"], "1 file (md 1). Sections: Guide.");
+        let stored = storage::read_summaries(location.target(), &location.key).unwrap();
+        let agents_md = crate::intent::intent(&stored, crate::intent::DEFAULT_LIMIT).markdown;
+        let fresh = crate::intent::drift(&stored, &agents_md, "AGENTS.md".into(), 0.3);
+        assert_eq!((fresh.fresh, fresh.stale), (3, 0));
+
+        std::fs::write(
+            repository.join("src/lib.rs"),
+            "fn alpha() {}
+fn beta() {}
+fn gamma() {}
+",
+        )
+        .unwrap();
+        std::fs::remove_file(repository.join("src/old.rs")).unwrap();
+        let limited = named(&["src/lib.rs", "src/old.rs"]);
+        update(&location, &model, &identity, &limited, 2_000).unwrap();
+        let updated = summaries().unwrap();
+        assert_eq!(
+            updated["src"],
+            "1 file (rs 1). Declares: alpha, beta, gamma."
+        );
+        let stored = storage::read_summaries(location.target(), &location.key).unwrap();
+        let drifted = crate::intent::drift(&stored, &agents_md, "AGENTS.md".into(), 0.3);
+        let statuses: Vec<(&str, crate::intent::DriftStatus)> = drifted
+            .sections
+            .iter()
+            .map(|section| (section.path.as_str(), section.status))
+            .collect();
+        assert_eq!(
+            statuses,
+            [
+                (".", crate::intent::DriftStatus::Fresh),
+                ("docs", crate::intent::DriftStatus::Fresh),
+                ("src", crate::intent::DriftStatus::Stale),
+            ]
+        );
+
+        std::fs::write(repository.join(".indexignore"), "docs/\n").unwrap();
+        update(
+            &location,
+            &model,
+            &identity,
+            &UpdateRequest::default(),
+            3_000,
+        )
+        .unwrap();
+        let excluded = summaries().unwrap();
+        assert_eq!(excluded.keys().collect::<Vec<_>>(), [".", "src"]);
+        assert_eq!(excluded["."], "1 subdirectory (src).");
+
+        downgrade_to_schema_5(&db);
+        assert!(matches!(
+            summaries().unwrap_err().downcast_ref(),
+            Some(storage::SummaryFailure::SummariesRequired)
+        ));
+        let status = health::status(&location).unwrap();
+        assert!(!status.summaries);
+        let report = serde_json::to_value(
+            update(
+                &location,
+                &model,
+                &identity,
+                &UpdateRequest::default(),
+                4_000,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["summaries_backfilled"], true);
+        assert_eq!(report["files_embedded"], serde_json::json!([]));
+        assert_eq!(summaries().unwrap(), excluded);
+        let report = serde_json::to_value(
+            update(
+                &location,
+                &model,
+                &identity,
+                &UpdateRequest::default(),
+                5_000,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["summaries_backfilled"], false);
     }
 
     /// Runs the shared check policies on a fresh status, with the model check skipped.

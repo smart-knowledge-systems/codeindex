@@ -205,6 +205,24 @@ struct ImpactParameters {
     limit: Option<usize>,
 }
 
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct IntentParameters {
+    /// Most directory sections, shallowest first, from 1 to 5000. Defaults to 500.
+    limit: Option<usize>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DriftParameters {
+    /// Largest drift, 1 minus similarity, that a section may have and stay fresh, from 0 to 1.
+    /// Defaults to 0.3.
+    threshold: Option<f64>,
+    /// Repository-relative path of the AGENTS.md to compare. Defaults to AGENTS.md.
+    #[serde(alias = "agentsMdPath")]
+    agents_md_path: Option<String>,
+}
+
 /// A graph question, answered from the stored snapshot without the model.
 enum GraphWork {
     Importers(String, KindFilter, usize),
@@ -233,6 +251,9 @@ enum Work {
     Check(health::CheckOptions),
     Health,
     Graph(GraphWork),
+    Intent(usize),
+    /// Compares the repository-relative AGENTS.md with the summaries at a threshold.
+    Drift(String, f64),
 }
 
 struct Job {
@@ -488,6 +509,38 @@ impl Server {
             Err(error) => tool_error(error.to_string()),
         }
     }
+
+    #[tool(
+        description = "Generate AGENTS.md Markdown with one section per indexed directory, shallowest first, from the deterministic directory summaries the index stores: file counts by extension, subdirectories, declared names and Markdown section titles. Returns {markdown, directories, total, truncated} and writes nothing. Same operation as cidx intent.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn intent(&self, Parameters(args): Parameters<IntentParameters>) -> CallToolResult {
+        match crate::intent::limit(args.limit.unwrap_or(crate::intent::DEFAULT_LIMIT)) {
+            Ok(limit) => self.submit(Work::Intent(limit)).await,
+            Err(error) => tool_error(error.to_string()),
+        }
+    }
+
+    #[tool(
+        description = "Compare each section of the repository's AGENTS.md with the stored summary of its directory. A section is fresh when 1 minus the word similarity is at most threshold, stale otherwise, and missing when it is empty or its directory has no summary. Also lists summarized directories without a section. Same operation as cidx drift.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn drift(&self, Parameters(args): Parameters<DriftParameters>) -> CallToolResult {
+        let request =
+            crate::intent::threshold(args.threshold.unwrap_or(crate::intent::DEFAULT_THRESHOLD))
+                .map_err(|error| error.to_string())
+                .and_then(|threshold| {
+                    let path = args
+                        .agents_md_path
+                        .as_deref()
+                        .unwrap_or(crate::intent::AGENTS_MD);
+                    Ok((freshness::normalize_path(path)?, threshold))
+                });
+        match request {
+            Ok((path, threshold)) => self.submit(Work::Drift(path, threshold)).await,
+            Err(error) => tool_error(error),
+        }
+    }
 }
 
 impl Server {
@@ -523,6 +576,9 @@ fn search_diagnostic(error: &(dyn Error + 'static), fallback: &str) -> String {
         return failure.to_string();
     }
     if let Some(failure) = error.downcast_ref::<QueryError>() {
+        return failure.to_string();
+    }
+    if let Some(failure) = error.downcast_ref::<storage::SummaryFailure>() {
         return failure.to_string();
     }
     match error.downcast_ref::<SearchFailure>() {
@@ -633,8 +689,35 @@ fn run(
             .map_err(Into::into)
             .and_then(|()| storage::read_graph(location.target(), &location.key))
             .and_then(|graph| answer(&graph, work)),
+        Work::Intent(limit) => scope
+            .ensure_current()
+            .map_err(Into::into)
+            .and_then(|()| storage::read_summaries(location.target(), &location.key))
+            .and_then(|stored| json(crate::intent::intent(&stored, limit))),
+        Work::Drift(path, threshold) => scope
+            .ensure_current()
+            .map_err(Into::into)
+            .and_then(|()| storage::read_summaries(location.target(), &location.key))
+            .and_then(|stored| {
+                let text = read_agents_md(location, &path)?;
+                json(crate::intent::drift(&stored, &text, path, threshold))
+            }),
     };
     encoded.map_err(|error| search_diagnostic(error.as_ref(), fallback))
+}
+
+/// Reads a repository-relative AGENTS.md through the pinned root, naming only that path when the
+/// read fails.
+fn read_agents_md(location: &crate::location::Location, path: &str) -> Result<String, QueryError> {
+    let file = location.root.open_file(path).map_err(|error| {
+        QueryError(if error.kind() == std::io::ErrorKind::NotFound {
+            format!("{path} not found. Generate it with cidx intent --out AGENTS.md")
+        } else {
+            format!("could not open {path} as a regular file inside the repository")
+        })
+    })?;
+    crate::intent::read_bounded(file.into_std())
+        .map_err(|error| QueryError(format!("could not read {path}: {error}")))
 }
 
 fn answer(graph: &StoredGraph, work: GraphWork) -> Result<serde_json::Value, Box<dyn Error>> {

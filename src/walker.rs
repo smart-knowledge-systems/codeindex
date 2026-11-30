@@ -292,6 +292,20 @@ impl ScanRoot {
         Ok(())
     }
 
+    /// Opens a repository-relative regular file through the pinned root, so neither `..` nor a
+    /// symlink can reach outside it.
+    pub(super) fn open_file(&self, relative: &str) -> io::Result<File> {
+        let path = Path::new(relative);
+        let (parent, name) = match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => (parent, name),
+            _ => return Err(io::Error::other("expected a file path")),
+        };
+        if parent.as_os_str().is_empty() {
+            return open_regular(&self.dir, name);
+        }
+        open_regular(&self.dir.open_dir(parent)?, name)
+    }
+
     pub(super) fn visit(
         &self,
         accept: impl FnMut(&str, &str) -> Result<(), Box<dyn Error>>,

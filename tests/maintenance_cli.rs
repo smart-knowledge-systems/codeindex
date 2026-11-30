@@ -184,6 +184,8 @@ fn reports_status_and_fails_checks_until_the_index_is_current() {
         String::from_utf8_lossy(&check.stdout)
     );
     assert!(String::from_utf8_lossy(&check.stdout).contains("[ok] freshness"));
+    // The fixture writes rows without the summaries an index write records, which only warns.
+    assert!(String::from_utf8_lossy(&check.stdout).contains("[warn] summaries"));
 
     std::fs::write(fixture.repository.join("a.rs"), "fn changed() {}\n").unwrap();
     std::fs::write(fixture.repository.join("c.rs"), "fn c() {}\n").unwrap();
@@ -217,7 +219,7 @@ fn reports_status_and_fails_checks_until_the_index_is_current() {
 
     let health = json(&fixture.run("health", &[]));
     assert_eq!(health["connection_ok"], true);
-    assert_eq!(health["schema_version"], 5);
+    assert_eq!(health["schema_version"], 6);
     assert_eq!(health["files"], 2);
 
     // A partial snapshot fails coverage even when the working tree matches it.

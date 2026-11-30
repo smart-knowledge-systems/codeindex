@@ -1447,6 +1447,7 @@ mod tests {
             },
         );
         crate::storage::shared_checks::check_graph_writes(target);
+        crate::storage::shared_checks::check_summary_writes(target);
         crate::storage::shared_checks::check_prune(target, || {
             let mut client = super::super::connect_postgres(&connection).unwrap();
             client

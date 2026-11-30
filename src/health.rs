@@ -33,6 +33,8 @@ pub(crate) struct Counts {
     pub(crate) chunks: u64,
     pub(crate) commits: u64,
     pub(crate) edges: storage::EdgeCounts,
+    /// Directories with a stored summary.
+    pub(crate) directories: u64,
 }
 
 #[derive(Serialize)]
@@ -99,6 +101,8 @@ pub(crate) struct StatusReport {
     pub(crate) keyword_search: bool,
     /// Every file's import, call and inheritance edges are stored.
     pub(crate) graph: bool,
+    /// The last write stored directory summaries for `cidx intent` and `cidx drift`.
+    pub(crate) summaries: bool,
     pub(crate) counts: Option<Counts>,
     pub(crate) coverage: Option<CoverageView>,
     pub(crate) head: Option<String>,
@@ -234,11 +238,13 @@ pub(crate) fn assess(
         model: snapshot.map(|snapshot| snapshot.identity.clone()),
         keyword_search: snapshot.is_some_and(|snapshot| snapshot.lexical),
         graph: snapshot.is_some_and(|snapshot| snapshot.graph),
+        summaries: snapshot.is_some_and(|snapshot| snapshot.summaries),
         counts: snapshot.map(|snapshot| Counts {
             files: snapshot.files.len() as u64,
             chunks: snapshot.chunks,
             commits: snapshot.commits.len() as u64,
             edges: snapshot.edges.clone(),
+            directories: snapshot.directories,
         }),
         coverage: coverage.map(CoverageView::of),
         revision_matches_head: coverage.map(|coverage| coverage.revision == head),
@@ -288,6 +294,14 @@ impl StatusReport {
                     output,
                     "Graph: incomplete, {} edges stored. Search runs without graph ranks; run cidx update or cidx index to record every file's references",
                     edges.total()
+                );
+            }
+            if self.summaries {
+                let _ = writeln!(output, "Summaries: {} directories", counts.directories);
+            } else {
+                let _ = writeln!(
+                    output,
+                    "Summaries: none. Run cidx update or cidx index to build directory summaries from the stored files"
                 );
             }
         }
@@ -484,6 +498,16 @@ pub(crate) fn evaluate(
             ));
             let current = status.revision_matches_head == Some(true);
             results.push(result(
+                "summaries",
+                Severity::Warning,
+                fails(!status.summaries),
+                if status.summaries {
+                    format!("{} directories have a summary", counts.directories)
+                } else {
+                    "the snapshot has no directory summaries. Run cidx update to build them from the stored files".to_owned()
+                },
+            ));
+            results.push(result(
                 "revision",
                 Severity::Warning,
                 fails(!current),
@@ -566,6 +590,8 @@ pub(crate) struct HealthReport {
     pub(crate) commits: u64,
     /// Stored graph edges, 0 when the snapshot has no graph.
     pub(crate) edges: u64,
+    /// Directories with a stored summary.
+    pub(crate) directories: u64,
     pub(crate) last_indexed_at: Option<String>,
     pub(crate) last_updated_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -584,6 +610,7 @@ pub(crate) fn health(location: &Location) -> HealthReport {
         chunks: 0,
         commits: 0,
         edges: 0,
+        directories: 0,
         last_indexed_at: None,
         last_updated_at: None,
         error,
@@ -604,6 +631,7 @@ pub(crate) fn health(location: &Location) -> HealthReport {
         chunks: snapshot.map_or(0, |snapshot| snapshot.chunks),
         commits: snapshot.map_or(0, |snapshot| snapshot.commits.len() as u64),
         edges: snapshot.map_or(0, |snapshot| snapshot.edges.total()),
+        directories: snapshot.map_or(0, |snapshot| snapshot.directories),
         last_indexed_at: coverage
             .and_then(|coverage| coverage.indexed_at)
             .map(timestamp::format_iso),
@@ -834,6 +862,8 @@ mod tests {
                 lexical: true,
                 graph: true,
                 edges: Default::default(),
+                summaries: true,
+                directories: 1,
                 coverage: Some(StoredCoverage {
                     revision: Some(HEAD.into()),
                     rules_sha256: rules_sha256.into(),
@@ -941,11 +971,26 @@ mod tests {
                 ("reindex", Outcome::Pass),
                 ("coverage", Outcome::Pass),
                 ("freshness", Outcome::Fail),
+                ("summaries", Outcome::Pass),
                 ("revision", Outcome::Fail),
                 ("model", Outcome::Pass),
             ]
         );
         assert!(report.text().contains("[warn] revision"));
+        let mut unsummarized =
+            snapshot(&[("a.rs", "fn old() {}"), ("b.rs", "fn b() {}")], &rules, 2);
+        unsummarized.snapshot.as_mut().unwrap().summaries = false;
+        let without = assess("/r", "sqlite", Some(&unsummarized), None, &tree);
+        let tolerant_of_one = CheckOptions {
+            max_stale_files: Some(1),
+        };
+        let warned = evaluate(&without, &ModelCheck::Matched, &tolerant_of_one, 0);
+        assert!(warned.passed, "missing summaries only warn");
+        assert!(
+            warned.text().contains("[warn] summaries"),
+            "{}",
+            warned.text()
+        );
 
         let tolerant = CheckOptions {
             max_stale_files: Some(1),

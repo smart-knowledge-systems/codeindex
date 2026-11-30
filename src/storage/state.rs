@@ -3,6 +3,7 @@ use std::{collections::BTreeMap, error::Error, io};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 
+use super::summaries::SUMMARY_SCHEMA_VERSION;
 use super::{
     POSTGRES_FORMAT_ID, SCHEMA_VERSION, SqliteState, Target, check_sqlite_header, check_version,
     postgres_config, sqlite_state,
@@ -51,6 +52,10 @@ pub(crate) struct SnapshotState {
     /// Every file's references are stored as edges.
     pub(crate) graph: bool,
     pub(crate) edges: super::EdgeCounts,
+    /// The last write stored directory summaries.
+    pub(crate) summaries: bool,
+    /// Stored directory summaries.
+    pub(crate) directories: u64,
     pub(crate) coverage: Option<StoredCoverage>,
     pub(crate) chunks: u64,
     /// Distinct files with at least one stored chunk.
@@ -225,6 +230,16 @@ fn read_sqlite_state(
     } else {
         (false, super::EdgeCounts::default())
     };
+    let (summaries, directories): (bool, i64) = if version >= SUMMARY_SCHEMA_VERSION {
+        transaction.query_row(
+            "SELECT summaries, (SELECT count(*) FROM directories WHERE root = ?1)
+             FROM repositories WHERE root = ?1",
+            [root],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?
+    } else {
+        (false, 0)
+    };
     let file_chunks: i64 = if version >= 4 {
         transaction.query_row(
             "SELECT coalesce(sum(chunks), 0) FROM files WHERE root = ?1",
@@ -260,6 +275,8 @@ fn read_sqlite_state(
             lexical: repository.lexical,
             graph,
             edges,
+            summaries,
+            directories: u64::try_from(directories)?,
             chunks: u64::try_from(chunks)?,
             chunk_files: u64::try_from(chunk_files)?,
             file_chunks: u64::try_from(file_chunks)?,
@@ -377,6 +394,16 @@ fn read_postgres_state(connection: &str, root: &str) -> Result<Option<IndexState
     } else {
         (false, super::EdgeCounts::default())
     };
+    let (summaries, directories): (bool, i64) = if version >= SUMMARY_SCHEMA_VERSION {
+        let row = transaction.query_one(
+            "SELECT summaries, (SELECT count(*) FROM cidx_rust.directories WHERE root = $1)
+             FROM cidx_rust.repositories WHERE root = $1",
+            &[&root],
+        )?;
+        (row.try_get(0)?, row.try_get(1)?)
+    } else {
+        (false, 0)
+    };
     let file_chunks: i64 = if version >= 4 {
         transaction
             .query_one(
@@ -417,6 +444,8 @@ fn read_postgres_state(connection: &str, root: &str) -> Result<Option<IndexState
             lexical: repository.lexical,
             graph,
             edges,
+            summaries,
+            directories: u64::try_from(directories)?,
             chunks: u64::try_from(counts.try_get::<_, i64>(0)?)?,
             chunk_files: u64::try_from(counts.try_get::<_, i64>(1)?)?,
             file_chunks: u64::try_from(file_chunks)?,
