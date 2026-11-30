@@ -95,7 +95,38 @@ impl IndexedEmbedding {
     fn body_terms(&self) -> Vec<String> {
         crate::lexical::terms(&self.content)
     }
+
+    /// Name and body terms within the shared limits, names first, so SQLite and PostgreSQL
+    /// index the same terms.
+    fn keyword_terms(&self) -> (Vec<String>, Vec<String>) {
+        let mut budget = (MAX_INDEXED_TERMS, MAX_INDEXED_TERM_BYTES);
+        let mut fits = |term: &String| {
+            let fit = budget.0 > 0 && term.len() < budget.1;
+            if fit {
+                budget = (budget.0 - 1, budget.1 - term.len() - 1);
+            }
+            fit
+        };
+        let names = self
+            .name_terms()
+            .into_iter()
+            .take_while(&mut fits)
+            .collect();
+        let body = self
+            .body_terms()
+            .into_iter()
+            .take_while(&mut fits)
+            .collect();
+        (names, body)
+    }
 }
+
+/// PostgreSQL's highest tsvector position. Both backends keep at most this many terms per chunk.
+#[cfg(any(feature = "inference", test))]
+const MAX_INDEXED_TERMS: usize = TSVECTOR_MAX_POSITION;
+/// Keeps a chunk's term text, with separators, well under PostgreSQL's 1 MiB tsvector limit.
+#[cfg(any(feature = "inference", test))]
+const MAX_INDEXED_TERM_BYTES: usize = 512 * 1024;
 
 /// One FTS5 token per indexed root. Matching it keeps keyword lookups inside the root through
 /// the full-text index, while the UNINDEXED `root` column stays the exact filter.
@@ -549,9 +580,10 @@ pub(super) fn write_sqlite(
                 row.content,
                 bytes,
             ])?;
+            let (names, body) = row.keyword_terms();
             insert_terms.execute(rusqlite::params![
-                row.name_terms().join(" "),
-                row.body_terms().join(" "),
+                names.join(" "),
+                body.join(" "),
                 scope,
                 root,
                 row.kind,
@@ -611,6 +643,7 @@ pub(super) fn write_postgres(
     for row in rows {
         let components: Vec<_> = row.embedding.iter().map(f32::to_string).collect();
         let vector = format!("[{}]", components.join(","));
+        let (names, body) = row.keyword_terms();
         transaction.execute(
             &insert,
             &[
@@ -623,7 +656,7 @@ pub(super) fn write_postgres(
                 &row.end_line.map(i64::try_from).transpose()?,
                 &row.symbol,
                 &row.content,
-                &tsvector_literal(&row.name_terms(), &row.body_terms()),
+                &tsvector_literal(&names, &body),
                 &vector,
             ],
         )?;
@@ -683,6 +716,35 @@ mod snapshot_tests {
         assert_eq!(literal.split(' ').count(), TSVECTOR_MAX_POSITION);
         assert!(literal.contains(&format!(":{TSVECTOR_MAX_POSITION}")));
         assert!(tsvector_literal(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn caps_indexed_terms_by_count_and_bytes_with_names_first() {
+        let row = |title: &str, content: String| IndexedEmbedding {
+            kind: "chunk",
+            key: "a.rs".into(),
+            ordinal: 0,
+            title: title.into(),
+            start_line: Some(1),
+            end_line: Some(1),
+            symbol: None,
+            content,
+            embedding: vec![1.0],
+        };
+        let many = (0..MAX_INDEXED_TERMS + 10)
+            .map(|index| format!("t{index}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let (names, body) = row("title", many).keyword_terms();
+        assert_eq!(names, ["rs", "title"]);
+        assert_eq!(names.len() + body.len(), MAX_INDEXED_TERMS);
+        assert_eq!(body[0], "t0");
+
+        let long_terms = format!("{} ", "x".repeat(60)).repeat(MAX_INDEXED_TERMS);
+        let (names, body) = row("title", long_terms).keyword_terms();
+        let bytes: usize = names.iter().chain(&body).map(|term| term.len() + 1).sum();
+        assert!(bytes <= MAX_INDEXED_TERM_BYTES);
+        assert!(body.len() < MAX_INDEXED_TERMS - names.len());
     }
 
     #[test]
