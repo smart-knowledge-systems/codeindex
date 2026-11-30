@@ -291,7 +291,7 @@ fn coverage<'a>(
 ) -> Coverage {
     let labeled: BTreeSet<_> = labeled.collect();
     let labeled_files = labeled.len();
-    let Some(indexed) = indexed_files else {
+    let Some(indexed) = indexed_files.filter(|_| labeled_files > 0) else {
         return Coverage::Unknown { labeled_files };
     };
     let missing_files: Vec<_> = labeled
@@ -540,6 +540,11 @@ mod tests {
         assert_eq!(ident_summary.at_k[&1].hit, 1.0);
         assert_eq!(ident_summary.latency.cold_ms, None);
         assert_eq!(ident_summary.latency.warm_median_ms, Some(10.0));
+        let empty = metrics(&pairs[..1], Some(&indexed), &k, Some(Kind::Ident));
+        assert!(matches!(
+            empty.coverage,
+            Coverage::Unknown { labeled_files: 0 }
+        ));
     }
 
     #[test]
