@@ -26,7 +26,7 @@ The queries come from the TypeScript eval sets `eval/dataset.json` and `eval/cro
 - `recall` at each k: the mean share of each query's labeled files found in the top k.
 - `mrr_at_10`: the mean reciprocal rank of the first labeled file, counting zero beyond rank 10.
 - `coverage`: whether every labeled file is in the index. A `partial` status lists the missing files and the command prints `PARTIAL INDEX` to stderr. An `unknown` status means the results carried no file inventory or the slice has no queries. Either status still prints the report but makes the command exit non-zero unless `--allow-partial` is passed. Treat scores from either as incomplete.
-- `latency`: `cold_ms` is the first query, `warm_median_ms` and `warm_p95_ms` cover the rest. The p95 uses the nearest rank. In live mode the cold time includes resolving the index and loading the model.
+- `latency`: `cold_ms` is the run's first query. Overall always reports it, and a kind's slice reports it only when the run's first query is of that kind, otherwise null. `warm_median_ms` and `warm_p95_ms` cover the slice's other queries. The p95 uses the nearest rank. In live mode the cold time includes resolving the index and loading the model.
 
 `--k` takes comma-separated cutoffs and defaults to `1,5,10`. Live search returns at most 50 files, so live cutoffs must be 50 or less.
 
@@ -83,12 +83,12 @@ cargo run --locked -- eval --dataset eval/codeindex-0732641.json --results "$SCR
 
 ## Produce Gortex results
 
-These steps have not been run. Gortex is cloned at `~/code/public/gortex`. Its `gortex eval recall` command scores symbol IDs against its own fixture format and reports only aggregates, so drive its search tool once per query instead and record the file of each result in rank order.
+These steps have not been run. Set `GORTEX_SRC` to a Gortex checkout. Its `gortex eval recall` command scores symbol IDs against its own fixture format and reports only aggregates, so drive its search tool once per query instead and record the file of each result in rank order.
 
 Build Gortex, then track and index only the scratch corpus:
 
 ```sh
-(cd ~/code/public/gortex && go build -o "$SCRATCH/gortex" ./cmd/gortex)
+(cd "$GORTEX_SRC" && go build -o "$SCRATCH/gortex" ./cmd/gortex)
 "$SCRATCH/gortex" daemon start
 "$SCRATCH/gortex" track "$SCRATCH/corpus"
 "$SCRATCH/gortex" status
