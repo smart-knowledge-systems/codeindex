@@ -367,8 +367,9 @@ pub(crate) enum ModelCheck {
 }
 
 pub(crate) struct CheckOptions {
-    /// Differing working-tree files tolerated before the freshness policy fails.
-    pub(crate) max_stale_files: usize,
+    /// Differing working-tree files tolerated before the freshness policy fails. Without a
+    /// limit, freshness only warns, since uncommitted edits are normal between updates.
+    pub(crate) max_stale_files: Option<usize>,
 }
 
 /// Applies the health policies to a status report.
@@ -433,19 +434,26 @@ pub(crate) fn evaluate(
                     counts.files, coverage.eligible_files
                 ),
             ));
-            let stale = tree.rules_changed || tree.differing() > options.max_stale_files;
+            let (severity, allowed) = match options.max_stale_files {
+                Some(limit) => (Severity::Error, limit),
+                None => (Severity::Warning, 0),
+            };
+            let stale = tree.rules_changed || tree.differing() > allowed;
             results.push(result(
                 "freshness",
-                Severity::Error,
+                severity,
                 fails(stale),
                 format!(
-                    "{} of {} eligible files differ from the index ({} changed, {} added, {} removed; at most {} allowed){}",
+                    "{} of {} eligible files differ from the index ({} changed, {} added, {} removed; {}){}",
                     tree.differing(),
                     tree.eligible_files,
                     tree.changed,
                     tree.added,
                     tree.removed,
-                    options.max_stale_files,
+                    options.max_stale_files.map_or_else(
+                        || "pass --max-stale-files to fail on drift".to_owned(),
+                        |limit| format!("at most {limit} allowed")
+                    ),
                     if tree.rules_changed { " and the ignore rules changed" } else { "" }
                 ),
             ));
@@ -887,7 +895,9 @@ mod tests {
     fn fails_required_policies_and_tolerates_configured_staleness() {
         let (_scratch, tree) = live(&[("a.rs", "fn a() {}"), ("b.rs", "fn b() {}")]);
         let rules = tree.report.rules().sha256();
-        let strict = CheckOptions { max_stale_files: 0 };
+        let strict = CheckOptions {
+            max_stale_files: Some(0),
+        };
         let stale = snapshot(&[("a.rs", "fn old() {}"), ("b.rs", "fn b() {}")], &rules, 2);
         let status = assess("/r", "sqlite", Some(&stale), Some("2".repeat(40)), &tree);
 
@@ -906,7 +916,19 @@ mod tests {
         );
         assert!(report.text().contains("[warn] revision"));
 
-        let tolerant = CheckOptions { max_stale_files: 1 };
+        let tolerant = CheckOptions {
+            max_stale_files: Some(1),
+        };
+        let unlimited = CheckOptions {
+            max_stale_files: None,
+        };
+        let warned = evaluate(&status, &ModelCheck::Matched, &unlimited, 0);
+        assert!(warned.passed);
+        assert!(
+            warned.text().contains("[warn] freshness"),
+            "{}",
+            warned.text()
+        );
         assert!(evaluate(&status, &ModelCheck::Matched, &tolerant, 0).passed);
         let skipped = ModelCheck::Skipped("--skip-model was passed");
         assert!(evaluate(&status, &skipped, &tolerant, 0).passed);

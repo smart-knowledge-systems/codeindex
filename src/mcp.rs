@@ -141,7 +141,8 @@ struct ReindexParameters {
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct CheckParameters {
-    /// Working-tree files that may differ from the index before freshness fails. Defaults to 0.
+    /// Working-tree files that may differ from the index before freshness fails. Without it,
+    /// differing files only warn.
     #[serde(alias = "maxStaleFiles")]
     max_stale_files: Option<usize>,
 }
@@ -291,7 +292,7 @@ impl Server {
     )]
     async fn check(&self, Parameters(args): Parameters<CheckParameters>) -> CallToolResult {
         self.submit(Work::Check(health::CheckOptions {
-            max_stale_files: args.max_stale_files.unwrap_or_default(),
+            max_stale_files: args.max_stale_files,
         }))
         .await
     }
