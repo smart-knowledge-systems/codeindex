@@ -156,7 +156,7 @@ struct SearchFlags {
     #[arg(long = "top-n", visible_alias = "limit", default_value_t = retrieval::DEFAULT_LIMIT)]
     top_n: u32,
     /// Minimum fused score, from 0 to 2. Exact symbol matches score above 1.
-    #[arg(long, default_value_t = retrieval::DEFAULT_MIN_SCORE)]
+    #[arg(long, default_value_t = retrieval::DEFAULT_MIN_SCORE, allow_negative_numbers = true)]
     min_score: f64,
     /// Languages or extensions to include, such as rust,ts or .proto.
     #[arg(long, value_delimiter = ',')]

@@ -171,6 +171,11 @@ fn shares_search_option_validation_between_the_cli_and_both_mcp_tools() {
             "minimum score must be between 0 and 2",
         ),
         (
+            &["--min-score", "-0.5"][..],
+            json!({"min_score": -0.5}),
+            "minimum score must be between 0 and 2",
+        ),
+        (
             &["--top-n", "0"][..],
             json!({"limit": 0}),
             "search limit must be between 1 and 50",
