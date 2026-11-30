@@ -165,7 +165,15 @@ pub(crate) fn assess(
         ),
         (Some(snapshot), Some(coverage), Some(tree)) => {
             let stored = snapshot.files.len() as u64;
-            if stored != coverage.indexed_files
+            if snapshot.chunks != snapshot.file_chunks {
+                (
+                    Condition::Partial,
+                    format!(
+                        "the index holds {} chunk rows but its file state records {}. Run cidx index",
+                        snapshot.chunks, snapshot.file_chunks
+                    ),
+                )
+            } else if stored != coverage.indexed_files
                 || stored != coverage.eligible_files
                 || snapshot.chunk_files > stored
             {
@@ -791,6 +799,7 @@ mod tests {
                 }),
                 chunks: files.len() as u64,
                 chunk_files: files.len() as u64,
+                file_chunks: files.len() as u64,
                 commits: Vec::new(),
                 files,
             }),
@@ -838,6 +847,12 @@ mod tests {
 
         let rules_changed = snapshot(&[("a.rs", "fn a() {}"), ("b.rs", "fn b() {}")], "old", 2);
         assert_eq!(state(&rules_changed), Condition::Stale);
+
+        let mut unexplained = snapshot(&[("a.rs", "fn a() {}"), ("b.rs", "fn b() {}")], &rules, 2);
+        unexplained.snapshot.as_mut().unwrap().chunks = 3;
+        let report = assess("/r", "sqlite", Some(&unexplained), head(), &tree);
+        assert_eq!(report.state, Condition::Partial);
+        assert!(report.reason.contains("3 chunk rows"), "{}", report.reason);
 
         let mut uncovered = snapshot(&[], &rules, 0);
         uncovered.snapshot.as_mut().unwrap().coverage = None;

@@ -1515,7 +1515,10 @@ pub(crate) mod shared_checks {
                 ("new.rs", "sha-new", 5_000)
             ]
         );
-        assert_eq!((after.chunks, after.chunk_files), (2, 2));
+        assert_eq!(
+            (after.chunks, after.chunk_files, after.file_chunks),
+            (2, 2, 2)
+        );
         assert_eq!(after.commits, ["c2"]);
         let coverage = after.coverage.unwrap();
         assert_eq!(

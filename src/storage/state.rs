@@ -49,6 +49,8 @@ pub(crate) struct SnapshotState {
     pub(crate) chunks: u64,
     /// Distinct files with at least one stored chunk.
     pub(crate) chunk_files: u64,
+    /// The chunk counts the file state records, which equal `chunks` in a consistent snapshot.
+    pub(crate) file_chunks: u64,
     pub(crate) commits: Vec<String>,
     pub(crate) files: BTreeMap<String, StoredFile>,
 }
@@ -182,6 +184,15 @@ fn read_sqlite_state(
         .prepare("SELECT key FROM embeddings WHERE root = ?1 AND kind = 'commit' ORDER BY key")?
         .query_map([root], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
+    let file_chunks: i64 = if version >= 4 {
+        transaction.query_row(
+            "SELECT coalesce(sum(chunks), 0) FROM files WHERE root = ?1",
+            [root],
+            |row| row.get(0),
+        )?
+    } else {
+        0
+    };
     let files = if version >= 4 {
         let mut statement =
             transaction.prepare("SELECT path, sha256, indexed_at FROM files WHERE root = ?1")?;
@@ -207,6 +218,7 @@ fn read_sqlite_state(
             lexical: repository.1,
             chunks: u64::try_from(chunks)?,
             chunk_files: u64::try_from(chunk_files)?,
+            file_chunks: u64::try_from(file_chunks)?,
             commits,
             files,
         }),
@@ -298,6 +310,16 @@ fn read_postgres_state(connection: &str, root: &str) -> Result<Option<IndexState
         .iter()
         .map(|row| row.try_get(0))
         .collect::<Result<_, _>>()?;
+    let file_chunks: i64 = if version >= 4 {
+        transaction
+            .query_one(
+                "SELECT coalesce(sum(chunks), 0)::bigint FROM cidx_rust.files WHERE root = $1",
+                &[&root],
+            )?
+            .try_get(0)?
+    } else {
+        0
+    };
     let files = if version >= 4 {
         transaction
             .query(
@@ -327,6 +349,7 @@ fn read_postgres_state(connection: &str, root: &str) -> Result<Option<IndexState
             lexical: repository.1,
             chunks: u64::try_from(counts.try_get::<_, i64>(0)?)?,
             chunk_files: u64::try_from(counts.try_get::<_, i64>(1)?)?,
+            file_chunks: u64::try_from(file_chunks)?,
             commits,
             files,
         }),
