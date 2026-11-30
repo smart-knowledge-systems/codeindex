@@ -38,7 +38,7 @@ cargo run -- commits . --limit 20
 cargo run -- index --dry-run .
 ```
 
-The preview runs the repository scan, tokenizes eligible Rust declarations, and counts recent redacted commit subjects. It reports the source decisions, tokenizer digest, and totals for chunks, document tokens, and files with parser errors.
+The preview opens entries through directory handles with symlink following disabled, runs the repository scan, tokenizes eligible Rust declarations, and counts recent redacted commit subjects. It reports the source decisions, tokenizer digest, and totals for chunks, document tokens, and files with parser errors.
 
 ## Development
 
