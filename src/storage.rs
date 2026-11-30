@@ -166,6 +166,48 @@ impl WriteSet {
         files.chain(commits).collect()
     }
 
+    /// Fails unless every chunk row belongs to a listed file and each file's chunk count matches
+    /// its rows, so a malformed write cannot leave rows that no file state explains.
+    fn validate(&self) -> io::Result<()> {
+        let mut counts: HashMap<&str, usize> = HashMap::with_capacity(self.files.len());
+        for file in &self.files {
+            if counts.insert(file.path.as_str(), 0).is_some() {
+                return Err(io::Error::other(format!(
+                    "the write lists {} twice",
+                    file.path
+                )));
+            }
+        }
+        if let Some(path) = self
+            .removed_files
+            .iter()
+            .find(|path| counts.contains_key(path.as_str()))
+        {
+            return Err(io::Error::other(format!(
+                "the write both replaces and removes {path}"
+            )));
+        }
+        for row in self.rows.iter().filter(|row| row.kind == "chunk") {
+            let count = counts.get_mut(row.key.as_str()).ok_or_else(|| {
+                io::Error::other(format!("chunk rows for {} have no file state", row.key))
+            })?;
+            *count += 1;
+        }
+        match self
+            .files
+            .iter()
+            .find(|file| counts[file.path.as_str()] != file.chunks)
+        {
+            Some(file) => Err(io::Error::other(format!(
+                "{} records {} chunks but the write holds {}",
+                file.path,
+                file.chunks,
+                counts[file.path.as_str()]
+            ))),
+            None => Ok(()),
+        }
+    }
+
     fn indexed_at(&self, file: &FileState, prior: &HashMap<String, (String, i64)>) -> i64 {
         prior
             .get(&file.path)
@@ -686,6 +728,7 @@ pub(super) fn write_sqlite(
     use rusqlite::OptionalExtension;
 
     let dimensions = identity.validate(&write.rows)?;
+    write.validate()?;
     let mut connection = open_sqlite(path)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     migrate_sqlite(&transaction)?;
@@ -863,6 +906,7 @@ pub(super) fn write_postgres(
     validate_root: impl FnOnce() -> io::Result<()>,
 ) -> Result<(), Box<dyn Error>> {
     let dimensions = identity.validate(&write.rows)?;
+    write.validate()?;
     let mut client = connect_postgres(connection)?;
     migrate_postgres(&mut client)?;
     let mut transaction = client.transaction()?;
@@ -1599,6 +1643,24 @@ mod file_state_tests {
             )
             .unwrap();
         assert_eq!(counts.0, counts.1);
+    }
+
+    #[test]
+    fn refuses_chunk_rows_that_disagree_with_file_state() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("index.db");
+        let target = Target::Sqlite(&path);
+        let model = identity("one");
+        let mut unlisted = full_write(vec![chunk("a.rs", 0, "a")]);
+        unlisted.rows.push(chunk("stray.rs", 0, "stray"));
+        let mut miscounted = full_write(vec![chunk("a.rs", 0, "a")]);
+        miscounted.files[0].chunks = 2;
+        let mut contradictory = full_write(vec![chunk("a.rs", 0, "a")]);
+        contradictory.removed_files.push("a.rs".into());
+        for invalid in [unlisted, miscounted, contradictory] {
+            assert!(write(target, "/r", &model, ModelPolicy::RequireMatch, &invalid).is_err());
+        }
+        assert!(!path.exists(), "validation runs before the index is opened");
     }
 
     #[test]
