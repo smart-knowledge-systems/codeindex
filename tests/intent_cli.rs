@@ -591,16 +591,19 @@ mod mcp {
         for path in [".env", ".git/config", ".git/details.md", "docs/ignored.md"] {
             std::fs::write(fixture.root.join(path), "## private\n\nNotes.\n").unwrap();
         }
-        std::fs::write(scratch.join("outside.md"), "## src\n\nOutside.\n").unwrap();
-        std::os::unix::fs::symlink(scratch.join("outside.md"), fixture.root.join("link.md"))
+        #[cfg(unix)]
+        {
+            std::fs::write(scratch.join("outside.md"), "## src\n\nOutside.\n").unwrap();
+            std::os::unix::fs::symlink(scratch.join("outside.md"), fixture.root.join("link.md"))
+                .unwrap();
+            std::fs::create_dir(fixture.root.join("docs/deep")).unwrap();
+            std::fs::write(
+                fixture.root.join("docs/deep/notes.md"),
+                "## src\n\nNotes.\n",
+            )
             .unwrap();
-        std::fs::create_dir(fixture.root.join("docs/deep")).unwrap();
-        std::fs::write(
-            fixture.root.join("docs/deep/notes.md"),
-            "## src\n\nNotes.\n",
-        )
-        .unwrap();
-        std::os::unix::fs::symlink("docs", fixture.root.join("linked-docs")).unwrap();
+            std::os::unix::fs::symlink("docs", fixture.root.join("linked-docs")).unwrap();
+        }
         let mut child = McpChild(
             command(env!("CARGO_BIN_EXE_cidx"))
                 .env("CIDX_DATA_DIR", "/nonexistent/cidx-test-data")
@@ -709,16 +712,6 @@ mod mcp {
             ),
             (
                 "drift",
-                json!({"agents_md_path": "link.md"}),
-                "could not open link.md",
-            ),
-            (
-                "drift",
-                json!({"agents_md_path": "linked-docs/deep/notes.md"}),
-                "could not open linked-docs/deep/notes.md",
-            ),
-            (
-                "drift",
                 json!({"agents_md_path": "missing.md"}),
                 "missing.md not found",
             ),
@@ -734,21 +727,31 @@ mod mcp {
             assert!(text.contains(message), "{name}: {text}");
             assert!(!text.contains(scratch.to_str().unwrap()), "{text}");
         }
-        let root_agents = fixture.root.join("AGENTS.md");
-        std::fs::rename(&root_agents, fixture.root.join("CLAUDE.md")).unwrap();
-        std::os::unix::fs::symlink("CLAUDE.md", &root_agents).unwrap();
-        let linked = tool("drift", json!({}));
-        assert_eq!(linked["structuredContent"], cli);
-        std::fs::remove_file(&root_agents).unwrap();
-        std::os::unix::fs::symlink("docs/ignored.md", &root_agents).unwrap();
-        let rejected = tool("drift", json!({}));
-        assert_eq!(rejected["isError"], true, "{rejected}");
-        assert!(
-            rejected["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("AGENTS.md")
-        );
+        #[cfg(unix)]
+        {
+            for path in ["link.md", "linked-docs/deep/notes.md"] {
+                let rejected = tool("drift", json!({"agents_md_path": path}));
+                assert_eq!(rejected["isError"], true, "{rejected}");
+                let text = rejected["content"][0]["text"].as_str().unwrap();
+                assert!(text.contains(&format!("could not open {path}")), "{text}");
+                assert!(!text.contains(scratch.to_str().unwrap()), "{text}");
+            }
+            let root_agents = fixture.root.join("AGENTS.md");
+            std::fs::rename(&root_agents, fixture.root.join("CLAUDE.md")).unwrap();
+            std::os::unix::fs::symlink("CLAUDE.md", &root_agents).unwrap();
+            let linked = tool("drift", json!({}));
+            assert_eq!(linked["structuredContent"], cli);
+            std::fs::remove_file(&root_agents).unwrap();
+            std::os::unix::fs::symlink("docs/ignored.md", &root_agents).unwrap();
+            let rejected = tool("drift", json!({}));
+            assert_eq!(rejected["isError"], true, "{rejected}");
+            assert!(
+                rejected["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("AGENTS.md")
+            );
+        }
 
         let listed = tool(
             "searchChanged",
