@@ -125,7 +125,6 @@ pub(crate) fn repositories(target: Target<'_>) -> Result<Vec<RepositoryStatus>, 
     read_repositories(target, false)
 }
 
-#[cfg(feature = "inference")]
 pub(crate) fn project_repositories(
     target: Target<'_>,
 ) -> Result<Vec<RepositoryStatus>, Box<dyn Error>> {

@@ -176,7 +176,7 @@ pub(crate) fn status(location: &Location) -> Result<StatusReport, Box<dyn Error>
         head,
         &live,
     );
-    report.repo = storage::registry::repositories(location.target())?
+    report.repo = storage::registry::project_repositories(location.target())?
         .into_iter()
         .find(|entry| entry.repository.root == location.key)
         .map(|entry| entry.repository.name);
@@ -320,11 +320,10 @@ pub(crate) fn assess(
 impl StatusReport {
     pub(crate) fn text(&self) -> String {
         let mut output = String::new();
-        let _ = writeln!(
-            output,
-            "Repository: {}",
-            self.repo.as_deref().unwrap_or(&self.root)
-        );
+        let _ = writeln!(output, "Repository: {}", self.root);
+        if let Some(repo) = &self.repo {
+            let _ = writeln!(output, "Registered name: {repo}");
+        }
         let schema = self.schema_version.map_or_else(
             || "no index".to_owned(),
             |version| format!("schema {version}"),
