@@ -4,8 +4,8 @@ use rusqlite::TransactionBehavior;
 use serde::Serialize;
 
 use super::{
-    POSTGRES_FORMAT_ID, SCHEMA_VERSION, SqliteState, Target, check_version, connect_postgres,
-    open_sqlite, resolve_sqlite_search_path, sqlite_state,
+    POSTGRES_FORMAT_ID, SCHEMA_VERSION, SqliteState, Target, check_version, checkpoint,
+    connect_postgres, open_sqlite, resolve_sqlite_search_path, sqlite_state,
 };
 
 /// Whether an indexed root's directory is still on this machine.
@@ -189,6 +189,7 @@ fn prune_sqlite(
         transaction.rollback()?;
     } else {
         transaction.commit()?;
+        checkpoint(&connection)?;
     }
     Ok(PruneReport {
         dry_run,

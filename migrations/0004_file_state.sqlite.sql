@@ -13,6 +13,10 @@ ALTER TABLE repositories ADD COLUMN chunker_version INTEGER;
 
 ALTER TABLE embeddings ADD COLUMN committed_at INTEGER;
 
+-- Removing a chunk also removes its terms from the full-text index instead of leaving them in
+-- older segments until a merge.
+INSERT INTO embedding_terms (embedding_terms, rank) VALUES ('secure-delete', 1);
+
 -- Times are Unix milliseconds.
 CREATE TABLE files (
     root TEXT NOT NULL REFERENCES repositories (root) ON DELETE CASCADE,

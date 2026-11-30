@@ -439,7 +439,16 @@ fn open_sqlite(path: &Path) -> Result<Connection, Box<dyn Error>> {
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | flags,
     )?;
     connection.pragma_update(None, "foreign_keys", true)?;
+    // The index holds plaintext source, so removed rows are overwritten rather than left in
+    // free pages.
+    connection.pragma_update(None, "secure_delete", true)?;
     Ok(connection)
+}
+
+/// Copies a write-ahead log, which can hold removed rows, back into the database and empties
+/// it. A database in rollback-journal mode has no log and this does nothing.
+fn checkpoint(connection: &Connection) -> rusqlite::Result<()> {
+    connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
 }
 
 fn migrate_sqlite(transaction: &Connection) -> Result<(), Box<dyn Error>> {
@@ -918,6 +927,7 @@ pub(super) fn write_sqlite(
     )?;
     validate_root()?;
     transaction.commit()?;
+    checkpoint(&connection)?;
     Ok(())
 }
 
@@ -1696,6 +1706,45 @@ mod file_state_tests {
             )
             .unwrap();
         assert_eq!(counts.0, counts.1);
+    }
+
+    #[test]
+    fn overwrites_the_text_of_removed_chunks() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("index.db");
+        let target = Target::Sqlite(&path);
+        let model = identity("one");
+        let removed = r#"let token = "zqremovedterm";"#;
+        let rows = vec![
+            chunk("keep.rs", 0, "fn keep() {}"),
+            chunk("gone.rs", 0, removed),
+        ];
+        write(
+            target,
+            "/r",
+            &model,
+            ModelPolicy::RequireMatch,
+            &full_write(rows),
+        )
+        .unwrap();
+        let contains = |needle: &str| {
+            std::fs::read(&path)
+                .unwrap()
+                .windows(needle.len())
+                .any(|window| window == needle.as_bytes())
+        };
+        assert!(contains(removed) && contains("zqremovedterm"));
+        let removal = WriteSet {
+            full: false,
+            files: Vec::new(),
+            removed_files: vec!["gone.rs".into()],
+            removed_commits: Vec::new(),
+            rows: Vec::new(),
+            ..full_write(Vec::new())
+        };
+        write(target, "/r", &model, ModelPolicy::RequireMatch, &removal).unwrap();
+        // Neither the chunk text nor its keyword term survives in free pages or index segments.
+        assert!(!contains("zqremovedterm"));
     }
 
     #[test]
