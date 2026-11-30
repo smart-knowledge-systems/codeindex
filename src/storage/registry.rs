@@ -19,7 +19,7 @@ pub(crate) struct Repository {
     pub(crate) added_at: i64,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub(crate) struct RepositoryStatus {
     #[serde(flatten)]
     pub(crate) repository: Repository,

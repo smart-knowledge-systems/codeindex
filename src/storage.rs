@@ -2217,6 +2217,67 @@ pub(crate) mod shared_checks {
         ));
     }
 
+    pub(crate) const REGISTRY_UPGRADE_ROOT: &str = "/legacy-v6";
+
+    pub(crate) fn registry_upgrade_fixture(schema: &str, vector: &str) -> String {
+        let root = REGISTRY_UPGRADE_ROOT;
+        format!(
+            "INSERT INTO {schema}repositories
+                (root, backend, fingerprint, dimensions, lexical, revision, rules_sha256,
+                 eligible_files, indexed_files, graph, summaries)
+             VALUES ('{root}', 'fixture', 'one', 2, true, 'fixture-revision', 'rules',
+                 1, 1, true, true);
+             INSERT INTO {schema}files (root, path, sha256, chunks, indexed_at)
+             VALUES ('{root}', 'app.rs', 'sha', 1, 1000);
+             INSERT INTO {schema}embeddings
+                (root, kind, key, ordinal, title, symbol, embedding)
+             VALUES ('{root}', 'chunk', 'app.rs', 0, 'app', 'app', {vector});
+             INSERT INTO {schema}edges
+                (root, from_path, ordinal, kind, line, target, resolution, candidates)
+             VALUES ('{root}', 'app.rs', 0, 'call', 1, 'helper', 'unresolved', 0);
+             INSERT INTO {schema}directories (root, path, summary)
+             VALUES ('{root}', '.', 'Stored summary.');"
+        )
+    }
+
+    pub(crate) fn check_registry_upgrade(target: Target<'_>, upgrade: impl FnOnce()) {
+        let stored = || read_state(target, REGISTRY_UPGRADE_ROOT).unwrap().unwrap();
+        assert_eq!(stored().schema_version, 6);
+        assert!(
+            registry::repositories(target)
+                .unwrap_err()
+                .is::<UpgradeRequired>()
+        );
+        assert!(
+            crate::cross_repo::report(target, 10)
+                .unwrap_err()
+                .is::<UpgradeRequired>()
+        );
+        assert!(
+            crate::cross_repo::xref(target, "app", 10, true)
+                .unwrap_err()
+                .is::<UpgradeRequired>()
+        );
+        upgrade();
+        let state = stored();
+        assert_eq!(state.schema_version, 7);
+        let snapshot = state.snapshot.unwrap();
+        assert!(snapshot.vectors && snapshot.lexical && snapshot.graph && snapshot.summaries);
+        assert_eq!((snapshot.chunks, snapshot.directories), (1, 1));
+        assert_eq!(snapshot.files["app.rs"].sha256, "sha");
+        assert_eq!(
+            snapshot.coverage.unwrap().revision.as_deref(),
+            Some("fixture-revision")
+        );
+        assert_eq!(
+            read_summaries(target, REGISTRY_UPGRADE_ROOT)
+                .unwrap()
+                .directories["."],
+            "Stored summary."
+        );
+        assert!(registry::repositories(target).unwrap().is_empty());
+    }
+
     /// Prunes only the selected root unless every root is in scope, removes a root whose
     /// directory is gone, and keeps one whose parent directory is gone too.
     pub(crate) fn check_prune(target: Target<'_>, orphan_chunk: impl FnOnce()) {
@@ -2459,6 +2520,31 @@ mod file_state_tests {
             assert!(write(target, "/r", &model, ModelPolicy::RequireMatch, &invalid).is_err());
         }
         assert!(!path.exists(), "validation runs before the index is opened");
+    }
+
+    #[test]
+    fn upgrades_a_populated_v6_index_without_registering_its_snapshot() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("index.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            &[
+                SQLITE_METADATA_MIGRATION,
+                SQLITE_EMBEDDINGS_MIGRATION,
+                SQLITE_LEXICAL_MIGRATION,
+                SQLITE_FILE_STATE_MIGRATION,
+                SQLITE_GRAPH_MIGRATION,
+                SQLITE_SUMMARIES_MIGRATION,
+            ]
+            .concat(),
+        )
+        .unwrap();
+        db.execute_batch(&registry_upgrade_fixture("", "x'0000803f00000000'"))
+            .unwrap();
+        drop(db);
+        check_registry_upgrade(Target::Sqlite(&path), || {
+            init_sqlite(&path).unwrap();
+        });
     }
 
     #[test]
