@@ -221,6 +221,13 @@ fn shares_search_option_validation_between_the_cli_and_both_mcp_tools() {
     ]);
     assert!(!aliases.contains("unexpected argument"), "{aliases}");
     assert!(!aliases.contains("must be"), "{aliases}");
+    for format in ["compact", "pretty", "json"] {
+        let parsed = cli(&["--format", format, "--top-n", "50"]);
+        assert!(!parsed.contains("invalid value"), "{parsed}");
+        assert!(!parsed.contains("must be"), "{parsed}");
+    }
+    assert!(cli(&["--format", "table"]).contains("invalid value"));
+    assert!(cli(&["--top-n", "51"]).contains("search limit must be between 1 and 50"));
 
     let (mut child, output, reader) = initialize(
         Command::new(binary)

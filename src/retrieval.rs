@@ -200,6 +200,26 @@ pub(crate) fn validate_queries(queries: &[String]) -> Result<(), SearchFailure> 
         .try_for_each(|query| validate_query(query).map(drop))
 }
 
+/// Distinct trimmed queries in first-seen order, and the position of each request's answer.
+#[cfg(any(feature = "inference", test))]
+pub(crate) fn distinct_queries(queries: &[String]) -> (Vec<&str>, Vec<usize>) {
+    let mut unique: Vec<&str> = Vec::new();
+    let positions = queries
+        .iter()
+        .map(|query| {
+            let query = query.trim();
+            unique
+                .iter()
+                .position(|seen| *seen == query)
+                .unwrap_or_else(|| {
+                    unique.push(query);
+                    unique.len() - 1
+                })
+        })
+        .collect();
+    (unique, positions)
+}
+
 /// Ranks one embedded query against an open snapshot.
 pub(crate) fn run_query(
     reader: &mut dyn SnapshotReader,
@@ -373,6 +393,15 @@ mod tests {
         assert!(validate_queries(&["a".into(), "a".into()]).is_ok());
         assert_eq!(DEFAULT_LIMIT, SearchOptions::default().limit);
     }
+
+    #[test]
+    fn answers_each_batch_query_in_request_order_from_distinct_queries() {
+        let queries = ["b".into(), " a".into(), "b ".into(), "a".into(), "c".into()];
+        assert_eq!(
+            distinct_queries(&queries),
+            (vec!["b", "a", "c"], vec![0, 1, 0, 1, 2])
+        );
+    }
 }
 
 #[cfg(feature = "inference")]
@@ -392,8 +421,8 @@ mod infer {
     };
 
     use super::{
-        BatchEntry, SearchFailure, SearchOptions, SearchReport, run_query, validate_queries,
-        validate_query,
+        BatchEntry, SearchFailure, SearchOptions, SearchReport, distinct_queries, run_query,
+        validate_queries, validate_query,
     };
 
     pub(crate) struct SearchScope {
@@ -485,25 +514,14 @@ mod infer {
             options: &SearchOptions,
         ) -> Result<Vec<BatchEntry>, Box<dyn Error>> {
             validate_queries(queries)?;
-            let mut unique: Vec<&str> = Vec::new();
-            for query in queries {
-                let query = query.trim();
-                if !unique.contains(&query) {
-                    unique.push(query);
-                }
-            }
+            let (unique, positions) = distinct_queries(queries);
             let reports = self.run(scope, &unique, options)?;
             Ok(queries
                 .iter()
-                .map(|query| {
-                    let index = unique
-                        .iter()
-                        .position(|candidate| *candidate == query.trim())
-                        .unwrap_or_default();
-                    BatchEntry {
-                        query: query.clone(),
-                        report: reports[index].clone(),
-                    }
+                .zip(positions)
+                .map(|(query, position)| BatchEntry {
+                    query: query.clone(),
+                    report: reports[position].clone(),
                 })
                 .collect())
         }
