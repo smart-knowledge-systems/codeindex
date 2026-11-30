@@ -57,27 +57,50 @@ static FORMAT_SPANS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         .map(|&(_, pattern)| regex(pattern))
         .collect()
 });
-static ENTROPY_CANDIDATE: LazyLock<Regex> = LazyLock::new(|| regex(r"[A-Za-z0-9+/=_-]{21,}"));
-static AWS_ACCESS_KEY: LazyLock<Regex> =
-    LazyLock::new(|| regex(r"\b(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16}\b"));
-static URL_PASSWORD: LazyLock<Regex> =
-    LazyLock::new(|| regex(r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s:/@"'`]*:([^\s/@"'`]+)@[^\s/"'`]+"#));
-static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
-    regex(
-        r#"(?i)\b([a-z0-9_-]*(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|(?:secret|private|signing|encryption|master)[_-]?key|credential|passw(?:or)?d|passphrase|pwd|secret|token))["']?[ \t]*(:=|=>|==|=|:)[ \t]*"#,
-    )
-});
-static TYPED_VALUE: LazyLock<Regex> = LazyLock::new(|| {
-    regex(
-        r"^(?:&[ \t]*(?:'[A-Za-z_]\w*[ \t]+)?(?:mut[ \t]+)?)?[A-Za-z_][\w:]*(?:<[\w:, &]+>)?[ \t]*=[ \t]*",
-    )
-});
-static AUTHORIZATION: LazyLock<Regex> =
-    LazyLock::new(|| regex(r"(?i)\b(?:Bearer|Basic)[ \t]+([A-Za-z0-9._~+/-]{16,}=*)"));
-static REFERENCE: LazyLock<Regex> =
-    LazyLock::new(|| regex(r"^(?:\$[A-Za-z_]\w*|\$\{[\w.$]+\}|<[^<>]+>|\{\{[^{}]+\}\})$"));
-static URL_EXAMPLE: LazyLock<Regex> =
-    LazyLock::new(|| regex(r"(?i)^(?:password|passwd|pass|pwd|secret|changeme|example|x+|\*+)$"));
+const ENTROPY_CANDIDATE_PATTERN: &str = r"[A-Za-z0-9+/=_-]{21,}";
+const AWS_ACCESS_KEY_PATTERN: &str = r"\b(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16}\b";
+const URL_PASSWORD_PATTERN: &str =
+    r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s:/@"'`]*:([^\s/@"'`]+)@[^\s/"'`]+"#;
+const ASSIGNMENT_PATTERN: &str = r#"(?i)\b([a-z0-9_-]*(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|(?:secret|private|signing|encryption|master)[_-]?key|credential|passw(?:or)?d|passphrase|pwd|secret|token))["']?[ \t]*(:=|=>|==|=|:)[ \t]*"#;
+const TYPED_VALUE_PATTERN: &str = r"^(?:&[ \t]*(?:'[A-Za-z_]\w*[ \t]+)?(?:mut[ \t]+)?)?[A-Za-z_][\w:]*(?:<[\w:, &]+>)?[ \t]*=[ \t]*";
+const AUTHORIZATION_PATTERN: &str = r"(?i)\b(?:Bearer|Basic)[ \t]+([A-Za-z0-9._~+/-]{16,}=*)";
+const REFERENCE_PATTERN: &str = r"^(?:\$[A-Za-z_]\w*|\$\{[\w.$]+\}|<[^<>]+>|\{\{[^{}]+\}\})$";
+const URL_EXAMPLE_PATTERN: &str =
+    r"(?i)^(?:password|passwd|pass|pwd|secret|changeme|example|x+|\*+)$";
+
+/// Every heuristic pattern, which `rules_sha256` covers with `FORMAT_RULES`. List a new
+/// pattern here so changing it changes the digest.
+const HEURISTIC_PATTERNS: &[&str] = &[
+    ENTROPY_CANDIDATE_PATTERN,
+    AWS_ACCESS_KEY_PATTERN,
+    URL_PASSWORD_PATTERN,
+    ASSIGNMENT_PATTERN,
+    TYPED_VALUE_PATTERN,
+    AUTHORIZATION_PATTERN,
+    REFERENCE_PATTERN,
+    URL_EXAMPLE_PATTERN,
+];
+
+static ENTROPY_CANDIDATE: LazyLock<Regex> = LazyLock::new(|| regex(ENTROPY_CANDIDATE_PATTERN));
+static AWS_ACCESS_KEY: LazyLock<Regex> = LazyLock::new(|| regex(AWS_ACCESS_KEY_PATTERN));
+static URL_PASSWORD: LazyLock<Regex> = LazyLock::new(|| regex(URL_PASSWORD_PATTERN));
+static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| regex(ASSIGNMENT_PATTERN));
+static TYPED_VALUE: LazyLock<Regex> = LazyLock::new(|| regex(TYPED_VALUE_PATTERN));
+static AUTHORIZATION: LazyLock<Regex> = LazyLock::new(|| regex(AUTHORIZATION_PATTERN));
+static REFERENCE: LazyLock<Regex> = LazyLock::new(|| regex(REFERENCE_PATTERN));
+static URL_EXAMPLE: LazyLock<Regex> = LazyLock::new(|| regex(URL_EXAMPLE_PATTERN));
+
+/// Identifies the credential patterns, so a walk under different detection rules reports its
+/// eligibility rules as changed.
+pub(super) fn rules_sha256() -> String {
+    let names = FORMAT_RULES.iter().map(|(name, _)| *name);
+    let patterns = FORMAT_RULES.iter().map(|(_, pattern)| *pattern);
+    let table: Vec<&str> = names
+        .chain(patterns)
+        .chain(HEURISTIC_PATTERNS.iter().copied())
+        .collect();
+    crate::source::sha256_hex(table.join("\0").as_bytes())
+}
 
 fn regex(pattern: &str) -> Regex {
     Regex::new(pattern).expect("valid credential pattern")
