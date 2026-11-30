@@ -1,6 +1,6 @@
 use std::error::Error;
 use std::ffi::OsStr;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
 
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
@@ -25,10 +25,54 @@ const DEFAULT_IGNORES: &[&str] = &[
     "__pycache__/",
 ];
 
+/// Raise when walker eligibility changes in a way the ignore files and the credential pattern
+/// digest do not show, such as new extensions, hard exclusions or detection logic, so stored
+/// coverage reports the rules as changed.
+const RULES_VERSION: u32 = 1;
+
 #[derive(Serialize)]
 pub(super) struct ScanReport {
     files: Vec<ScannedFile>,
     skipped: Vec<SkippedFile>,
+    #[serde(skip)]
+    rules: Rules,
+}
+
+impl ScanReport {
+    pub(super) fn eligible_files(&self) -> usize {
+        self.files.len()
+    }
+
+    pub(super) fn rules(&self) -> &Rules {
+        &self.rules
+    }
+}
+
+/// The eligibility rules one walk applied, identified by the ignore files it loaded.
+#[derive(Default, Serialize)]
+pub(super) struct Rules {
+    version: u32,
+    max_file_bytes: u64,
+    defaults: &'static [&'static str],
+    /// Digest of the credential patterns that make a file ineligible.
+    secret_rules: String,
+    ignore_files: Vec<RuleFile>,
+}
+
+#[derive(Serialize)]
+struct RuleFile {
+    path: String,
+    sha256: String,
+}
+
+impl Rules {
+    pub(super) fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("rules serialize")
+    }
+
+    pub(super) fn sha256(&self) -> String {
+        crate::source::sha256_hex(self.to_json().as_bytes())
+    }
 }
 
 #[derive(Serialize)]
@@ -61,9 +105,24 @@ struct Directory {
 }
 
 impl Directory {
-    fn open(dir: Dir, path: PathBuf) -> Result<Self, Box<dyn Error>> {
+    /// Opens a directory and records the digest of any `.gitignore` it loads in `rule_files`.
+    fn open(
+        dir: Dir,
+        root: &Path,
+        path: PathBuf,
+        rule_files: &mut Vec<RuleFile>,
+    ) -> Result<Self, Box<dyn Error>> {
         let entries = dir.entries()?;
-        let rules = load_ignore(&dir, &path, ".gitignore")?;
+        let rules = match load_ignore(&dir, &path, ".gitignore")? {
+            Some((rules, sha256)) => {
+                rule_files.push(RuleFile {
+                    path: report_path(&path.strip_prefix(root)?.join(".gitignore"))?,
+                    sha256,
+                });
+                Some(rules)
+            }
+            None => None,
+        };
         Ok(Self {
             dir,
             path,
@@ -89,9 +148,13 @@ fn open_regular(dir: &Dir, name: &OsStr) -> io::Result<File> {
     Ok(file)
 }
 
-fn load_ignore(dir: &Dir, root: &Path, name: &str) -> Result<Option<Gitignore>, Box<dyn Error>> {
+fn load_ignore(
+    dir: &Dir,
+    root: &Path,
+    name: &str,
+) -> Result<Option<(Gitignore, String)>, Box<dyn Error>> {
     let path = root.join(name);
-    let file = match open_regular(dir, OsStr::new(name)) {
+    let mut file = match open_regular(dir, OsStr::new(name)) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
@@ -102,8 +165,15 @@ fn load_ignore(dir: &Dir, root: &Path, name: &str) -> Result<Option<Gitignore>, 
             .into());
         }
     };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("could not read {}: {err}", path.display()),
+        )
+    })?;
     let mut builder = GitignoreBuilder::new(root);
-    for (index, line) in BufReader::new(file).lines().enumerate() {
+    for (index, line) in bytes.as_slice().lines().enumerate() {
         let invalid = || {
             io::Error::other(format!(
                 "could not read rule {}:{}",
@@ -121,9 +191,10 @@ fn load_ignore(dir: &Dir, root: &Path, name: &str) -> Result<Option<Gitignore>, 
             .add_line(Some(path.clone()), rule)
             .map_err(|_| invalid())?;
     }
-    Ok(Some(builder.build().map_err(|_| {
+    let rules = builder.build().map_err(|_| {
         io::Error::other(format!("could not compile rules from {}", path.display()))
-    })?))
+    })?;
+    Ok(Some((rules, crate::source::sha256_hex(&bytes))))
 }
 
 fn is_hard_ignored(name: &OsStr) -> bool {
@@ -198,7 +269,6 @@ impl ScanRoot {
         Ok(root)
     }
 
-    #[cfg(any(feature = "inference", not(unix)))]
     pub(super) fn path(&self) -> &Path {
         &self.path
     }
@@ -257,7 +327,14 @@ fn visit(
     root_dir: Dir,
     mut accept: impl FnMut(&str, &str) -> Result<(), Box<dyn Error>>,
 ) -> Result<ScanReport, Box<dyn Error>> {
-    let index_rules = load_ignore(&root_dir, root, ".indexignore")?;
+    let mut rule_files = Vec::new();
+    let index_rules = load_ignore(&root_dir, root, ".indexignore")?.map(|(rules, sha256)| {
+        rule_files.push(RuleFile {
+            path: ".indexignore".into(),
+            sha256,
+        });
+        rules
+    });
     let mut defaults = GitignoreBuilder::new(root);
     for pattern in DEFAULT_IGNORES {
         defaults.add_line(None, pattern)?;
@@ -266,8 +343,14 @@ fn visit(
     let mut report = ScanReport {
         files: Vec::new(),
         skipped: Vec::new(),
+        rules: Rules::default(),
     };
-    let mut directories = vec![Directory::open(root_dir, root.to_owned())?];
+    let mut directories = vec![Directory::open(
+        root_dir,
+        root,
+        root.to_owned(),
+        &mut rule_files,
+    )?];
     while let Some(entries) = directories
         .last_mut()
         .map(|directory| &mut directory.entries)
@@ -312,7 +395,7 @@ fn visit(
             });
         } else if kind.is_dir() {
             let dir = directory.dir.open_dir_nofollow(&name)?;
-            directories.push(Directory::open(dir, path)?);
+            directories.push(Directory::open(dir, root, path, &mut rule_files)?);
         } else if SourceKind::for_path(&path).is_some() {
             match read_candidate(&directory.dir, &name)? {
                 Ok(source) => {
@@ -332,6 +415,14 @@ fn visit(
     }
     report.files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     report.skipped.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    rule_files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    report.rules = Rules {
+        version: RULES_VERSION,
+        max_file_bytes: MAX_FILE_BYTES,
+        defaults: DEFAULT_IGNORES,
+        secret_rules: crate::secrets::rules_sha256(),
+        ignore_files: rule_files,
+    };
     Ok(report)
 }
 

@@ -24,14 +24,7 @@ const UNSUPPORTED_OPTIONS: &[(&str, &str)] = &[
         "scope",
         "the scope option is not supported yet. Search covers the configured repository",
     ),
-    (
-        "since",
-        "the since option is not supported yet because the index does not store commit dates",
-    ),
-    (
-        "changed_since",
-        "the changed_since option is not supported yet",
-    ),
+    ("since", "the since option is not supported yet"),
     (
         "include_summary",
         "the include_summary option is not supported yet",
@@ -87,6 +80,10 @@ pub(crate) enum SearchFailure {
     ModelMismatch(String),
     IndexUnavailable,
     ReindexRequired,
+    /// The snapshot was written before cidx recorded file state and coverage.
+    CoverageRequired,
+    /// Another write changed the snapshot after this one read it. Retrying plans again.
+    SnapshotChanged,
     #[cfg(feature = "inference")]
     ScopeChanged,
     InvalidQuery(&'static str),
@@ -109,6 +106,12 @@ impl std::fmt::Display for SearchFailure {
             }
             Self::ReindexRequired => {
                 "the index predates keyword search. Run cidx index again to rebuild it"
+            }
+            Self::CoverageRequired => {
+                "the index predates file tracking. Run cidx index again to record it"
+            }
+            Self::SnapshotChanged => {
+                "another write changed the snapshot while this one was prepared. Run the command again"
             }
             #[cfg(feature = "inference")]
             Self::ScopeChanged => {
@@ -133,6 +136,8 @@ pub(crate) struct SearchOptions {
     pub(crate) directories: Vec<String>,
     pub(crate) include_snippet: bool,
     pub(crate) explain: bool,
+    /// Keeps only files whose current content was indexed at or after this Unix millisecond.
+    pub(crate) changed_since: Option<i64>,
 }
 
 impl Default for SearchOptions {
@@ -144,6 +149,7 @@ impl Default for SearchOptions {
             directories: Vec::new(),
             include_snippet: false,
             explain: false,
+            changed_since: None,
         }
     }
 }
@@ -232,6 +238,15 @@ pub(crate) fn run_query(
     options: &SearchOptions,
     filter: &PathFilter,
 ) -> Result<SearchReport, Box<dyn Error>> {
+    let restricted;
+    let filter = match options.changed_since {
+        Some(since) => {
+            let changed = reader.changed_files(since)?;
+            restricted = filter.restricted_to(changed.into_iter().map(|(path, _)| path).collect());
+            &restricted
+        }
+        None => filter,
+    };
     let plan = lexical::plan(query);
     let candidates = reader.candidates(&CandidateQuery {
         vector,
@@ -280,7 +295,7 @@ impl SearchReport {
         if self.below_min_score > 0 {
             "no results reached --min-score. Lower it to see weaker matches"
         } else if !filter.is_empty() {
-            "no indexed files match the --lang and --dir filters"
+            "no indexed files match the --lang, --dir and --changed-since filters"
         } else {
             "the index holds no files or commits for this directory"
         }
@@ -419,9 +434,9 @@ mod infer {
     use gemlet::{FullEmbedder, Input};
 
     use crate::{
+        location::Location,
         model,
         storage::{self, IndexIdentity},
-        walker::ScanRoot,
     };
 
     use super::{
@@ -437,15 +452,8 @@ mod infer {
     }
 
     pub(crate) struct ResolvedScope {
-        root: ScanRoot,
-        key: String,
-        target: SearchTarget,
+        location: Location,
         model_dir: Option<PathBuf>,
-    }
-
-    enum SearchTarget {
-        Sqlite(PathBuf),
-        Postgres(String),
     }
 
     pub(crate) struct SearchSession {
@@ -455,24 +463,8 @@ mod infer {
 
     impl SearchScope {
         pub(crate) fn resolve(self) -> Result<ResolvedScope, Box<dyn Error>> {
-            let root = ScanRoot::open(&self.path)?;
-            let key = root
-                .path()
-                .to_str()
-                .ok_or_else(|| io::Error::other("the repository root must be valid UTF-8"))?
-                .to_owned();
-            let target = if self.postgres {
-                let connection = std::env::var("CIDX_DATABASE_URL")
-                    .map_err(|_| io::Error::other("--postgres requires CIDX_DATABASE_URL"))?;
-                SearchTarget::Postgres(connection)
-            } else {
-                let path = self.db.unwrap_or_else(|| root.path().join(".cidx-rust.db"));
-                SearchTarget::Sqlite(storage::resolve_sqlite_search_path(&path)?)
-            };
             Ok(ResolvedScope {
-                root,
-                key,
-                target,
+                location: Location::open(&self.path, self.db.as_deref(), self.postgres)?,
                 model_dir: self.model_dir,
             })
         }
@@ -483,10 +475,29 @@ mod infer {
             self.model_dir.as_deref()
         }
 
+        pub(crate) fn location(&self) -> &Location {
+            &self.location
+        }
+
         pub(crate) fn ensure_current(&self) -> Result<(), SearchFailure> {
-            self.root
+            self.location
+                .root
                 .ensure_current()
                 .map_err(|_| SearchFailure::ScopeChanged)
+        }
+
+        fn read<T>(
+            &self,
+            identity: &IndexIdentity,
+            read: impl FnOnce(&mut dyn storage::SnapshotReader) -> Result<T, Box<dyn Error>>,
+        ) -> Result<T, Box<dyn Error>> {
+            let key = &self.location.key;
+            match self.location.target() {
+                storage::Target::Sqlite(path) => storage::read_sqlite(path, key, identity, read),
+                storage::Target::Postgres(connection) => {
+                    storage::read_postgres(connection, key, identity, read)
+                }
+            }
         }
     }
 
@@ -497,21 +508,21 @@ mod infer {
             Ok(Self { model, identity })
         }
 
+        pub(crate) fn model(&self) -> &FullEmbedder {
+            &self.model
+        }
+
+        pub(crate) fn identity(&self) -> &IndexIdentity {
+            &self.identity
+        }
+
         /// Lists the snapshot's files under the same model and reindex checks as search.
         pub(crate) fn indexed_files(
             &self,
             scope: &ResolvedScope,
         ) -> Result<Vec<String>, Box<dyn Error>> {
             scope.ensure_current()?;
-            let read = |reader: &mut dyn storage::SnapshotReader| reader.indexed_files();
-            let files = match &scope.target {
-                SearchTarget::Sqlite(path) => {
-                    storage::read_sqlite(path, &scope.key, &self.identity, read)?
-                }
-                SearchTarget::Postgres(connection) => {
-                    storage::read_postgres(connection, &scope.key, &self.identity, read)?
-                }
-            };
+            let files = scope.read(&self.identity, |reader| reader.indexed_files())?;
             scope.ensure_current()?;
             Ok(files)
         }
@@ -574,14 +585,7 @@ mod infer {
                     .map(|(query, vector)| run_query(reader, query, vector, options, &filter))
                     .collect::<Result<Vec<_>, _>>()
             };
-            let reports = match &scope.target {
-                SearchTarget::Sqlite(path) => {
-                    storage::read_sqlite(path, &scope.key, &self.identity, read)?
-                }
-                SearchTarget::Postgres(connection) => {
-                    storage::read_postgres(connection, &scope.key, &self.identity, read)?
-                }
-            };
+            let reports = scope.read(&self.identity, read)?;
             scope.ensure_current()?;
             Ok(reports)
         }

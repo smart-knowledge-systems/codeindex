@@ -98,11 +98,10 @@ fn validates_search_inputs_and_keeps_the_mcp_scope_fixed() {
     );
     let tools = result(&output, 2);
     let tools = tools["tools"].as_array().unwrap();
-    assert!(
-        tools
-            .iter()
-            .all(|tool| tool["annotations"]["readOnlyHint"] == true)
-    );
+    for tool in tools {
+        let writes = tool["name"] == "reindexFiles";
+        assert_eq!(tool["annotations"]["readOnlyHint"], !writes, "{tool}");
+    }
 
     send(
         &mut child,
@@ -206,9 +205,9 @@ fn shares_search_option_validation_between_the_cli_and_both_mcp_tools() {
             "the since option is not supported yet",
         ),
         (
-            &["--changed-since", "2024-01-01"][..],
-            json!({"changedSince": "2024-01-01"}),
-            "the changed_since option is not supported yet",
+            &["--changed-since", "yesterday"][..],
+            json!({"changedSince": "yesterday"}),
+            "changed_since must be a duration",
         ),
         (
             &["--include-skeleton"][..],
@@ -258,8 +257,23 @@ fn shares_search_option_validation_between_the_cli_and_both_mcp_tools() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     names.sort_unstable();
-    assert_eq!(names, ["batchSearch", "search"]);
-    assert!(tools["tools"].as_array().unwrap().iter().all(|tool| {
+    assert_eq!(
+        names,
+        [
+            "batchSearch",
+            "check",
+            "health",
+            "reindexFiles",
+            "search",
+            "searchChanged",
+            "status"
+        ]
+    );
+    let search_tools = tools["tools"].as_array().unwrap().iter().filter(|tool| {
+        ["search", "batchSearch", "searchChanged"].contains(&tool["name"].as_str().unwrap())
+    });
+    assert!(search_tools.clone().count() == 3);
+    assert!(search_tools.into_iter().all(|tool| {
         tool["inputSchema"]["properties"]
             .as_object()
             .is_some_and(|properties| {
@@ -300,6 +314,32 @@ fn shares_search_option_validation_between_the_cli_and_both_mcp_tools() {
         arguments["top"] = json!(5);
         assert!(call(name, arguments).contains("unknown search option top"));
     }
+    assert!(
+        call("searchChanged", json!({"query": "parse source"})).contains("requires changed_since")
+    );
+    let message = call(
+        "searchChanged",
+        json!({"changed_since": "7d", "query": "parse source"}),
+    );
+    assert!(
+        message.contains("could not load the embedding model"),
+        "{message}"
+    );
+    let unindexed = call("searchChanged", json!({"changed_since": "7d"}));
+    assert!(unindexed.contains("no snapshot"), "{unindexed}");
+    for paths in [json!([]), json!(["../outside.rs"]), json!(["/etc/passwd"])] {
+        let message = call("reindexFiles", json!({ "paths": paths }));
+        assert!(
+            message.contains("between 1 and 50 paths") || message.contains("invalid path"),
+            "{message}"
+        );
+    }
+    for _ in 0..5 {
+        let message = call("reindexFiles", json!({"paths": ["src/a.rs"]}));
+        assert!(message.contains("Run cidx index first"), "{message}");
+    }
+    let limited = call("reindexFiles", json!({"paths": ["src/a.rs"]}));
+    assert!(limited.contains("rate limit exceeded"), "{limited}");
     let too_many = vec!["q"; 11];
     for queries in [json!([]), json!(too_many), json!(["ok", " "])] {
         let message = call("batchSearch", json!({ "queries": queries }));
@@ -309,6 +349,32 @@ fn shares_search_option_validation_between_the_cli_and_both_mcp_tools() {
             "{message}"
         );
     }
+
+    for (name, field, expected) in [
+        ("status", "state", json!("not_indexed")),
+        ("health", "connection_ok", json!(true)),
+    ] {
+        send(
+            &mut child,
+            json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": name, "arguments": {}}
+            }),
+        );
+        let reply = result(&output, id);
+        id += 1;
+        assert_eq!(reply["isError"], false, "{reply}");
+        assert_eq!(reply["structuredContent"][field], expected, "{reply}");
+    }
+    send(
+        &mut child,
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "check", "arguments": {"max_stale_files": 2}}
+        }),
+    );
+    let reply = result(&output, id);
+    assert_eq!(reply["structuredContent"]["passed"], false, "{reply}");
 
     drop(child.0.stdin.take());
     assert!(child.0.wait().unwrap().success());

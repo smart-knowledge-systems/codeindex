@@ -1,20 +1,25 @@
-use std::{error::Error, io, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    io,
+    path::Path,
+};
 
-use gemlet::{FullEmbedder, Input};
+use gemlet::{FullEmbedder, FullTokenizer, Input};
 use serde::Serialize;
 
 use crate::{
     chunks, commits,
+    freshness::{self, Candidates, LiveTree},
+    location::Location,
     model::{self, BATCH_SIZE, embed},
-    storage::{self, IndexedEmbedding, ModelPolicy},
+    retrieval::SearchFailure,
+    source::sha256_hex,
+    storage::{self, Coverage, FileState, IndexIdentity, IndexedEmbedding, ModelPolicy, WriteSet},
     walker,
 };
 
-#[derive(Clone, Copy)]
-pub(crate) enum IndexTarget<'a> {
-    Sqlite(&'a Path),
-    Postgres(&'a str),
-}
+use super::UpdateRequest;
 
 #[derive(Serialize)]
 pub(crate) struct IndexReport {
@@ -22,89 +27,99 @@ pub(crate) struct IndexReport {
     chunks_embedded: usize,
     commit_subjects_embedded: usize,
     skipped_commit_subjects: usize,
+    revision: Option<String>,
     backend: String,
     model_fingerprint: String,
     dimensions: usize,
 }
 
-pub(crate) fn persist(
-    root: &walker::ScanRoot,
-    model_dir: Option<&Path>,
-    max_tokens: usize,
-    target: IndexTarget<'_>,
-    policy: ModelPolicy,
-) -> Result<IndexReport, Box<dyn Error>> {
-    let key = root
-        .path()
-        .to_str()
-        .ok_or_else(|| io::Error::other("the repository root must be valid UTF-8"))?;
-    let (model, identity) = model::load(model_dir)?;
-    match target {
-        IndexTarget::Sqlite(path) => storage::check_sqlite_model(path, key, &identity, policy)?,
-        IndexTarget::Postgres(connection) => {
-            storage::check_postgres_model(connection, key, &identity, policy)?
-        }
+/// The document model an index write uses: the full embedder, or a deterministic stand-in in
+/// tests.
+pub(crate) trait DocumentModel {
+    fn token_count(&self, input: Input<'_>) -> gemlet::Result<usize>;
+    fn embed(&self, inputs: &[Input<'_>]) -> Result<Vec<Vec<f32>>, Box<dyn Error>>;
+}
+
+impl DocumentModel for FullEmbedder {
+    fn token_count(&self, input: Input<'_>) -> gemlet::Result<usize> {
+        FullEmbedder::token_count(self, input)
     }
 
-    let mut rows = Vec::new();
-    let sources = root.visit(|path, source| {
-        let report = chunks::extract_file(Path::new(path), source, max_tokens, |title, text| {
-            model.token_count(Input::Document {
-                text,
-                title: Some(title),
-            })
-        })
-        .map_err(|error| io::Error::other(format!("could not chunk {path}: {error}")))?;
-        for (batch_index, windows) in report.chunks.chunks(BATCH_SIZE).enumerate() {
-            let inputs: Vec<_> = windows
-                .iter()
-                .map(|window| Input::Document {
-                    text: &source[window.start_byte..window.end_byte],
-                    title: Some(&window.document_title),
-                })
-                .collect();
-            let embeddings = embed(&model, &inputs)?;
-            for (index, (window, embedding)) in windows.iter().zip(embeddings).enumerate() {
-                rows.push(IndexedEmbedding {
-                    kind: "chunk",
-                    key: path.to_owned(),
-                    ordinal: batch_index * BATCH_SIZE + index,
-                    title: window.document_title.clone(),
-                    start_line: Some(window.start_line),
-                    end_line: Some(window.end_line),
-                    symbol: window.symbol().map(str::to_owned),
-                    content: source[window.start_byte..window.end_byte].to_owned(),
-                    embedding,
-                });
-            }
-        }
-        Ok(())
-    })?;
-    let chunks_embedded = rows.len();
+    fn embed(&self, inputs: &[Input<'_>]) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
+        embed(self, inputs)
+    }
+}
 
-    let commits = commits::recent_pinned(root, super::RECENT_COMMITS)?;
+/// Chunks and embeds one checked source.
+fn embed_source(
+    model: &impl DocumentModel,
+    path: &str,
+    source: &str,
+    max_tokens: usize,
+) -> Result<Vec<IndexedEmbedding>, Box<dyn Error>> {
+    let report = chunks::extract_file(Path::new(path), source, max_tokens, |title, text| {
+        model.token_count(Input::Document {
+            text,
+            title: Some(title),
+        })
+    })
+    .map_err(|error| io::Error::other(format!("could not chunk {path}: {error}")))?;
+    let mut rows = Vec::with_capacity(report.chunks.len());
+    for (batch_index, windows) in report.chunks.chunks(BATCH_SIZE).enumerate() {
+        let inputs: Vec<_> = windows
+            .iter()
+            .map(|window| Input::Document {
+                text: &source[window.start_byte..window.end_byte],
+                title: Some(&window.document_title),
+            })
+            .collect();
+        let embeddings = model.embed(&inputs)?;
+        for (index, (window, embedding)) in windows.iter().zip(embeddings).enumerate() {
+            rows.push(IndexedEmbedding {
+                kind: "chunk",
+                key: path.to_owned(),
+                ordinal: batch_index * BATCH_SIZE + index,
+                title: window.document_title.clone(),
+                start_line: Some(window.start_line),
+                end_line: Some(window.end_line),
+                symbol: window.symbol().map(str::to_owned),
+                content: source[window.start_byte..window.end_byte].to_owned(),
+                committed_at: None,
+                embedding,
+            });
+        }
+    }
+    Ok(rows)
+}
+
+/// Embeds the redacted subjects that fit the model and returns their rows and the skipped count.
+fn embed_commits(
+    model: &impl DocumentModel,
+    commits: Vec<commits::CommitSubject>,
+) -> Result<(Vec<IndexedEmbedding>, usize), Box<dyn Error>> {
     let retrieved = commits.len();
     let mut subjects = Vec::with_capacity(retrieved);
     for commit in commits {
-        let (hash, subject) = commit.into_redacted();
+        let (hash, subject, committed_at) = commit.into_redacted();
         if !subject.is_empty()
             && model.token_count(Input::Document {
                 text: &subject,
                 title: None,
-            })? <= FullEmbedder::MAX_TOKENS
+            })? <= FullTokenizer::MAX_TOKENS
         {
-            subjects.push((hash, subject));
+            subjects.push((hash, subject, committed_at));
         }
     }
+    let mut rows = Vec::with_capacity(subjects.len());
     for batch in subjects.chunks(BATCH_SIZE) {
         let inputs: Vec<_> = batch
             .iter()
-            .map(|(_, subject)| Input::Document {
+            .map(|(_, subject, _)| Input::Document {
                 text: subject,
                 title: None,
             })
             .collect();
-        for ((hash, subject), embedding) in batch.iter().zip(embed(&model, &inputs)?) {
+        for ((hash, subject, committed_at), embedding) in batch.iter().zip(model.embed(&inputs)?) {
             rows.push(IndexedEmbedding {
                 kind: "commit",
                 key: hash.clone(),
@@ -114,28 +129,756 @@ pub(crate) fn persist(
                 end_line: None,
                 symbol: None,
                 content: String::new(),
+                committed_at: Some(*committed_at),
                 embedding,
             });
         }
     }
+    Ok((rows, retrieved - subjects.len()))
+}
 
+fn coverage(revision: Option<String>, sources: &walker::ScanReport, max_tokens: usize) -> Coverage {
+    Coverage {
+        revision,
+        rules: sources.rules().to_json(),
+        rules_sha256: sources.rules().sha256(),
+        eligible_files: sources.eligible_files(),
+        max_tokens,
+    }
+}
+
+/// The token budget an update chunks with: the snapshot's, which a request may only repeat. A
+/// snapshot from another chunker version needs a full index, since its chunks would not match.
+fn update_budget(
+    coverage: &storage::StoredCoverage,
+    requested: Option<usize>,
+) -> Result<usize, Box<dyn Error>> {
+    let stored = coverage
+        .max_tokens
+        .filter(|_| coverage.chunker_version == Some(chunks::CHUNKER_VERSION))
+        .ok_or_else(|| {
+            io::Error::other(
+                "the index was chunked by a different cidx version. Run cidx index to rebuild it",
+            )
+        })?;
+    let stored = usize::try_from(stored)?;
+    match requested {
+        Some(requested) if requested != stored => Err(io::Error::other(format!(
+            "--max-tokens {requested} differs from the {stored} the index was built with. Omit it, or run cidx index --max-tokens {requested} to rebuild"
+        ))
+        .into()),
+        _ => Ok(stored),
+    }
+}
+
+fn write(
+    location: &Location,
+    identity: &IndexIdentity,
+    policy: ModelPolicy,
+    write: &WriteSet,
+) -> Result<(), Box<dyn Error>> {
+    let root = &location.root;
     root.ensure_current()?;
     let validate_root = || root.ensure_current();
-    match target {
-        IndexTarget::Sqlite(path) => {
-            storage::write_sqlite(path, key, &identity, policy, &rows, validate_root)?
+    match location.target() {
+        storage::Target::Sqlite(path) => {
+            storage::write_sqlite(path, &location.key, identity, policy, write, validate_root)
         }
-        IndexTarget::Postgres(connection) => {
-            storage::write_postgres(connection, key, &identity, policy, &rows, validate_root)?
+        storage::Target::Postgres(connection) => storage::write_postgres(
+            connection,
+            &location.key,
+            identity,
+            policy,
+            write,
+            validate_root,
+        ),
+    }
+}
+
+/// Replaces the root's whole snapshot.
+pub(crate) fn persist(
+    location: &Location,
+    model_dir: Option<&Path>,
+    max_tokens: usize,
+    policy: ModelPolicy,
+    written_at: i64,
+) -> Result<IndexReport, Box<dyn Error>> {
+    let (model, identity) = model::load(model_dir)?;
+    persist_with(location, &model, &identity, max_tokens, policy, written_at)
+}
+
+fn persist_with(
+    location: &Location,
+    model: &impl DocumentModel,
+    identity: &IndexIdentity,
+    max_tokens: usize,
+    policy: ModelPolicy,
+    written_at: i64,
+) -> Result<IndexReport, Box<dyn Error>> {
+    let key = location.key.as_str();
+    match location.target() {
+        storage::Target::Sqlite(path) => storage::check_sqlite_model(path, key, identity, policy)?,
+        storage::Target::Postgres(connection) => {
+            storage::check_postgres_model(connection, key, identity, policy)?
         }
     }
+    let base_generation = storage::read_state(location.target(), key)?
+        .and_then(|state| state.snapshot)
+        .map_or(0, |snapshot| snapshot.generation);
+    let root = &location.root;
+    let revision = commits::head_pinned(root)?;
+    let mut rows = Vec::new();
+    let mut files = Vec::new();
+    let sources = root.visit(|path, source| {
+        let chunks = embed_source(model, path, source, max_tokens)?;
+        files.push(FileState {
+            path: path.to_owned(),
+            sha256: sha256_hex(source.as_bytes()),
+            chunks: chunks.len(),
+        });
+        rows.extend(chunks);
+        Ok(())
+    })?;
+    let chunks_embedded = rows.len();
+    let (commit_rows, skipped_commit_subjects) =
+        embed_commits(model, commits::recent_pinned(root, super::RECENT_COMMITS)?)?;
+    let commit_subjects_embedded = commit_rows.len();
+    rows.extend(commit_rows);
+    let write_set = WriteSet {
+        full: true,
+        files,
+        removed_files: Vec::new(),
+        removed_commits: Vec::new(),
+        rows,
+        coverage: coverage(revision.clone(), &sources, max_tokens),
+        revision: revision.clone(),
+        written_at,
+        base_generation: Some(base_generation),
+    };
+    write(location, identity, policy, &write_set)?;
     Ok(IndexReport {
         sources,
         chunks_embedded,
-        commit_subjects_embedded: subjects.len(),
-        skipped_commit_subjects: retrieved - subjects.len(),
-        backend: identity.backend,
-        model_fingerprint: identity.fingerprint,
+        commit_subjects_embedded,
+        skipped_commit_subjects,
+        revision,
+        backend: identity.backend.clone(),
+        model_fingerprint: identity.fingerprint.clone(),
         dimensions: identity.dimensions,
     })
+}
+
+#[derive(Serialize)]
+pub(crate) struct UpdateReport {
+    files_embedded: Vec<String>,
+    files_removed: Vec<String>,
+    files_unchanged: usize,
+    /// Named paths that are neither eligible nor stored, such as a typo or an excluded file.
+    unknown: Vec<String>,
+    /// The walker rules differ from the snapshot's, so the update considered every file.
+    rules_changed: bool,
+    /// The `--commit` diff exceeded the Git output limit, so the update considered every file.
+    commit_too_large: bool,
+    /// Paths the commit changed that are not valid UTF-8, shown lossily. The update skipped them.
+    non_utf8_paths: Vec<String>,
+    chunks_embedded: usize,
+    commit_subjects_embedded: usize,
+    commit_subjects_removed: usize,
+    skipped_commit_subjects: usize,
+    eligible_files: usize,
+    /// Eligible files that still differ from the snapshot after the update, such as edits
+    /// outside the named files.
+    unprocessed_files: usize,
+    revision: Option<String>,
+}
+
+/// The coverage an update leaves, from the file digests its write stores and removes and the
+/// walked files that did not vanish before they could be embedded.
+fn account_write(
+    before: &BTreeMap<String, storage::StoredFile>,
+    stored_coverage: &storage::StoredCoverage,
+    written: &[FileState],
+    removed: &[String],
+    live: &LiveTree,
+    vanished: &BTreeSet<&str>,
+) -> Result<freshness::Accounting, Box<dyn Error>> {
+    let mut after: BTreeMap<String, String> = before
+        .iter()
+        .map(|(path, file)| (path.clone(), file.sha256.clone()))
+        .collect();
+    for path in removed {
+        after.remove(path);
+    }
+    after.extend(
+        written
+            .iter()
+            .map(|file| (file.path.clone(), file.sha256.clone())),
+    );
+    let present: BTreeMap<String, String> = live
+        .files
+        .iter()
+        .filter(|(path, _)| !vanished.contains(path.as_str()))
+        .map(|(path, sha256)| (path.clone(), sha256.clone()))
+        .collect();
+    Ok(freshness::account(
+        before,
+        usize::try_from(stored_coverage.eligible_files)?,
+        &after,
+        &present,
+    ))
+}
+
+/// The files a request names, and what the commit diff could not name.
+struct Requested {
+    candidates: Candidates,
+    commit_too_large: bool,
+    non_utf8_paths: Vec<String>,
+}
+
+fn candidates(location: &Location, request: &UpdateRequest) -> Result<Requested, Box<dyn Error>> {
+    let mut requested = Requested {
+        candidates: Candidates::All,
+        commit_too_large: false,
+        non_utf8_paths: Vec::new(),
+    };
+    if request.files.is_empty() && request.commit.is_none() {
+        return Ok(requested);
+    }
+    let mut paths: BTreeSet<String> = request
+        .files
+        .iter()
+        .map(|path| freshness::normalize_path(path).map_err(io::Error::other))
+        .collect::<Result<_, _>>()?;
+    if let Some(commit) = &request.commit {
+        match commits::changed_paths_pinned(&location.root, commit)? {
+            commits::CommitChanges::Paths {
+                paths: changed,
+                non_utf8,
+            } => {
+                paths.extend(changed);
+                requested.non_utf8_paths = non_utf8;
+            }
+            commits::CommitChanges::TooLarge => {
+                requested.commit_too_large = true;
+                return Ok(requested);
+            }
+        }
+    }
+    requested.candidates = Candidates::Paths(paths);
+    Ok(requested)
+}
+
+/// Fails before any model work when the request or the stored snapshot rules out an update.
+pub(crate) fn check_update(
+    location: &Location,
+    request: &UpdateRequest,
+) -> Result<(), Box<dyn Error>> {
+    request
+        .files
+        .iter()
+        .try_for_each(|path| freshness::normalize_path(path).map(drop))
+        .map_err(io::Error::other)?;
+    let state = storage::read_state(location.target(), &location.key)?
+        .and_then(|state| state.snapshot)
+        .ok_or(SearchFailure::MissingSnapshot)?;
+    if !state.lexical {
+        return Err(SearchFailure::ReindexRequired.into());
+    }
+    let coverage = state.coverage.ok_or(SearchFailure::CoverageRequired)?;
+    update_budget(&coverage, request.max_tokens)?;
+    Ok(())
+}
+
+/// Holds an exclusive lock on the worktree's `cidx-update.lock` until dropped, so updates of one
+/// checkout, such as background hook runs after quick commits, run one at a time. Outside a Git
+/// repository there is nothing to lock and updates rely on the write's generation check alone.
+fn lock_updates(location: &Location) -> Result<Option<std::fs::File>, Box<dyn Error>> {
+    let Ok(path) = crate::hooks::git_path(&location.root, "cidx-update.lock") else {
+        return Ok(None);
+    };
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)?;
+    file.lock()?;
+    Ok(Some(file))
+}
+
+/// Replaces the chunks of changed candidate files, removes those no longer eligible, and
+/// refreshes the recent commit subjects, all in one transaction.
+pub(crate) fn update(
+    location: &Location,
+    model: &impl DocumentModel,
+    identity: &IndexIdentity,
+    request: &UpdateRequest,
+    written_at: i64,
+) -> Result<UpdateReport, Box<dyn Error>> {
+    let _lock = lock_updates(location)?;
+    let state = storage::read_state(location.target(), &location.key)?
+        .and_then(|state| state.snapshot)
+        .ok_or(SearchFailure::MissingSnapshot)?;
+    identity.require_stored(&state.identity)?;
+    if !state.lexical {
+        return Err(SearchFailure::ReindexRequired.into());
+    }
+    let stored_coverage = state.coverage.ok_or(SearchFailure::CoverageRequired)?;
+    let max_tokens = update_budget(&stored_coverage, request.max_tokens)?;
+    let Requested {
+        mut candidates,
+        commit_too_large,
+        non_utf8_paths,
+    } = candidates(location, request)?;
+    let root = &location.root;
+    let revision = commits::head_pinned(root)?;
+    let live = LiveTree::walk(root)?;
+    let rules_changed = live.report.rules().sha256() != stored_coverage.rules_sha256;
+    if rules_changed {
+        candidates = Candidates::All;
+    }
+    let plan = freshness::plan_update(&state.files, &live.files, &candidates);
+
+    let wanted: BTreeSet<&str> = plan.embed.iter().map(String::as_str).collect();
+    let mut rows = Vec::new();
+    let mut files = Vec::new();
+    if !wanted.is_empty() {
+        root.visit(|path, source| {
+            if wanted.contains(path) {
+                let chunks = embed_source(model, path, source, max_tokens)?;
+                files.push(FileState {
+                    path: path.to_owned(),
+                    sha256: sha256_hex(source.as_bytes()),
+                    chunks: chunks.len(),
+                });
+                rows.extend(chunks);
+            }
+            Ok(())
+        })?;
+    }
+    let embedded: BTreeSet<&str> = files.iter().map(|file| file.path.as_str()).collect();
+    // A file can leave the tree between the hashing walk and the embedding walk.
+    let vanished: BTreeSet<&str> = wanted
+        .iter()
+        .filter(|path| !embedded.contains(*path))
+        .copied()
+        .collect();
+    let removed_files: Vec<String> = plan
+        .remove
+        .iter()
+        .map(String::as_str)
+        .chain(
+            vanished
+                .iter()
+                .copied()
+                .filter(|path| state.files.contains_key(*path)),
+        )
+        .map(str::to_owned)
+        .collect();
+    let accounting = account_write(
+        &state.files,
+        &stored_coverage,
+        &files,
+        &removed_files,
+        &live,
+        &vanished,
+    )?;
+    let covered_revision = match accounting.reach {
+        freshness::Reach::Complete => revision.clone(),
+        freshness::Reach::Held(_) | freshness::Reach::Gapped(_) => stored_coverage.revision.clone(),
+    };
+    let chunks_embedded = rows.len();
+
+    let recent = commits::recent_pinned(root, super::RECENT_COMMITS)?;
+    let stored_commits: BTreeSet<&str> = state.commits.iter().map(String::as_str).collect();
+    let recent_hashes: BTreeSet<String> = recent
+        .iter()
+        .map(|commit| commit.hash().to_owned())
+        .collect();
+    let removed_commits: Vec<String> = state
+        .commits
+        .iter()
+        .filter(|hash| !recent_hashes.contains(*hash))
+        .cloned()
+        .collect();
+    let new_commits = recent
+        .into_iter()
+        .filter(|commit| !stored_commits.contains(commit.hash()))
+        .collect();
+    let (commit_rows, skipped_commit_subjects) = embed_commits(model, new_commits)?;
+    let commit_subjects_embedded = commit_rows.len();
+    rows.extend(commit_rows);
+
+    let report = UpdateReport {
+        files_embedded: files.iter().map(|file| file.path.clone()).collect(),
+        files_removed: removed_files.clone(),
+        files_unchanged: plan.unchanged,
+        unknown: plan.unknown,
+        rules_changed,
+        commit_too_large,
+        non_utf8_paths,
+        chunks_embedded,
+        commit_subjects_embedded,
+        commit_subjects_removed: removed_commits.len(),
+        skipped_commit_subjects,
+        eligible_files: live.report.eligible_files(),
+        unprocessed_files: accounting.reach.unprocessed(),
+        revision: revision.clone(),
+    };
+    let write_set = WriteSet {
+        full: false,
+        files,
+        removed_files,
+        removed_commits,
+        rows,
+        coverage: Coverage {
+            eligible_files: accounting.eligible_files,
+            ..coverage(covered_revision, &live.report, max_tokens)
+        },
+        revision,
+        written_at,
+        base_generation: Some(state.generation),
+    };
+    write(location, identity, ModelPolicy::RequireMatch, &write_set)?;
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+    use crate::{health, storage::shared_checks};
+
+    /// Counts tokens with the synthetic tokenizer and gives every input the same vector.
+    struct FixtureModel(FullTokenizer);
+
+    impl DocumentModel for FixtureModel {
+        fn token_count(&self, input: Input<'_>) -> gemlet::Result<usize> {
+            self.0.token_count(input)
+        }
+
+        fn embed(&self, inputs: &[Input<'_>]) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
+            Ok(inputs.iter().map(|_| vec![1.0, 0.0]).collect())
+        }
+    }
+
+    fn git(repository: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .arg("-C")
+            .arg(repository)
+            .args([
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn stored_files(location: &Location) -> Vec<String> {
+        storage::read_state(location.target(), &location.key)
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .unwrap()
+            .files
+            .into_keys()
+            .collect()
+    }
+
+    /// A scratch repository with `a.rs` and `b.md` committed and fully indexed into a scratch
+    /// SQLite database.
+    struct Indexed {
+        scratch: tempfile::TempDir,
+        repository: std::path::PathBuf,
+        location: Location,
+        model: FixtureModel,
+        identity: IndexIdentity,
+    }
+
+    fn indexed() -> Indexed {
+        let scratch = tempfile::tempdir().unwrap();
+        let repository = scratch.path().join("repo");
+        std::fs::create_dir(&repository).unwrap();
+        git(&repository, &["init", "-q"]);
+        std::fs::write(repository.join("a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(repository.join("b.md"), "# B\n").unwrap();
+        git(&repository, &["add", "."]);
+        git(&repository, &["commit", "-qm", "initial"]);
+        let db = scratch.path().join("index.db");
+        let location = Location::open(&repository, Some(&db), false).unwrap();
+        let tokenizer = FullTokenizer::from_file(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/word-level-tokenizer.json"
+        )))
+        .unwrap();
+        let model = FixtureModel(tokenizer);
+        let identity = shared_checks::identity("one");
+        persist_with(
+            &location,
+            &model,
+            &identity,
+            64,
+            ModelPolicy::RequireMatch,
+            1_000,
+        )
+        .unwrap();
+        Indexed {
+            scratch,
+            repository,
+            location,
+            model,
+            identity,
+        }
+    }
+
+    fn named(paths: &[&str]) -> UpdateRequest {
+        UpdateRequest {
+            files: paths.iter().map(|path| (*path).to_owned()).collect(),
+            ..UpdateRequest::default()
+        }
+    }
+
+    #[test]
+    fn updates_named_files_and_commits_against_a_scratch_repository() {
+        let Indexed {
+            scratch: _scratch,
+            repository,
+            location,
+            model,
+            identity,
+        } = indexed();
+        assert_eq!(stored_files(&location), ["a.rs", "b.md"]);
+
+        std::fs::write(repository.join("a.rs"), "fn changed() {}\n").unwrap();
+        std::fs::write(repository.join("c.rs"), "fn c() {}\n").unwrap();
+        std::fs::remove_file(repository.join("b.md")).unwrap();
+        let request = named(&["a.rs", "missing.rs"]);
+        let report =
+            serde_json::to_value(update(&location, &model, &identity, &request, 2_000).unwrap())
+                .unwrap();
+        assert_eq!(report["files_embedded"], serde_json::json!(["a.rs"]));
+        assert_eq!(report["unknown"], serde_json::json!(["missing.rs"]));
+        let state = storage::read_state(location.target(), &location.key)
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .unwrap();
+        assert_eq!(state.files["a.rs"].sha256, sha256_hex(b"fn changed() {}\n"));
+        assert_eq!(state.files["a.rs"].indexed_at, 2_000);
+        assert!(state.files.contains_key("b.md") && !state.files.contains_key("c.rs"));
+        assert!(repository.join(".git/cidx-update.lock").exists());
+
+        git(&repository, &["add", "-A"]);
+        git(&repository, &["commit", "-qm", "add c and remove b"]);
+        let head = git(&repository, &["rev-parse", "HEAD"]);
+        let committed = UpdateRequest {
+            commit: Some("HEAD".into()),
+            ..UpdateRequest::default()
+        };
+        let report =
+            serde_json::to_value(update(&location, &model, &identity, &committed, 3_000).unwrap())
+                .unwrap();
+        assert_eq!(report["files_embedded"], serde_json::json!(["c.rs"]));
+        assert_eq!(report["files_removed"], serde_json::json!(["b.md"]));
+        assert_eq!(report["commit_subjects_embedded"], 1);
+        let state = storage::read_state(location.target(), &location.key)
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .unwrap();
+        assert_eq!(stored_files(&location), ["a.rs", "c.rs"]);
+        assert_eq!(state.chunks, state.file_chunks);
+        assert_eq!(state.commits.len(), 2);
+        let coverage = state.coverage.unwrap();
+        assert_eq!(coverage.revision.as_deref(), Some(head.as_str()));
+        assert_eq!(coverage.max_tokens, Some(64));
+    }
+
+    /// Runs the shared check policies on a fresh status, with the model check skipped.
+    fn check(location: &Location, max_stale_files: Option<usize>) -> health::CheckReport {
+        let status = health::status(location).unwrap();
+        health::evaluate(
+            &status,
+            &health::ModelCheck::Skipped("the fixture model has no stored counterpart"),
+            &health::CheckOptions { max_stale_files },
+            0,
+        )
+    }
+
+    fn outcome(report: &health::CheckReport, policy: &str) -> health::Outcome {
+        report
+            .results
+            .iter()
+            .find(|result| result.policy == policy)
+            .unwrap()
+            .outcome
+    }
+
+    #[test]
+    fn subset_updates_leave_unrelated_drift_stale_and_keep_a_coverage_gap() {
+        let Indexed {
+            scratch,
+            repository,
+            location,
+            model,
+            identity,
+        } = indexed();
+        std::fs::write(repository.join("a.rs"), "fn changed() {}\n").unwrap();
+        std::fs::write(repository.join("c.rs"), "fn c() {}\n").unwrap();
+        std::fs::write(repository.join("e.md"), "# E\n").unwrap();
+        std::fs::remove_file(repository.join("b.md")).unwrap();
+        update(&location, &model, &identity, &named(&["a.rs"]), 2_000).unwrap();
+
+        let status = health::status(&location).unwrap();
+        assert_eq!(status.state, health::Condition::Stale, "{}", status.reason);
+        let default = check(&location, None);
+        assert!(default.passed, "{}", default.text());
+        assert_eq!(outcome(&default, "coverage"), health::Outcome::Pass);
+        assert_eq!(outcome(&default, "freshness"), health::Outcome::Fail);
+        assert!(check(&location, Some(3)).passed);
+        let strict = check(&location, Some(2));
+        assert!(!strict.passed);
+        assert_eq!(outcome(&strict, "coverage"), health::Outcome::Pass);
+        assert_eq!(outcome(&strict, "freshness"), health::Outcome::Fail);
+
+        // A write that stored one file fewer than the eligible files it recorded.
+        rusqlite::Connection::open(scratch.path().join("index.db"))
+            .unwrap()
+            .execute(
+                "UPDATE repositories SET eligible_files = eligible_files + 1 WHERE root = ?1",
+                [&location.key],
+            )
+            .unwrap();
+        let gap = |location: &Location| {
+            let status = health::status(location).unwrap();
+            assert_eq!(
+                status.state,
+                health::Condition::Partial,
+                "{}",
+                status.reason
+            );
+            let report = check(location, None);
+            assert!(!report.passed, "{}", report.text());
+            assert_eq!(outcome(&report, "coverage"), health::Outcome::Fail);
+        };
+        gap(&location);
+        std::fs::write(repository.join("d.rs"), "fn d() {}\n").unwrap();
+        update(&location, &model, &identity, &named(&["c.rs"]), 3_000).unwrap();
+        gap(&location);
+
+        update(
+            &location,
+            &model,
+            &identity,
+            &UpdateRequest::default(),
+            4_000,
+        )
+        .unwrap();
+        let status = health::status(&location).unwrap();
+        assert_eq!(
+            status.state,
+            health::Condition::Current,
+            "{}",
+            status.reason
+        );
+        assert!(check(&location, Some(0)).passed);
+    }
+
+    #[test]
+    fn advances_the_revision_only_when_an_update_leaves_nothing_unprocessed() {
+        let Indexed {
+            scratch,
+            repository,
+            location,
+            model,
+            identity,
+        } = indexed();
+        let initial = git(&repository, &["rev-parse", "HEAD"]);
+        std::fs::write(repository.join("a.rs"), "fn changed() {}\n").unwrap();
+        std::fs::write(repository.join("c.rs"), "fn c() {}\n").unwrap();
+        git(&repository, &["add", "."]);
+        git(&repository, &["commit", "-qm", "change a and add c"]);
+        let head = git(&repository, &["rev-parse", "HEAD"]);
+
+        let report = serde_json::to_value(
+            update(&location, &model, &identity, &named(&["a.rs"]), 2_000).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["unprocessed_files"], 1);
+        assert_eq!(report["revision"], head.as_str());
+        let status = health::status(&location).unwrap();
+        assert_eq!(
+            status.coverage.as_ref().unwrap().revision.as_deref(),
+            Some(initial.as_str())
+        );
+        assert_eq!(status.revision_matches_head, Some(false));
+        let report = check(&location, None);
+        assert_eq!(outcome(&report, "revision"), health::Outcome::Fail);
+        let file_revision = |path: &str| -> Option<String> {
+            rusqlite::Connection::open(scratch.path().join("index.db"))
+                .unwrap()
+                .query_row(
+                    "SELECT revision FROM files WHERE root = ?1 AND path = ?2",
+                    [location.key.as_str(), path],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(file_revision("a.rs").as_deref(), Some(head.as_str()));
+        assert_eq!(file_revision("b.md").as_deref(), Some(initial.as_str()));
+
+        let committed = UpdateRequest {
+            commit: Some("HEAD".into()),
+            ..UpdateRequest::default()
+        };
+        let report =
+            serde_json::to_value(update(&location, &model, &identity, &committed, 3_000).unwrap())
+                .unwrap();
+        assert_eq!(report["unprocessed_files"], 0);
+        let status = health::status(&location).unwrap();
+        assert_eq!(
+            status.state,
+            health::Condition::Current,
+            "{}",
+            status.reason
+        );
+        assert_eq!(status.revision_matches_head, Some(true));
+        assert!(check(&location, Some(0)).passed);
+    }
+
+    #[test]
+    fn updates_with_the_recorded_budget_and_refuses_another() {
+        let coverage = |max_tokens, chunker_version| storage::StoredCoverage {
+            revision: None,
+            rules_sha256: String::new(),
+            eligible_files: 0,
+            indexed_files: 0,
+            indexed_at: None,
+            updated_at: None,
+            max_tokens,
+            chunker_version,
+        };
+        let current = coverage(Some(512), Some(chunks::CHUNKER_VERSION));
+        assert_eq!(update_budget(&current, None).unwrap(), 512);
+        assert_eq!(update_budget(&current, Some(512)).unwrap(), 512);
+        let refused = update_budget(&current, Some(2048)).unwrap_err();
+        assert!(refused.to_string().contains("512"), "{refused}");
+        let older = coverage(Some(512), Some(chunks::CHUNKER_VERSION - 1));
+        assert!(update_budget(&older, None).is_err());
+        assert!(update_budget(&coverage(None, None), None).is_err());
+    }
 }
