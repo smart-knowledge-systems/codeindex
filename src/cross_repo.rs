@@ -34,7 +34,7 @@ pub(crate) struct Reference {
 }
 
 impl Reference {
-    fn symbols(&self) -> [Option<&str>; 2] {
+    pub(crate) fn symbols(&self) -> [Option<&str>; 2] {
         if self.kind != EdgeKind::Import {
             return [Some(&self.target), None];
         }
@@ -153,7 +153,11 @@ pub(crate) fn report(
     limit: usize,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
     let limit = query::limit(limit)?;
-    let (declarations, references) = storage::cross_repo::inventory(target, None)?;
+    let storage::cross_repo::Inventory {
+        declarations,
+        references,
+        incomplete_graph_repos,
+    } = storage::cross_repo::inventory(target, None)?;
     let mut shown = Vec::new();
     let mut total = 0;
     let mut kinds = BTreeMap::new();
@@ -171,6 +175,7 @@ pub(crate) fn report(
         "counts_by_kind": kinds,
         "total": total,
         "truncated": total > limit,
+        "incomplete_graph_repos": incomplete_graph_repos,
     }))
 }
 
@@ -193,7 +198,11 @@ pub(crate) fn xref(
         return Err(QueryError("symbol must contain text and be at most 1 KiB".into()).into());
     }
     let limit = query::limit(limit)?;
-    let (declarations, references) = storage::cross_repo::inventory(target, Some(symbol))?;
+    let storage::cross_repo::Inventory {
+        declarations,
+        references,
+        incomplete_graph_repos,
+    } = storage::cross_repo::inventory(target, Some(symbol))?;
     let definitions: BTreeSet<(&str, &str)> = declarations
         .iter()
         .map(|declaration| (declaration.repo.as_str(), declaration.path.as_str()))
@@ -225,11 +234,12 @@ pub(crate) fn xref(
         return Ok(format!(
             "{}\n",
             serde_json::to_string_pretty(&serde_json::json!({
-                "symbol": symbol,
-                "matches": matches,
-                "total": total,
-                "truncated": total > limit,
-            }))?
+                    "symbol": symbol,
+                    "matches": matches,
+                    "total": total,
+                    "truncated": total > limit,
+            "incomplete_graph_repos": incomplete_graph_repos,
+                }))?
         ));
     }
     let mut output = format!("Cross-references for {symbol}\n");
@@ -242,6 +252,13 @@ pub(crate) fn xref(
     }
     if total > limit {
         writeln!(output, "Showing {limit} of {total} matches")?;
+    }
+    if !incomplete_graph_repos.is_empty() {
+        writeln!(
+            output,
+            "Skipped outgoing references for incomplete graphs: {}",
+            incomplete_graph_repos.join(", ")
+        )?;
     }
     Ok(output)
 }

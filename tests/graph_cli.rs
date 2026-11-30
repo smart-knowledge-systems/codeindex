@@ -315,6 +315,10 @@ fn cross_repository_references_use_registered_declarations_and_preserve_provenan
         .unwrap();
     let report = json(&cidx(&["cross-repo", "--db", db]));
     assert_eq!(report["total"], 1);
+    assert_eq!(
+        report["incomplete_graph_repos"],
+        serde_json::json!(["library"])
+    );
     let edge = &report["edges"][0];
     assert_eq!(edge["source_file"], "src/cli.rs", "{edge}");
     assert_eq!(edge["target_repo"], "library");
@@ -326,6 +330,34 @@ fn cross_repository_references_use_registered_declarations_and_preserve_provenan
     assert_eq!(report["total"], 2);
     assert_eq!(report["truncated"], true);
     assert_eq!(report["matches"][0]["match_type"], "definition");
+    assert_eq!(
+        report["incomplete_graph_repos"],
+        serde_json::json!(["library"])
+    );
+    let local = fixture.root.to_str().unwrap();
+    connection
+        .execute(
+            "INSERT INTO embeddings (root, kind, key, ordinal, title, symbol, embedding)
+         VALUES (?1, 'chunk', 'src/store.rs', 0, 'save', 'save', x'0000803f00000000')",
+            [local],
+        )
+        .unwrap();
+    assert_eq!(json(&cidx(&["cross-repo", "--db", db]))["total"], 0);
+    let xref = json(&cidx(&["xref", "save", "--db", db, "--format", "json"]));
+    assert!(
+        xref["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| hit["provenance"] == "local")
+    );
+    assert!(
+        !xref["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| hit["provenance"] == "cross_repo")
+    );
 }
 
 #[test]

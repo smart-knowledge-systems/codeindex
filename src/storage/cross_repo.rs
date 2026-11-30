@@ -1,4 +1,4 @@
-use std::error::Error;
+use std::{collections::BTreeSet, error::Error};
 
 use postgres::IsolationLevel;
 
@@ -12,34 +12,71 @@ use super::{
     sqlite_state,
 };
 
-fn declaration_sql(schema: &str, symbol: &str) -> String {
+pub(crate) struct Inventory {
+    pub(crate) declarations: Vec<Declaration>,
+    pub(crate) references: Vec<Reference>,
+    pub(crate) incomplete_graph_repos: Vec<String>,
+}
+
+fn declaration_sql(schema: &str, symbols: &str) -> String {
     format!(
         "SELECT DISTINCT e.symbol, rr.name, e.key
          FROM {schema}repository_registry rr
          JOIN {schema}embeddings e ON e.root = rr.root
-         WHERE e.kind = 'chunk' AND e.symbol IS NOT NULL
-           AND ({symbol} IS NULL OR e.symbol = {symbol})"
+         WHERE e.kind = 'chunk' AND e.symbol IN ({symbols})"
     )
 }
 
-fn reference_sql(schema: &str, symbol: &str) -> String {
+fn reference_sql(schema: &str, symbol: &str, backslash: &str) -> String {
     format!(
         "SELECT DISTINCT rr.name, e.from_path, e.line, e.kind, e.target, e.qualifier,
-                         e.to_path,
-                         e.resolution IN ('name', 'unresolved')
+                         e.to_path, e.resolution IN ('name', 'unresolved')
          FROM {schema}repository_registry rr
          JOIN {schema}repositories r ON r.root = rr.root
          JOIN {schema}edges e ON e.root = rr.root
-         WHERE r.graph AND (e.kind = 'import' OR {symbol} IS NULL OR e.target = {symbol})
-           AND (e.to_path IS NOT NULL OR e.resolution IN ('name', 'unresolved'))"
+         WHERE r.graph
+           AND (e.to_path IS NOT NULL OR (
+               e.resolution IN ('name', 'unresolved')
+               AND (e.kind != 'import' OR substr(e.target, 1, 1) NOT IN ('.', '/'))
+           ))
+           AND ({symbol} IS NULL OR CASE WHEN e.kind = 'import' THEN
+               e.qualifier = {symbol}
+               OR rtrim(e.target, '/:.' || {backslash}) LIKE '%' || {symbol}
+               OR EXISTS (
+                   SELECT 1 FROM {schema}embeddings d
+                   WHERE d.root = e.root AND d.kind = 'chunk' AND d.key = e.to_path
+                     AND d.symbol = {symbol}
+               )
+               ELSE e.target = {symbol} END)"
     )
+}
+
+fn incomplete_sql(schema: &str) -> String {
+    format!(
+        "SELECT rr.name FROM {schema}repository_registry rr
+         JOIN {schema}repositories r ON rr.root = r.root WHERE NOT r.graph"
+    )
+}
+
+fn declaration_symbols<'a>(
+    references: &'a [Reference],
+    symbol: Option<&'a str>,
+) -> BTreeSet<&'a str> {
+    match symbol {
+        Some(symbol) => BTreeSet::from([symbol]),
+        None => references
+            .iter()
+            .filter(|reference| reference.name_only)
+            .flat_map(|reference| reference.symbols().into_iter().flatten())
+            .collect(),
+    }
 }
 
 pub(crate) fn inventory(
     target: Target<'_>,
     symbol: Option<&str>,
-) -> Result<(Vec<Declaration>, Vec<Reference>), Box<dyn Error>> {
-    let (mut declarations, mut references) = match target {
+) -> Result<Inventory, Box<dyn Error>> {
+    let (mut declarations, mut references, mut incomplete_graph_repos) = match target {
         Target::Sqlite(path) => {
             let mut connection = open_existing_sqlite(path)?;
             let tx = connection.transaction()?;
@@ -51,17 +88,7 @@ pub(crate) fn inventory(
                 }
                 SqliteState::Owned(version) => require_current_version("SQLite", version)?,
             }
-            let mut declarations = tx.prepare(&declaration_sql("", "?1"))?;
-            let declarations = declarations
-                .query_map([symbol], |row| {
-                    Ok(Declaration {
-                        symbol: row.get(0)?,
-                        repo: row.get(1)?,
-                        path: row.get(2)?,
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut references = tx.prepare(&reference_sql("", "?1"))?;
+            let mut references = tx.prepare(&reference_sql("", "?1", "char(92)"))?;
             let references = references
                 .query_map([symbol], |row| {
                     let kind: String = row.get(3)?;
@@ -77,7 +104,23 @@ pub(crate) fn inventory(
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
-            (declarations, references)
+            let symbols = declaration_symbols(&references, symbol);
+            let symbols = serde_json::to_string(&symbols)?;
+            let mut query = tx.prepare(&declaration_sql("", "SELECT value FROM json_each(?1)"))?;
+            let declarations = query
+                .query_map([symbols], |row| {
+                    Ok(Declaration {
+                        symbol: row.get(0)?,
+                        repo: row.get(1)?,
+                        path: row.get(2)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let incomplete = tx
+                .prepare(&incomplete_sql(""))?
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            (declarations, references, incomplete)
         }
         Target::Postgres(connection) => {
             let mut client = connect_postgres(connection)?;
@@ -90,19 +133,11 @@ pub(crate) fn inventory(
             let version = registry::pg_version(&mut tx)?
                 .ok_or_else(|| std::io::Error::other("no cidx index in the PostgreSQL database"))?;
             require_current_version("PostgreSQL", version)?;
-            let declarations = tx
-                .query(&declaration_sql("cidx_rust.", "$1::text"), &[&symbol])?
-                .iter()
-                .map(|row| {
-                    Ok(Declaration {
-                        symbol: row.try_get(0)?,
-                        repo: row.try_get(1)?,
-                        path: row.try_get(2)?,
-                    })
-                })
-                .collect::<Result<Vec<_>, postgres::Error>>()?;
             let references = tx
-                .query(&reference_sql("cidx_rust.", "$1::text"), &[&symbol])?
+                .query(
+                    &reference_sql("cidx_rust.", "$1::text", "chr(92)"),
+                    &[&symbol],
+                )?
                 .iter()
                 .map(|row| {
                     let kind = EdgeKind::parse(row.try_get(3)?)
@@ -119,10 +154,37 @@ pub(crate) fn inventory(
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            (declarations, references)
+            let symbols: Vec<_> = declaration_symbols(&references, symbol)
+                .into_iter()
+                .collect();
+            let declarations = tx
+                .query(
+                    &declaration_sql("cidx_rust.", "SELECT unnest($1::text[])"),
+                    &[&symbols],
+                )?
+                .iter()
+                .map(|row| {
+                    Ok(Declaration {
+                        symbol: row.try_get(0)?,
+                        repo: row.try_get(1)?,
+                        path: row.try_get(2)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, postgres::Error>>()?;
+            let incomplete = tx
+                .query(&incomplete_sql("cidx_rust."), &[])?
+                .iter()
+                .map(|row| row.try_get(0))
+                .collect::<Result<Vec<_>, postgres::Error>>()?;
+            (declarations, references, incomplete)
         }
     };
     declarations.sort_unstable();
     references.sort_unstable();
-    Ok((declarations, references))
+    incomplete_graph_repos.sort_unstable();
+    Ok(Inventory {
+        declarations,
+        references,
+        incomplete_graph_repos,
+    })
 }

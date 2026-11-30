@@ -469,6 +469,18 @@ pub(super) mod tests {
         assert_eq!(edges["total"], 1);
         assert_eq!(edges["edges"][0]["target_repo"], "registry-remote");
         assert_eq!(edges["edges"][0]["provenance"], "cross_repo");
+        let xref = |symbol| {
+            serde_json::from_str::<serde_json::Value>(
+                &crate::cross_repo::xref(target, symbol, 10, true).unwrap(),
+            )
+            .unwrap()
+        };
+        let matched = xref("helper");
+        assert_eq!(matched["total"], 2);
+        assert_eq!(matched["matches"][0]["repo"], "registry-remote");
+        assert_eq!(matched["matches"][1]["provenance"], "cross_repo");
+        assert_eq!(xref("absent")["total"], 0);
+
         assert!(
             register(
                 target,
