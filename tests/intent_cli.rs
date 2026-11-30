@@ -476,7 +476,12 @@ mod mcp {
         )
         .unwrap();
         std::fs::create_dir(fixture.root.join("docs")).unwrap();
-        std::fs::write(fixture.root.join("docs/AGENTS.md"), "## src\n\nNotes.\n").unwrap();
+        std::fs::write(fixture.root.join("docs/x.MD"), "## src\n\nNotes.\n").unwrap();
+        std::fs::create_dir(fixture.root.join(".git")).unwrap();
+        std::fs::write(fixture.root.join("docs/.gitignore"), "ignored.md\n").unwrap();
+        for path in [".env", ".git/config", ".git/details.md", "docs/ignored.md"] {
+            std::fs::write(fixture.root.join(path), "## private\n\nNotes.\n").unwrap();
+        }
         std::fs::write(scratch.join("outside.md"), "## src\n\nOutside.\n").unwrap();
         std::os::unix::fs::symlink(scratch.join("outside.md"), fixture.root.join("link.md"))
             .unwrap();
@@ -556,10 +561,21 @@ mod mcp {
         let cli = cli_json(&fixture.run(&["drift", "--json"]));
         assert_eq!(drift["structuredContent"], cli);
         assert_eq!(drift["structuredContent"]["fresh"], 3);
-        let nested = tool("drift", json!({"agentsMdPath": "docs/AGENTS.md"}));
-        assert_eq!(nested["structuredContent"]["agents_md"], "docs/AGENTS.md");
+        let nested = tool("drift", json!({"agentsMdPath": "docs/x.MD"}));
+        assert_eq!(nested["structuredContent"]["agents_md"], "docs/x.MD");
         assert_eq!(nested["structuredContent"]["stale"], 1);
 
+        for path in [".env", ".git/config", ".git/details.md", "docs/ignored.md"] {
+            let rejected = tool("drift", json!({"agents_md_path": path}));
+            assert_eq!(rejected["isError"], true, "{path}: {rejected}");
+            assert!(
+                rejected["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(path),
+                "{rejected}"
+            );
+        }
         for (name, arguments, message) in [
             (
                 "intent",

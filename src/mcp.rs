@@ -222,7 +222,7 @@ struct DriftParameters {
     /// Largest drift, 1 minus similarity, that a section may have and stay fresh, from 0 to 1.
     /// Defaults to 0.3.
     threshold: Option<f64>,
-    /// Repository-relative path of the AGENTS.md to compare. Defaults to AGENTS.md.
+    /// Repository-relative path of an indexable Markdown (.md) file. Defaults to AGENTS.md.
     #[serde(alias = "agentsMdPath")]
     agents_md_path: Option<String>,
 }
@@ -526,7 +526,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Compare each section of the repository's AGENTS.md with the stored summary of its directory. A section is fresh when 1 minus the word similarity is at most threshold, stale otherwise, and missing when it is empty or its directory has no summary. Also lists summarized directories without a section. Same operation as cidx drift.",
+        description = "Compare each section of an indexable repository Markdown (.md) file with the stored summary of its directory. Defaults to AGENTS.md. A section is fresh when 1 minus the word similarity is at most threshold, stale otherwise, and missing when it is empty or its directory has no summary. Also lists summarized directories without a section. Same operation as cidx drift.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn drift(&self, Parameters(args): Parameters<DriftParameters>) -> CallToolResult {
@@ -722,18 +722,24 @@ fn run(
     encoded.map_err(|error| search_diagnostic(error.as_ref(), fallback))
 }
 
-/// Reads a repository-relative AGENTS.md through the pinned root, naming only that path when the
-/// read fails.
 fn read_agents_md(location: &crate::location::Location, path: &str) -> Result<String, QueryError> {
-    let file = location.root.open_file(path).map_err(|error| {
-        QueryError(if error.kind() == std::io::ErrorKind::NotFound {
-            format!("{path} not found. Generate it with cidx intent --out AGENTS.md")
-        } else {
-            format!("could not open {path} as a regular file inside the repository")
+    location
+        .root
+        .read_indexable_markdown(std::path::Path::new(path))
+        .map_err(|error| {
+            QueryError(
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                {
+                    format!("{path} not found. Generate it with cidx intent --out AGENTS.md")
+                } else {
+                    format!(
+                        "could not open {path} as an eligible Markdown file inside the repository"
+                    )
+                },
+            )
         })
-    })?;
-    crate::intent::read_bounded(file.into_std())
-        .map_err(|error| QueryError(format!("could not read {path}: {error}")))
 }
 
 fn answer(graph: &StoredGraph, work: GraphWork) -> Result<serde_json::Value, Box<dyn Error>> {
