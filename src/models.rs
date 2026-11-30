@@ -548,6 +548,20 @@ impl Manifest {
                 )));
             }
         }
+        // Case-insensitive file systems would merge these entries and fail every verification.
+        let mut spellings = BTreeMap::new();
+        for entry in paths.iter().flat_map(|path| Path::new(path).ancestors()) {
+            let Some(entry) = entry.to_str().filter(|entry| !entry.is_empty()) else {
+                continue;
+            };
+            if let Some(other) = spellings.insert(entry.to_ascii_lowercase(), entry)
+                && other != entry
+            {
+                return Err(invalid(format!(
+                    "manifest paths {other:?} and {entry:?} differ only in letter case"
+                )));
+            }
+        }
         Ok(manifest)
     }
 }
@@ -858,6 +872,22 @@ mod tests {
             assert!(!valid_id(id), "{id:?}");
         }
         assert!(valid_id("embeddinggemma-2.1_b"));
+    }
+
+    #[test]
+    fn manifest_rejects_paths_that_differ_only_in_letter_case() {
+        let manifest = |paths: &[&str]| {
+            let files: Vec<_> = paths
+                .iter()
+                .map(|path| serde_json::json!({"path": path, "size": 0, "sha256": "0".repeat(64)}))
+                .collect();
+            serde_json::to_vec(&serde_json::json!({ "files": files })).unwrap()
+        };
+        for paths in [["Weights", "weights"], ["A/x", "a/y"], ["a", "A/x"]] {
+            let err = Manifest::parse(&manifest(&paths), MAX_MANIFEST_BYTES).unwrap_err();
+            assert!(err.to_string().contains("letter case"), "{paths:?}: {err}");
+        }
+        Manifest::parse(&manifest(&["a/x", "a/y"]), MAX_MANIFEST_BYTES).unwrap();
     }
 
     #[test]
