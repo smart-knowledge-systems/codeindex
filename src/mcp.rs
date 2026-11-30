@@ -37,7 +37,7 @@ struct Server {
 #[tool_router(server_handler)]
 impl Server {
     #[tool(
-        description = "Search indexed Rust code in the configured repository. Returns the strongest matching chunk per file with line citations.",
+        description = "Search indexed source and documentation in the configured repository. Returns the strongest matching chunk per file with line citations.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn search(&self, Parameters(args): Parameters<SearchParameters>) -> CallToolResult {

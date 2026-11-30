@@ -9,11 +9,11 @@ mod models;
 #[cfg(any(feature = "inference", test))]
 mod retrieval;
 mod secrets;
+mod source;
 mod storage;
 mod walker;
 
 use std::error::Error;
-use std::ffi::OsStr;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -31,7 +31,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Split Rust declarations into model-sized document chunks.
+    /// Split a source or documentation file into model-sized chunks.
     Chunks {
         path: PathBuf,
         #[command(flatten)]
@@ -65,7 +65,7 @@ enum Command {
         #[command(flatten)]
         tokenizer: TokenizerOptions,
     },
-    /// Inspect Rust files eligible for repository indexing.
+    /// Inspect files eligible for repository indexing.
     Scan {
         #[arg(default_value = ".")]
         path: PathBuf,
@@ -82,7 +82,7 @@ enum Command {
         #[command(subcommand)]
         command: ModelCommand,
     },
-    /// Find indexed Rust files by semantic similarity.
+    /// Find indexed files by semantic similarity.
     #[cfg(feature = "inference")]
     Search {
         query: String,
@@ -193,8 +193,11 @@ struct ChunkOutput<'a> {
 fn run() -> Result<(), Box<dyn Error>> {
     match Cli::parse().command {
         Command::Chunks { path, tokenizer } => {
-            if path.extension() != Some(OsStr::new("rs")) {
-                return Err(io::Error::other("chunks requires a .rs source file").into());
+            if source::SourceKind::for_path(&path).is_none() {
+                return Err(io::Error::other(
+                    "chunks requires a supported source or documentation file",
+                )
+                .into());
             }
             let source = std::fs::read_to_string(&path).map_err(|err| {
                 io::Error::new(
@@ -204,7 +207,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             })?;
             let max_tokens = usize::from(tokenizer.max_tokens);
             let tokenizer = tokenizer.load()?;
-            let report = chunks::with_tokenizer(&source, max_tokens, &tokenizer)?;
+            let report = chunks::with_tokenizer(&path, &source, max_tokens, &tokenizer)?;
             let output = ChunkOutput {
                 tokenizer_sha256: tokenizer.fingerprint(),
                 report,
