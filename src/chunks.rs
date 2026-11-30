@@ -235,7 +235,7 @@ impl<F: Fn(&str, &str) -> gemlet::Result<usize>> Chunker<'_, F> {
                     .find(|child| child.kind() == "section")
             })
             .map_or(declaration.end_byte(), |child| child.start_byte());
-        let mut pending = vec![declaration.start_byte()..end];
+        let mut pending: Vec<_> = std::iter::once(declaration.start_byte()..end).collect();
         let mut boundaries = None;
         let mut continuation_title = None;
         let filename = filename.unwrap_or_default();
