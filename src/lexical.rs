@@ -112,11 +112,14 @@ pub(crate) fn is_identifier(token: &str) -> bool {
     // Keep trailing dots so abbreviations such as e.g. fail the letter-after check.
     let dotted = token.trim_matches(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'));
     let member_access = dotted.contains('.')
-        && dotted.char_indices().filter(|&(_, c)| c == '.').all(|(index, _)| {
-            let before = dotted[..index].chars().next_back();
-            let after = dotted[index + 1..].chars().next();
-            before.is_some_and(char::is_alphabetic) && after.is_some_and(char::is_alphabetic)
-        });
+        && dotted
+            .char_indices()
+            .filter(|&(_, c)| c == '.')
+            .all(|(index, _)| {
+                let before = dotted[..index].chars().next_back();
+                let after = dotted[index + 1..].chars().next();
+                before.is_some_and(char::is_alphabetic) && after.is_some_and(char::is_alphabetic)
+            });
     let inner_underscore = core.trim_matches('_').contains('_');
     let camel_hump = core
         .chars()
