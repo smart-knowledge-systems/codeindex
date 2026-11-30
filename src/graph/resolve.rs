@@ -269,6 +269,9 @@ fn python(layout: &Layout<'_>, from: &str, target: &str) -> Option<Resolved> {
     let (bases, resolution, shortest) = if dots > 0 {
         let mut base = parent(from).to_owned();
         for _ in 1..dots {
+            if base.is_empty() {
+                return None;
+            }
             base = parent(&base).to_owned();
         }
         (vec![base], Resolution::Path, 0)
@@ -392,25 +395,34 @@ fn rust(layout: &Layout<'_>, from: &str, target: &str) -> Option<Resolved> {
     rust_module_file(layout, root, &absolute, 0)
 }
 
+/// Files of the package directory that ends an import path. Without `go.mod` the module prefix
+/// is unknown, so only a directory at that path from the root counts as the package; one that
+/// merely ends with it is a name-only guess.
 fn go(layout: &Layout<'_>, target: &str) -> Option<Resolved> {
     let segments: Vec<&str> = target.split('/').collect();
     if segments.len() < 2 {
         return None;
     }
-    (0..segments.len()).find_map(|start| {
-        let suffix = segments[start..].join("/");
-        let dirs: Vec<&str> = layout
-            .dirs_ending_with(&suffix)
-            .into_iter()
-            // A single trailing segment such as `q` matches only a top-level directory.
-            .filter(|dir| segments.len() - start > 1 || *dir == suffix)
-            .collect();
-        let files: Vec<&str> = dirs
-            .into_iter()
+    let package_files = |dirs: Vec<&str>| -> Vec<&str> {
+        dirs.into_iter()
             .flat_map(|dir| layout.files_in(dir, &["go"]))
             .filter(|path| !path.ends_with("_test.go"))
-            .collect();
-        Resolved::many(files, Resolution::Module)
+            .collect()
+    };
+    (0..segments.len()).find_map(|start| {
+        let suffix = segments[start..].join("/");
+        let (rooted, nested): (Vec<&str>, Vec<&str>) = layout
+            .dirs_ending_with(&suffix)
+            .into_iter()
+            .partition(|dir| *dir == suffix);
+        // A single trailing segment such as `q` matches only a top-level directory.
+        let nested = if segments.len() - start > 1 {
+            nested
+        } else {
+            Vec::new()
+        };
+        Resolved::many(package_files(rooted), Resolution::Module)
+            .or_else(|| Resolved::many(package_files(nested), Resolution::Name))
     })
 }
 
@@ -458,6 +470,8 @@ fn jvm(
     Resolved::many(files, Resolution::Module).map(|resolved| resolved.naming(Some(name)))
 }
 
+/// A header beside the including file, then one at its path from the root or `include/`, and
+/// otherwise any file whose path ends with it, as a name-only guess.
 fn include(layout: &Layout<'_>, from: &str, target: &str) -> Option<Resolved> {
     let (system, header) = match target.strip_prefix('<') {
         Some(rest) => (true, rest.strip_suffix('>').unwrap_or(rest)),
@@ -466,12 +480,16 @@ fn include(layout: &Layout<'_>, from: &str, target: &str) -> Option<Resolved> {
     if !system && let Some(path) = join(parent(from), header).filter(|path| layout.exists(path)) {
         return Some(Resolved::one(path, Resolution::Path));
     }
-    Resolved::many(
-        layout.ending_with(header.trim_start_matches("./")),
-        Resolution::Module,
-    )
+    let header = header.trim_start_matches("./");
+    layout
+        .first([header.to_owned(), format!("include/{header}")])
+        .map(|path| Resolved::one(path, Resolution::Module))
+        .or_else(|| Resolved::many(layout.ending_with(header), Resolution::Name))
 }
 
+/// A path from `from`'s directory, then from the root, then any file ending with it as a
+/// name-only guess. PSR-4 maps a namespace prefix to a directory such as `app/` or `src/`, and a
+/// namespace found only as a path suffix elsewhere is a name-only guess too.
 fn php(layout: &Layout<'_>, from: &str, target: &str) -> Option<Resolved> {
     if target.ends_with(".php") || target.contains('/') {
         // `require __DIR__ . '/x.php'` leaves `/x.php`, relative to the including file.
@@ -479,17 +497,40 @@ fn php(layout: &Layout<'_>, from: &str, target: &str) -> Option<Resolved> {
         if let Some(path) = join(parent(from), relative).filter(|path| layout.exists(path)) {
             return Some(Resolved::one(path, Resolution::Path));
         }
-        return Resolved::many(layout.ending_with(relative), Resolution::Module);
+        return layout
+            .first([relative.to_owned()])
+            .map(|path| Resolved::one(path, Resolution::Module))
+            .or_else(|| Resolved::many(layout.ending_with(relative), Resolution::Name));
     }
-    // PSR-4 maps a namespace prefix to a directory, so drop leading segments until a file matches.
     let segments: Vec<&str> = target
         .split('\\')
         .filter(|segment| !segment.is_empty())
         .collect();
+    let (first, rest) = segments.split_first()?;
+    if rest.is_empty() {
+        return None;
+    }
+    let rest = rest.join("/");
+    let mut characters = first.chars();
+    let lowered: String = characters
+        .next()
+        .map(|initial| initial.to_ascii_lowercase())
+        .into_iter()
+        .chain(characters)
+        .collect();
+    let rooted = [
+        format!("{first}/{rest}.php"),
+        format!("{lowered}/{rest}.php"),
+        format!("src/{rest}.php"),
+    ];
+    if let Some(path) = layout.first(rooted) {
+        return Some(Resolved::one(path, Resolution::Module));
+    }
+    // Drop leading segments until a file matches, keeping a directory and the file name.
     (0..segments.len().saturating_sub(1)).find_map(|start| {
         Resolved::many(
             layout.ending_with(&format!("{}.php", segments[start..].join("/"))),
-            Resolution::Module,
+            Resolution::Name,
         )
     })
 }
@@ -508,17 +549,29 @@ fn ruby(layout: &Layout<'_>, from: &str, target: &str) -> Option<Resolved> {
             .map(|path| Resolved::one(path, Resolution::Path));
     }
     let file = with_extension(target);
-    if let Some(path) = layout.first([format!("lib/{file}")]) {
+    if let Some(path) = layout.first([format!("lib/{file}"), file.clone()]) {
         return Some(Resolved::one(path, Resolution::Module));
     }
-    Resolved::many(layout.ending_with(&file), Resolution::Module)
+    Resolved::many(layout.ending_with(&file), Resolution::Name)
 }
 
+/// A module at its path from the root or Neovim's `lua/` directory, and otherwise any file
+/// ending with it as a name-only guess.
 fn lua(layout: &Layout<'_>, target: &str) -> Option<Resolved> {
     let module = target.replace('.', "/");
-    [format!("{module}.lua"), format!("{module}/init.lua")]
-        .iter()
-        .find_map(|file| Resolved::many(layout.ending_with(file), Resolution::Module))
+    let files = [format!("{module}.lua"), format!("{module}/init.lua")];
+    layout
+        .first(
+            files
+                .iter()
+                .flat_map(|file| [file.clone(), format!("lua/{file}")]),
+        )
+        .map(|path| Resolved::one(path, Resolution::Module))
+        .or_else(|| {
+            files
+                .iter()
+                .find_map(|file| Resolved::many(layout.ending_with(file), Resolution::Name))
+        })
 }
 
 /// `MyApp.HTTPClient` becomes `my_app/http_client`.
@@ -559,11 +612,69 @@ fn elixir(layout: &Layout<'_>, declarations: &Declarations, target: &str) -> Opt
         .or_else(|| Resolved::many(declarations.files(target).collect(), Resolution::Module))
 }
 
+/// One import that binds a local name, with the module path as written.
+struct Binding {
+    target: String,
+    resolved: Resolved,
+}
+
 /// Names an import binds in its file and the files they lead to.
 #[derive(Default)]
 struct Bindings {
-    named: HashMap<String, Resolved>,
-    globs: Vec<Vec<String>>,
+    /// Every import of each name in order, so dotted Python imports that share a root, such as
+    /// `import a.b` and `import a.c`, stay distinct.
+    named: HashMap<String, Vec<Binding>>,
+    globs: Vec<Resolved>,
+}
+
+impl Bindings {
+    fn add(&mut self, reference: &Reference, resolved: Resolved) {
+        match reference.qualifier.as_deref() {
+            Some("*") => self.globs.push(resolved),
+            Some(name) => self
+                .named
+                .entry(name.to_owned())
+                .or_default()
+                .push(Binding {
+                    target: reference.target.clone(),
+                    resolved,
+                }),
+            None => {}
+        }
+    }
+
+    /// The last import of `name`.
+    fn of_name(&self, name: &str) -> Option<&Resolved> {
+        Some(&self.named.get(name)?.last()?.resolved)
+    }
+
+    /// The import of the receiver's first segment whose module path is the longest prefix of
+    /// the receiver, so `a.b.f()` follows `import a.b` rather than `import a.c`. Otherwise the
+    /// last import of that segment.
+    fn of_receiver(&self, head: &str, receiver: &str) -> Option<&Resolved> {
+        let bindings = self.named.get(head)?;
+        bindings
+            .iter()
+            .filter(|binding| is_path_prefix(&binding.target, receiver))
+            .max_by_key(|binding| binding.target.len())
+            .or_else(|| bindings.last())
+            .map(|binding| &binding.resolved)
+    }
+}
+
+fn is_path_prefix(prefix: &str, path: &str) -> bool {
+    path.strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', ':', '\\']))
+}
+
+/// How a call through an import is labelled: an import found only by a path suffix gives no
+/// more than a name match.
+fn through(resolved: &Resolved) -> Resolution {
+    if resolved.resolution.is_structural() {
+        Resolution::Imported
+    } else {
+        Resolution::Name
+    }
 }
 
 /// The part of a qualifier that an import could bind: its first path segment.
@@ -575,12 +686,18 @@ fn qualifier_head(qualifier: &str) -> &str {
         .unwrap_or(qualifier)
 }
 
-fn narrow<'a>(files: &'a [String], name: &str, declarations: &Declarations) -> Vec<&'a str> {
-    let declaring: Vec<&str> = files
+fn declaring<'a>(files: &'a [String], name: &str, declarations: &Declarations) -> Vec<&'a str> {
+    files
         .iter()
         .map(String::as_str)
         .filter(|path| declarations.declares(path, name))
-        .collect();
+        .collect()
+}
+
+/// The files declaring `name`, or every file when none does, since a bound name can be
+/// re-exported or default-exported under another name.
+fn narrow<'a>(files: &'a [String], name: &str, declarations: &Declarations) -> Vec<&'a str> {
+    let declaring = declaring(files, name, declarations);
     if declaring.is_empty() {
         files.iter().map(String::as_str).collect()
     } else {
@@ -588,76 +705,25 @@ fn narrow<'a>(files: &'a [String], name: &str, declarations: &Declarations) -> V
     }
 }
 
-fn resolve_name(
-    layout: &Layout<'_>,
-    declarations: &Declarations,
-    language: SourceKind,
-    from: &str,
-    reference: &Reference,
-    bindings: &Bindings,
-) -> (Vec<String>, Resolution, usize) {
-    let name = reference.target.as_str();
-    let qualifier = reference
-        .qualifier
-        .as_deref()
-        .filter(|qualifier| !SELF_RECEIVERS.contains(qualifier));
-    let found = |files: Vec<&str>, resolution| {
-        let count = files.len();
-        (
-            files.into_iter().map(str::to_owned).collect(),
-            resolution,
-            count,
-        )
-    };
-    if let Some(qualifier) = qualifier {
-        let head = qualifier_head(qualifier);
-        if let Some(binding) = bindings.named.get(head) {
-            return found(
-                narrow(&binding.files, name, declarations),
-                Resolution::Imported,
-            );
-        }
-        if language == SourceKind::Rust
-            && matches!(head, "crate" | "self" | "super")
-            && let Some(module) = rust(layout, from, qualifier)
-        {
-            return found(
-                narrow(&module.files, name, declarations),
-                Resolution::Module,
-            );
-        }
-    } else {
-        if declarations.declares(from, name) {
-            return (vec![from.to_owned()], Resolution::Local, 1);
-        }
-        if let Some(binding) = bindings.named.get(name) {
-            let imported = binding.imported_name.as_deref().unwrap_or(name);
-            return found(
-                narrow(&binding.files, imported, declarations),
-                Resolution::Imported,
-            );
-        }
-        let globbed: BTreeSet<&str> = bindings
-            .globs
-            .iter()
-            .flatten()
-            .map(String::as_str)
-            .filter(|path| declarations.declares(path, name))
-            .collect();
-        if !globbed.is_empty() {
-            return found(globbed.into_iter().collect(), Resolution::Imported);
-        }
-    }
-    if qualifier.is_some() && declarations.declares(from, name) {
-        return (vec![from.to_owned()], Resolution::Local, 1);
-    }
+type Targets = (Vec<String>, Resolution, usize);
+
+fn targets(files: Vec<&str>, resolution: Resolution) -> Targets {
+    let count = files.len();
+    (
+        files.into_iter().map(str::to_owned).collect(),
+        resolution,
+        count,
+    )
+}
+
+/// Every other file declaring `name`, narrowed to those that also declare `head` when any do,
+/// so `Type::name` prefers files declaring both.
+fn by_name(declarations: &Declarations, from: &str, name: &str, head: Option<&str>) -> Targets {
     let mut candidates: Vec<&str> = declarations
         .files(name)
         .filter(|path| *path != from)
         .collect();
-    // A qualifier that names a type narrows `Type::name` to files declaring both.
-    if let Some(qualifier) = qualifier {
-        let head = qualifier_head(qualifier);
+    if let Some(head) = head {
         let both: Vec<&str> = candidates
             .iter()
             .copied()
@@ -670,8 +736,77 @@ fn resolve_name(
     if candidates.is_empty() {
         (Vec::new(), Resolution::Unresolved, 0)
     } else {
-        found(candidates, Resolution::Name)
+        targets(candidates, Resolution::Name)
     }
+}
+
+fn resolve_name(
+    layout: &Layout<'_>,
+    declarations: &Declarations,
+    language: SourceKind,
+    from: &str,
+    reference: &Reference,
+    bindings: &Bindings,
+) -> Targets {
+    let name = reference.target.as_str();
+    let qualifier = reference
+        .qualifier
+        .as_deref()
+        .filter(|qualifier| !SELF_RECEIVERS.contains(qualifier));
+    let Some(qualifier) = qualifier else {
+        if declarations.declares(from, name) {
+            return (vec![from.to_owned()], Resolution::Local, 1);
+        }
+        if let Some(binding) = bindings.of_name(name) {
+            let imported = binding.imported_name.as_deref().unwrap_or(name);
+            return targets(
+                narrow(&binding.files, imported, declarations),
+                through(binding),
+            );
+        }
+        let mut globbed: Vec<(&str, Resolution)> = bindings
+            .globs
+            .iter()
+            .flat_map(|glob| {
+                declaring(&glob.files, name, declarations)
+                    .into_iter()
+                    .map(|path| (path, through(glob)))
+            })
+            .collect();
+        globbed.sort_unstable();
+        globbed.dedup_by_key(|(path, _)| *path);
+        if let Some(resolution) = globbed.iter().map(|(_, resolution)| *resolution).min() {
+            return targets(
+                globbed.into_iter().map(|(path, _)| path).collect(),
+                resolution,
+            );
+        }
+        return by_name(declarations, from, name, None);
+    };
+    let head = qualifier_head(qualifier);
+    // An imported or module-path receiver ties the call to a file only when that file declares
+    // the member. Otherwise the import edge stands alone and the call is matched by name.
+    if let Some(binding) = bindings.of_receiver(head, qualifier) {
+        let members = declaring(&binding.files, name, declarations);
+        if members.is_empty() {
+            return by_name(declarations, from, name, Some(head));
+        }
+        return targets(members, through(binding));
+    }
+    if language == SourceKind::Rust
+        && matches!(head, "crate" | "self" | "super")
+        && let Some(module) = rust(layout, from, qualifier)
+    {
+        let members = declaring(&module.files, name, declarations);
+        if members.is_empty() {
+            return by_name(declarations, from, name, None);
+        }
+        return targets(members, Resolution::Module);
+    }
+    if declarations.declares(from, name) {
+        return (vec![from.to_owned()], Resolution::Local, 1);
+    }
+    by_name(declarations, from, name, Some(head))
 }
 
 fn edges_for(
@@ -729,13 +864,7 @@ pub(crate) fn resolve(
                         resolved.resolution,
                         count,
                     ));
-                    match reference.qualifier.as_deref() {
-                        Some("*") => bindings.globs.push(resolved.files),
-                        Some(name) => {
-                            bindings.named.insert(name.to_owned(), resolved);
-                        }
-                        None => {}
-                    }
+                    bindings.add(reference, resolved);
                 }
                 None => edges.extend(edges_for(
                     from,
@@ -1051,6 +1180,7 @@ mod tests {
                 call("local", None),
                 call("helper", None),
                 call("anything", Some("ns")),
+                call("helper", Some("ns")),
                 call("shared", None),
                 call("render", Some("Widget")),
                 call("missing", None),
@@ -1067,7 +1197,8 @@ mod tests {
             [
                 ("local", Some("src/a.ts"), Resolution::Local),
                 ("helper", Some("src/b.ts"), Resolution::Imported),
-                ("anything", Some("src/b.ts"), Resolution::Imported),
+                ("anything", None, Resolution::Unresolved),
+                ("helper", Some("src/b.ts"), Resolution::Imported),
                 ("shared", Some("src/c.ts"), Resolution::Name),
                 ("shared", Some("src/d.ts"), Resolution::Name),
                 ("render", Some("src/b.ts"), Resolution::Name),
@@ -1112,6 +1243,98 @@ mod tests {
                 Some("src/store.rs".into()),
                 Resolution::Module
             )
+        );
+    }
+
+    #[test]
+    fn follows_the_python_import_that_spells_the_receiver() {
+        let paths = ["a/__init__.py", "a/b.py", "a/c.py", "main.py", "x.py"];
+        let declared = [("a/b.py", "f"), ("a/c.py", "f"), ("a/c.py", "g")];
+        let edges = resolved(
+            &paths,
+            &declared,
+            "main.py",
+            vec![
+                import("a.b", Some("a")),
+                import("a.c", Some("a")),
+                call("f", Some("a.b")),
+                call("f", Some("a.c")),
+                call("g", Some("a.b")),
+            ],
+        );
+        assert_eq!(
+            edges[2..],
+            [
+                ("f".into(), Some("a/b.py".into()), Resolution::Imported),
+                ("f".into(), Some("a/c.py".into()), Resolution::Imported),
+                ("g".into(), Some("a/c.py".into()), Resolution::Name),
+            ]
+        );
+        assert_eq!(one(&paths, "main.py", "..x", Some("x")), MISSING);
+        assert_eq!(
+            one(&paths, "a/b.py", "..x", Some("x")),
+            found("x.py", Resolution::Path)
+        );
+    }
+
+    #[test]
+    fn labels_imports_found_only_by_a_path_suffix_as_name_matches() {
+        let paths = [
+            "include/net/socket.h",
+            "src/main.c",
+            "lib/a/b.rb",
+            "lua/a/b.lua",
+            "third/x/q/z.go",
+            "app/Models/User.php",
+            "lib/helpers.php",
+        ];
+        assert_eq!(
+            one(&paths, "src/main.c", "net/socket.h", None),
+            found("include/net/socket.h", Resolution::Module)
+        );
+        assert_eq!(
+            one(&paths, "src/main.c", "socket.h", None),
+            found("include/net/socket.h", Resolution::Name)
+        );
+        assert_eq!(
+            one(&paths, "bin/run.rb", "b", None),
+            found("lib/a/b.rb", Resolution::Name)
+        );
+        assert_eq!(
+            one(&paths, "init.lua", "b", Some("b")),
+            found("lua/a/b.lua", Resolution::Name)
+        );
+        assert_eq!(
+            one(&paths, "index.php", "Models\\User", Some("User")),
+            found("app/Models/User.php", Resolution::Name)
+        );
+        assert_eq!(
+            one(&paths, "bin/run.php", "helpers.php", None),
+            found("lib/helpers.php", Resolution::Name)
+        );
+        let edges = resolved(
+            &paths,
+            &[("third/x/q/z.go", "Run")],
+            "cmd/main.go",
+            vec![
+                import("example.com/m/x/q", Some("q")),
+                call("Run", Some("q")),
+            ],
+        );
+        assert_eq!(
+            edges,
+            [
+                (
+                    "example.com/m/x/q".into(),
+                    Some("third/x/q/z.go".into()),
+                    Resolution::Name
+                ),
+                (
+                    "Run".into(),
+                    Some("third/x/q/z.go".into()),
+                    Resolution::Name
+                ),
+            ]
         );
     }
 
