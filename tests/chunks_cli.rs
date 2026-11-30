@@ -45,6 +45,8 @@ fn chunk_report_identifies_tokenizer_and_counts_continuation_context() {
     for (index, window) in windows.iter().enumerate() {
         let end = window["end_byte"].as_u64().unwrap() as usize;
         assert_eq!(window["start_byte"], next);
+        assert_eq!(window["declaration_start_byte"], 0);
+        assert!(window.get("heading_level").is_none());
         let title = if index == 0 {
             "work"
         } else {
@@ -71,4 +73,42 @@ fn rejects_conflicting_tokenizer_sources_and_oversized_budget() {
     let oversized = chunks(&["--tokenizer", path, "--max-tokens", "2049"]);
     assert_eq!(oversized.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&oversized.stderr).contains("2049"));
+}
+
+#[test]
+fn chunks_extensionless_text_at_line_boundaries_with_file_context() {
+    let scratch = tempfile::tempdir().unwrap();
+    let file = scratch.path().join("Makefile");
+    let first = "build: café\n";
+    let second = "\tprintf 🌊\n";
+    std::fs::write(&file, format!("{first}{second}")).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_cidx"))
+        .arg("chunks")
+        .arg(file)
+        .arg("--tokenizer")
+        .arg(fixture("word-level-tokenizer.json"))
+        .args(["--max-tokens", "8"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["has_syntax_errors"], false);
+    let chunks = report["chunks"].as_array().unwrap();
+    assert_eq!(chunks.len(), 2);
+    let ranges = [(0, first.len()), (first.len(), first.len() + second.len())];
+    for (index, (chunk, (start, end))) in chunks.iter().zip(ranges).enumerate() {
+        assert_eq!(chunk["kind"], "text");
+        assert!(chunk.get("declaration_start_byte").is_none());
+        assert_eq!(chunk["document_title"], "Makefile");
+        assert_eq!(chunk["start_byte"], start);
+        assert_eq!(chunk["end_byte"], end);
+        assert_eq!(chunk["start_line"], index + 1);
+        assert_eq!(chunk["end_line"], index + 1);
+        assert_eq!(chunk["tokens"], 7);
+    }
 }

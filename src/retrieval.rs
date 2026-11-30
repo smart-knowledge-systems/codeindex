@@ -12,7 +12,8 @@ pub(crate) struct SearchHit {
 #[derive(Debug)]
 pub(crate) enum SearchFailure {
     MissingSnapshot,
-    ModelMismatch,
+    /// Carries a description of the loaded model's source.
+    ModelMismatch(String),
     IndexUnavailable,
     #[cfg(feature = "inference")]
     ScopeChanged,
@@ -24,7 +25,12 @@ impl std::fmt::Display for SearchFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::MissingSnapshot => "no snapshot for the selected directory. Run cidx index first",
-            Self::ModelMismatch => "the repository uses a different embedding model or dimensions",
+            Self::ModelMismatch(source) => {
+                return write!(
+                    f,
+                    "the repository uses a different embedding model or dimensions than {source}"
+                );
+            }
             Self::IndexUnavailable => {
                 "could not open the configured index. Check its location and access"
             }

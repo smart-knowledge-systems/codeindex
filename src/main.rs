@@ -6,14 +6,15 @@ mod index_input;
 mod mcp;
 #[cfg(feature = "inference")]
 mod model;
+mod models;
 #[cfg(any(feature = "inference", test))]
 mod retrieval;
 mod secrets;
+mod source;
 mod storage;
 mod walker;
 
 use std::error::Error;
-use std::ffi::OsStr;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -31,7 +32,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Split Rust declarations into model-sized document chunks.
+    /// Split a source or documentation file into model-sized chunks.
     Chunks {
         path: PathBuf,
         #[command(flatten)]
@@ -59,10 +60,13 @@ enum Command {
         /// Use the local PostgreSQL socket configured in CIDX_DATABASE_URL.
         #[arg(long, conflicts_with = "dry_run")]
         postgres: bool,
+        /// Replace the directory's stored model identity and whole snapshot when the model differs.
+        #[arg(long, conflicts_with = "dry_run")]
+        replace_model: bool,
         #[command(flatten)]
         tokenizer: TokenizerOptions,
     },
-    /// Inspect Rust files eligible for repository indexing.
+    /// Inspect files eligible for repository indexing.
     Scan {
         #[arg(default_value = ".")]
         path: PathBuf,
@@ -76,7 +80,12 @@ enum Command {
     },
     /// Measure file-level retrieval on a labeled corpus.
     Eval(evaluation::EvalArgs),
-    /// Find indexed Rust files by semantic similarity.
+    /// Fetch and inspect locally cached embedding models.
+    Model {
+        #[command(subcommand)]
+        command: ModelCommand,
+    },
+    /// Find indexed files by semantic similarity.
     #[cfg(feature = "inference")]
     Search {
         query: String,
@@ -93,6 +102,27 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum ModelCommand {
+    /// Download and verify a model version.
+    Fetch {
+        #[arg(long, default_value = models::DEFAULT_NAME)]
+        name: String,
+        #[arg(long, default_value = models::DEFAULT_VERSION)]
+        version: String,
+        /// Override CIDX_MODEL_BASE_URL and the default CDN URL.
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Refuse a manifest whose files total more bytes than this. Overrides CIDX_MODEL_MAX_BYTES.
+        #[arg(long, value_name = "BYTES")]
+        max_bytes: Option<u64>,
+    },
+    /// List cached versions and their verification results.
+    Status,
+    /// Verify all cached versions and fail if any is invalid.
+    Verify,
+}
+
 #[cfg(feature = "inference")]
 #[derive(Args)]
 struct SearchArgs {
@@ -105,7 +135,7 @@ struct SearchArgs {
     /// Use the local PostgreSQL socket configured in CIDX_DATABASE_URL.
     #[arg(long)]
     postgres: bool,
-    /// Locate the matching model in an Ollama store or Hugging Face snapshot.
+    /// Choose a model directory instead of discovering one.
     #[arg(long)]
     model_dir: Option<PathBuf>,
 }
@@ -127,7 +157,7 @@ struct TokenizerOptions {
     /// Use a standalone EmbeddingGemma 2 tokenizer JSON.
     #[arg(long, conflicts_with = "model_dir")]
     tokenizer: Option<PathBuf>,
-    /// Locate the tokenizer in an Ollama store or Hugging Face snapshot.
+    /// Choose the tokenizer's model directory instead of discovering one.
     #[arg(long)]
     model_dir: Option<PathBuf>,
     /// Token budget per chunk, including the document prompt.
@@ -136,11 +166,23 @@ struct TokenizerOptions {
 }
 
 impl TokenizerOptions {
-    fn load(&self) -> gemlet::Result<FullTokenizer> {
-        match &self.tokenizer {
-            Some(path) => FullTokenizer::from_file(path),
-            None => FullTokenizer::load(self.model_dir.as_deref()),
+    fn load(&self) -> Result<FullTokenizer, Box<dyn Error>> {
+        if let Some(path) = &self.tokenizer {
+            return Ok(FullTokenizer::from_file(path)?);
         }
+        let cached = match self.model_dir {
+            Some(_) => None,
+            None => models::CachedModel::find(),
+        };
+        let tokenizer = FullTokenizer::load(
+            self.model_dir
+                .as_deref()
+                .or(cached.as_ref().map(models::CachedModel::path)),
+        )?;
+        if let Some(cached) = &cached {
+            cached.verify_tokenizer(tokenizer.fingerprint())?;
+        }
+        Ok(tokenizer)
     }
 }
 
@@ -154,8 +196,11 @@ struct ChunkOutput<'a> {
 fn run() -> Result<(), Box<dyn Error>> {
     match Cli::parse().command {
         Command::Chunks { path, tokenizer } => {
-            if path.extension() != Some(OsStr::new("rs")) {
-                return Err(io::Error::other("chunks requires a .rs source file").into());
+            if source::SourceKind::for_path(&path).is_none() {
+                return Err(io::Error::other(
+                    "chunks requires a supported source or documentation file",
+                )
+                .into());
             }
             let source = std::fs::read_to_string(&path).map_err(|err| {
                 io::Error::new(
@@ -165,7 +210,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             })?;
             let max_tokens = usize::from(tokenizer.max_tokens);
             let tokenizer = tokenizer.load()?;
-            let report = chunks::with_tokenizer(&source, max_tokens, &tokenizer)?;
+            let report = chunks::with_tokenizer(&path, &source, max_tokens, &tokenizer)?;
             let output = ChunkOutput {
                 tokenizer_sha256: tokenizer.fingerprint(),
                 report,
@@ -188,6 +233,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             dry_run,
             db,
             postgres,
+            replace_model,
             tokenizer,
         } => {
             let max_tokens = usize::from(tokenizer.max_tokens);
@@ -195,11 +241,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                 let tokenizer = tokenizer.load()?;
                 return write_report(&index_input::preview(&path, &tokenizer, max_tokens)?);
             }
-            write_index(path, db, postgres, tokenizer)
+            write_index(path, db, postgres, replace_model, tokenizer)
         }
         Command::Commits { path, limit } => write_report(&commits::recent(&path, limit as usize)?),
         Command::Scan { path } => write_report(&walker::scan(&path)?),
         Command::Eval(args) => evaluation::run(args),
+        Command::Model { command } => run_model(command),
         #[cfg(feature = "inference")]
         Command::Search {
             query,
@@ -217,11 +264,42 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
 }
 
+fn run_model(command: ModelCommand) -> Result<(), Box<dyn Error>> {
+    let cache = models::Cache::from_env()?;
+    match command {
+        ModelCommand::Fetch {
+            name,
+            version,
+            base_url,
+            max_bytes,
+        } => write_report(&cache.fetch(&name, &version, base_url, max_bytes)?),
+        ModelCommand::Status => write_report(&cache.status()?),
+        ModelCommand::Verify => {
+            let reports = cache.status()?;
+            write_report(&reports)?;
+            if reports.iter().all(|report| report.staging) {
+                return Err(io::Error::other(
+                    "no cached model versions to verify. Run cidx model fetch first",
+                )
+                .into());
+            }
+            if reports
+                .iter()
+                .any(|report| !report.verified && !report.staging)
+            {
+                return Err(io::Error::other("cached model verification failed").into());
+            }
+            Ok(())
+        }
+    }
+}
+
 #[cfg(feature = "inference")]
 fn write_index(
     path: PathBuf,
     db: Option<PathBuf>,
     postgres: bool,
+    replace_model: bool,
     tokenizer: TokenizerOptions,
 ) -> Result<(), Box<dyn Error>> {
     if tokenizer.tokenizer.is_some() {
@@ -245,6 +323,11 @@ fn write_index(
         tokenizer.model_dir.as_deref(),
         usize::from(tokenizer.max_tokens),
         target,
+        if replace_model {
+            storage::ModelPolicy::Replace
+        } else {
+            storage::ModelPolicy::RequireMatch
+        },
     )?;
     write_report(&report)
 }
@@ -253,6 +336,7 @@ fn write_index(
 fn write_index(
     _: PathBuf,
     _: Option<PathBuf>,
+    _: bool,
     _: bool,
     _: TokenizerOptions,
 ) -> Result<(), Box<dyn Error>> {
@@ -269,9 +353,24 @@ fn write_report(report: &impl Serialize) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[cfg(feature = "inference")]
+fn hint(err: &(dyn Error + 'static)) -> &'static str {
+    match err.downcast_ref() {
+        Some(retrieval::SearchFailure::ModelMismatch(_)) => {
+            ". Pass --model-dir to choose the model that built the index, or run cidx index --replace-model to rebuild the index with this model"
+        }
+        _ => "",
+    }
+}
+
+#[cfg(not(feature = "inference"))]
+fn hint(_: &(dyn Error + 'static)) -> &'static str {
+    ""
+}
+
 fn main() -> ExitCode {
     if let Err(err) = run() {
-        eprintln!("cidx: {err}");
+        eprintln!("cidx: {err}{}", hint(err.as_ref()));
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS

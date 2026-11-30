@@ -9,8 +9,11 @@ use rmcp::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-use crate::retrieval::{
-    DEFAULT_LIMIT, SearchFailure, SearchReport, SearchRequest, SearchScope, SearchSession,
+use crate::{
+    models::CacheFailure,
+    retrieval::{
+        DEFAULT_LIMIT, SearchFailure, SearchReport, SearchRequest, SearchScope, SearchSession,
+    },
 };
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -34,7 +37,7 @@ struct Server {
 #[tool_router(server_handler)]
 impl Server {
     #[tool(
-        description = "Search indexed Rust code in the configured repository. Returns the strongest matching chunk per file with line citations.",
+        description = "Search indexed source and documentation in the configured repository. Returns the strongest matching chunk per file with line citations.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn search(&self, Parameters(args): Parameters<SearchParameters>) -> CallToolResult {
@@ -71,8 +74,17 @@ fn tool_error(message: impl Into<String>) -> CallToolResult {
 }
 
 fn search_diagnostic(error: &(dyn Error + 'static), fallback: &str) -> String {
-    if let Some(error) = error.downcast_ref::<SearchFailure>() {
-        return error.to_string();
+    match error.downcast_ref::<SearchFailure>() {
+        Some(SearchFailure::ModelMismatch(_)) => {
+            return format!(
+                "{error}. Set --model-dir in this MCP server's launch arguments to the model that built the index, or run cidx index --replace-model with this model to rebuild the index"
+            );
+        }
+        Some(error) => return error.to_string(),
+        None => {}
+    }
+    if let Some(failure) = error.downcast_ref::<CacheFailure>() {
+        return failure.without_path();
     }
     fallback.to_owned()
 }
@@ -99,7 +111,7 @@ pub(crate) fn serve(scope: SearchScope) -> Result<(), Box<dyn Error>> {
                         Err(error) => {
                             let _ = reply.send(Err(search_diagnostic(
                                 error.as_ref(),
-                                "could not load the embedding model. Check the local weights, runtime, and --model-dir",
+                                "could not load the embedding model. Check the local weights, runtime, and the --model-dir launch argument",
                             )));
                             continue;
                         }

@@ -147,9 +147,7 @@ fn check_sqlite_snapshot(
         )
         .optional()?
         .ok_or(SearchFailure::MissingSnapshot)?;
-    identity
-        .require_match((&backend, &fingerprint, width), dimensions)
-        .map_err(|_| SearchFailure::ModelMismatch)?;
+    identity.require_match((&backend, &fingerprint, width), dimensions)?;
     Ok(())
 }
 
@@ -239,12 +237,10 @@ fn postgres_snapshot<'a>(
             &[&root],
         )?
         .ok_or(SearchFailure::MissingSnapshot)?;
-    identity
-        .require_match(
-            (stored.try_get(0)?, stored.try_get(1)?, stored.try_get(2)?),
-            dimensions,
-        )
-        .map_err(|_| SearchFailure::ModelMismatch)?;
+    identity.require_match(
+        (stored.try_get(0)?, stored.try_get(1)?, stored.try_get(2)?),
+        dimensions,
+    )?;
     Ok(transaction)
 }
 
@@ -297,7 +293,7 @@ pub(crate) fn search_postgres(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{IndexedEmbedding, init_sqlite, write_sqlite};
+    use crate::storage::{IndexedEmbedding, ModelPolicy, init_sqlite, write_sqlite};
 
     #[test]
     fn scopes_results_and_selects_the_strongest_citation_per_file() {
@@ -307,6 +303,7 @@ mod tests {
             backend: "fixture".into(),
             fingerprint: "one".into(),
             dimensions: 2,
+            source: "fixture".into(),
         };
         let root = "/fixture";
         let query = [1.0, 0.0];
@@ -337,6 +334,7 @@ mod tests {
             &path,
             root,
             &model,
+            ModelPolicy::RequireMatch,
             &[
                 chunk("b.rs", 0, "b", vec![1.0, 0.0]),
                 chunk("a.rs", 0, "weaker", vec![0.0, 1.0]),
@@ -352,6 +350,7 @@ mod tests {
             &path,
             "/other",
             &model,
+            ModelPolicy::RequireMatch,
             &[chunk("0.rs", 0, "ignored", vec![1.0, 0.0])],
             || Ok(()),
         )
@@ -370,7 +369,7 @@ mod tests {
         let mismatch = search_sqlite(&path, root, &model, &query, 1).err().unwrap();
         assert!(matches!(
             mismatch.downcast_ref::<SearchFailure>(),
-            Some(SearchFailure::ModelMismatch)
+            Some(SearchFailure::ModelMismatch(source)) if source == "fixture"
         ));
     }
 }
