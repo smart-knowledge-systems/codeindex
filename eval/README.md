@@ -58,7 +58,7 @@ Live mode accepts `--postgres` and `--model-dir` like `search`, and ranks files 
 
 Live mode refuses to run unless the checkout containing `--path` is at the dataset revision. The dataset gives that revision as a full commit ID, so a branch or tag cannot shadow it. The report records the checkout's full commit as `checkout_revision`, which is null when scoring a results file. It also refuses a checkout with staged, unstaged or untracked changes, so keep the database outside the corpus. The index does not yet record the revision it was built from, so eval cannot check that the index matches the checkout. Index from the same clean checkout you evaluate.
 
-The corpus is TypeScript, JavaScript and Markdown. A build that indexes only Rust sources covers none of the labeled files, reports a partial index, and needs `--allow-partial` to exit successfully.
+The corpus is mostly TypeScript and Markdown, with Kotlin, Lua, PHP, Ruby, Scala and Swift fixtures. The indexer's walker admits every labeled file, so `cidx scan "$SCRATCH/corpus"` lists all of them. It skips `test/secrets.test.ts` for credential-like content, which no query labels.
 
 ## Score another tool
 
