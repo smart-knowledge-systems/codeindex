@@ -79,12 +79,11 @@ fn dry_run_chunks_only_sources_that_pass_secret_scanning() {
         &["commit", "--quiet", "--allow-empty", "-m", "prepare index"],
     );
     std::fs::write(root.join("safe.rs"), "fn safe() {}\n").unwrap();
+    std::fs::write(root.join("app.PY"), "def app():\n    pass\n").unwrap();
+    std::fs::write(root.join("README.md"), "# Guide\n").unwrap();
+    std::fs::write(root.join("Makefile"), "build:\n\tcargo build\n").unwrap();
     let sample = format!("gh{}_{}", "p", "a".repeat(36));
-    std::fs::write(
-        root.join("excluded.rs"),
-        format!("fn excluded() {{ let _ = \"{sample}\"; }}\n"),
-    )
-    .unwrap();
+    std::fs::write(root.join("excluded.py"), format!("key = \"{sample}\"\n")).unwrap();
     let tokenizer =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/word-level-tokenizer.json");
 
@@ -100,15 +99,21 @@ fn dry_run_chunks_only_sources_that_pass_secret_scanning() {
         String::from_utf8_lossy(&output.stderr)
     );
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["sources"]["files"][0]["path"], "safe.rs");
-    assert_eq!(report["sources"]["files"].as_array().unwrap().len(), 1);
+    let files: Vec<_> = report["sources"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(files, ["Makefile", "README.md", "app.PY", "safe.rs"]);
     assert_eq!(
         report["sources"]["skipped"][0]["reason"],
         "credential_content"
     );
-    assert_eq!(report["files_with_chunks"], 1);
-    assert_eq!(report["chunks"], 1);
-    assert_eq!(report["document_tokens"], 8);
+    assert_eq!(report["sources"]["skipped"][0]["path"], "excluded.py");
+    assert_eq!(report["files_with_chunks"], 4);
+    assert_eq!(report["chunks"], 4);
+    assert_eq!(report["document_tokens"], 31);
     assert_eq!(report["commit_subjects"], 1);
 }
 

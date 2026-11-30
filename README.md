@@ -6,11 +6,11 @@ Rust rewrite of codeindex, a semantic search engine for codebases. See [SPEC.md]
 cargo run -- chunks src/main.rs
 ```
 
-`chunks` accepts one UTF-8 Rust source file and prints JSON. Gemlet measures each window with the EmbeddingGemma 2 document prompt. The default limit is 2048 tokens, including the prompt and special tokens. Use `--max-tokens` to set a smaller budget. Chunking prefers AST boundaries and can split an oversized leaf at UTF-8 boundaries. It reports named functions, methods, trait signatures, structs, enums, traits, unions, and type aliases.
+`chunks` accepts one supported UTF-8 source or documentation file and prints JSON. Gemlet measures each window with the EmbeddingGemma 2 document prompt. The default limit is 2048 tokens, including the prompt and special tokens. Use `--max-tokens` to set a smaller budget. Every language supported by the original cidx parser uses native Tree-sitter declaration boundaries. Markdown and MDX use section headings. Content outside a recognized declaration or section, including imports and comments, remains searchable as filename-titled `text` chunks. Text chunks prefer line boundaries. Long inputs can split at UTF-8 boundaries.
 
-The first window uses the declaration name as `document_title`. Continuation windows use the declaration signature when the budget leaves enough room for it, and fall back to the name when needed. Each window reports its exact `tokens` count. The report's `tokenizer_sha256` identifies the exact tokenizer JSON, including when Gemlet discovers it from a local model cache.
+The first window of a declaration or section uses its name as `document_title` when it fits the title budget. Oversized titles fall back to the filename or an empty title. Text windows keep the filename title unless it leaves no room for source text, and then use an empty title. Continuation windows can use the declaration's signature when the budget leaves enough room. Markdown section titles include their ancestor headings when the full path fits. Each window reports its exact `tokens` count. The report's `tokenizer_sha256` identifies the exact tokenizer JSON, including when Gemlet discovers it from a local model cache.
 
-Byte ranges are zero-based with exclusive ends. Line ranges are one-based and inclusive. `declaration_start_byte` groups windows from the same declaration. Nested declaration windows can overlap. The report's `has_syntax_errors` and each window's `declaration_has_syntax_errors` identify parser recovery. A budget too small for a source character and its document prompt fails the command.
+Byte ranges are zero-based with exclusive ends. Line ranges are one-based and inclusive. `declaration_start_byte` groups windows from the same declaration or section and is omitted for text chunks. Nested code declarations can overlap. For example, a Rust `impl` block or `mod` item is one declaration and each function, `const`, or `static` inside it is another. Markdown sections stop before their first child section and report a `heading_level` from 1 to 6. The report's `has_syntax_errors` and each structured window's `declaration_has_syntax_errors` identify parser recovery. A budget too small for a source character and its document prompt fails the command.
 
 Gemlet finds the tokenizer in the local Ollama or Hugging Face model cache. Use `--model-dir <path>` to choose a store or snapshot, or `--tokenizer <path>` to supply only the tokenizer JSON. The command does not load inference weights or require MLX.
 
@@ -20,9 +20,11 @@ Gemlet finds the tokenizer in the local Ollama or Hugging Face model cache. Use 
 cargo run -- scan [DIRECTORY]
 ```
 
-`scan` defaults to the current directory. It reports eligible `.rs` files with repository-relative paths and byte counts. It also reports entries skipped for credential filenames or contents, binary or invalid UTF-8 data, or sizes above 512 KiB. Credential findings name the matching rules. The scan is local and read-only. Detection uses format and value heuristics.
+`scan` defaults to the current directory and reports eligible paths and byte counts. It recognizes the original repository walker's extensions case-insensitively, including TypeScript, JavaScript, Python, Rust, Go, Java, C, C++, C#, Kotlin, Swift, Ruby, PHP, Lua, Scala, Markdown, and MDX. It also accepts Zig and Elixir from the original single-file extractor and extensionless names such as `Makefile` and `Dockerfile`. The Rust walker excludes extensionless dotfiles such as `.gitignore`, `.editorconfig`, and `.dockerignore` from indexing to reduce configuration noise and the chance of indexing secrets.
 
-The walker applies soft build and dependency defaults, then `.gitignore` files from the root down, then the root `.indexignore`. Use `.indexignore` negations to override ignore rules and reopen an excluded directory before including files in it. Entries named `.git`, local index databases, sensitive paths, and symlinks are excluded independently of ignore negations. A scan root inside a `.git` directory is rejected. Ignore rules apply from the selected directory down. Git-local and global excludes are outside that rule set. Read errors, invalid ignore rules, and non-UTF-8 candidate paths fail the scan.
+The scan is local and read-only. It reports entries skipped for credential filenames or contents, binary or invalid UTF-8 data, or sizes above 512 KiB. Credential findings name the matching rules. Detection uses format and value heuristics.
+
+The walker applies soft build and dependency defaults, then `.gitignore` files from the root down, then the root `.indexignore`. Use `.indexignore` negations to override ignore rules and reopen an excluded directory before including files in it. Entries named `.git`, local index databases, sensitive paths including the `.ssh`, `.aws`, and `.kube` directories, and symlinks are excluded independently of ignore negations. A scan root inside a `.git` directory is rejected. Ignore rules apply from the selected directory down. Git-local and global excludes are outside that rule set. Read errors, invalid ignore rules, and non-UTF-8 candidate paths fail the scan.
 
 ## Commit subjects
 
@@ -38,7 +40,7 @@ cargo run -- commits . --limit 20
 cargo run -- index --dry-run .
 ```
 
-The preview opens entries through directory handles with symlink following disabled, runs the repository scan, tokenizes eligible Rust declarations, and counts recent redacted commit subjects. It reports the source decisions, tokenizer digest, and totals for chunks, document tokens, and files with parser errors. It needs only the tokenizer and does not write to an index.
+The preview opens entries through directory handles with symlink following disabled, runs the repository scan, tokenizes eligible files, and counts recent redacted commit subjects. It reports the source decisions, tokenizer digest, and totals for chunks, document tokens, and files with parser errors. It needs only the tokenizer and does not write to an index.
 
 On Apple Silicon, build with `mlx` to embed sources with the full EmbeddingGemma 2 model. This requires the local Ollama MLX runtime and the model weights. Use `--model-dir` to select a model store or snapshot. Indexing uses the tokenizer from that model.
 
@@ -48,7 +50,7 @@ cargo run --locked --features mlx -- index . --db /path/to/cidx-rust.db
 cargo run --locked --features mlx -- index . --postgres
 ```
 
-The `inference` feature without `mlx` selects gemlet's Candle backend. Run `index` from a Git repository or point it at a directory inside one. SQLite defaults to `.cidx-rust.db` under the selected directory. The command writes 768-dimensional embeddings for eligible Rust chunks and up to 20 recent redacted commit subjects. Empty subjects and subjects exceeding the model's token limit are skipped. The JSON report includes the counts, backend, model fingerprint, and vector dimensions.
+The `inference` feature without `mlx` selects gemlet's Candle backend. Run `index` from a Git repository or point it at a directory inside one. SQLite defaults to `.cidx-rust.db` under the selected directory. The command writes 768-dimensional embeddings for eligible file chunks and up to 20 recent redacted commit subjects. Empty subjects and subjects exceeding the model's token limit are skipped. The JSON report includes the counts, backend, model fingerprint, and vector dimensions. Eligible files without a grammar are embedded in full up to the 512 KiB file limit, which can cost more than the legacy indexer’s default first 50 lines.
 
 Indexing pins the selected directory and checks its identity before writing. It stages all vectors in memory before replacing that directory's snapshot in a single transaction. Each 768-element vector takes 3 KiB before row metadata. Embedding and database failures preserve any previous snapshot. The index identifies the snapshot by the canonical directory path and refuses replacement across different backend, device, model fingerprint, or vector dimensions. Use a separate index when changing models or devices. Put the database outside the checkout with `--db`, or exclude `.cidx-rust.db` and its `.cidx-rust.db-*` sidecars from Git.
 

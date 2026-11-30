@@ -13,6 +13,7 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde::Serialize;
 
 use crate::secrets::{contains_credential_filename, rules_in};
+use crate::source::SourceKind;
 
 const MAX_FILE_BYTES: u64 = 512 * 1024;
 const DEFAULT_IGNORES: &[&str] = &[
@@ -312,7 +313,7 @@ fn visit(
         } else if kind.is_dir() {
             let dir = directory.dir.open_dir_nofollow(&name)?;
             directories.push(Directory::open(dir, path)?);
-        } else if path.extension() == Some(OsStr::new("rs")) {
+        } else if SourceKind::for_path(&path).is_some() {
             match read_candidate(&directory.dir, &name)? {
                 Ok(source) => {
                     let path = report_path(relative)?;

@@ -40,7 +40,7 @@ pub(crate) fn persist(
 
     let mut rows = Vec::new();
     let sources = root.visit(|path, source| {
-        let report = chunks::extract(source, max_tokens, |title, text| {
+        let report = chunks::extract_file(Path::new(path), source, max_tokens, |title, text| {
             model.token_count(Input::Document {
                 text,
                 title: Some(title),
