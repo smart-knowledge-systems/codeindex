@@ -25,13 +25,13 @@ fn declaration_sql(schema: &str, symbol: &str) -> String {
 fn reference_sql(schema: &str, symbol: &str) -> String {
     format!(
         "SELECT DISTINCT rr.name, e.from_path, e.line, e.kind, e.target, e.qualifier,
-                         CASE WHEN {symbol} IS NOT NULL THEN e.to_path END,
+                         e.to_path,
                          e.resolution IN ('name', 'unresolved')
          FROM {schema}repository_registry rr
          JOIN {schema}repositories r ON r.root = rr.root
          JOIN {schema}edges e ON e.root = rr.root
          WHERE r.graph AND (e.kind = 'import' OR {symbol} IS NULL OR e.target = {symbol})
-           AND ({symbol} IS NOT NULL OR e.resolution IN ('name', 'unresolved'))"
+           AND (e.to_path IS NOT NULL OR e.resolution IN ('name', 'unresolved'))"
     )
 }
 

@@ -80,9 +80,40 @@ fn declaration_index(declarations: &[Declaration]) -> BTreeMap<&str, Vec<&Declar
     symbols
 }
 
+type LocalMatches<'a> = BTreeSet<(&'a str, &'a str, &'a str)>;
+
+fn local_matches<'a>(
+    declarations: &'a [Declaration],
+    references: &'a [Reference],
+) -> LocalMatches<'a> {
+    let mut by_path = BTreeMap::<_, Vec<_>>::new();
+    for declaration in declarations {
+        by_path
+            .entry((declaration.repo.as_str(), declaration.path.as_str()))
+            .or_default()
+            .push(declaration.symbol.as_str());
+    }
+    references
+        .iter()
+        .filter_map(|reference| {
+            let path = reference.local_path.as_deref()?;
+            let symbols = by_path.get(&(reference.repo.as_str(), path))?;
+            Some((reference, symbols))
+        })
+        .flat_map(|(reference, symbols)| {
+            symbols
+                .iter()
+                .copied()
+                .filter(|symbol| reference.kind == EdgeKind::Import || *symbol == reference.target)
+                .map(|symbol| (reference.repo.as_str(), reference.path.as_str(), symbol))
+        })
+        .collect()
+}
+
 fn edges<'a>(
     symbols: &'a BTreeMap<&str, Vec<&Declaration>>,
     references: &'a [Reference],
+    local: &'a LocalMatches<'a>,
 ) -> impl Iterator<Item = CrossEdge<'a>> {
     references
         .iter()
@@ -93,6 +124,9 @@ fn edges<'a>(
                 .into_iter()
                 .flatten()
                 .map(move |symbol| (reference, symbol))
+        })
+        .filter(move |(reference, symbol)| {
+            !local.contains(&(reference.repo.as_str(), reference.path.as_str(), *symbol))
         })
         .filter_map(move |(reference, symbol)| Some((reference, symbol, symbols.get(symbol)?)))
         .flat_map(|(reference, symbol, matches)| {
@@ -124,7 +158,8 @@ pub(crate) fn report(
     let mut total = 0;
     let mut kinds = BTreeMap::new();
     let index = declaration_index(&declarations);
-    for edge in edges(&index, &references) {
+    let local = local_matches(&declarations, &references);
+    for edge in edges(&index, &references, &local) {
         total += 1;
         *kinds.entry(edge.kind).or_insert(0) += 1;
         if shown.len() < limit {
@@ -163,22 +198,12 @@ pub(crate) fn xref(
         .iter()
         .map(|declaration| (declaration.repo.as_str(), declaration.path.as_str()))
         .collect();
-    let local: BTreeSet<(&str, &str)> = references
-        .iter()
-        .filter(|reference| reference.kind == EdgeKind::Import || reference.target == symbol)
-        .filter(|reference| {
-            reference
-                .local_path
-                .as_deref()
-                .is_some_and(|path| definitions.contains(&(reference.repo.as_str(), path)))
-        })
-        .map(|reference| (reference.repo.as_str(), reference.path.as_str()))
-        .collect();
+    let local = local_matches(&declarations, &references);
     let index = declaration_index(&declarations);
-    let consumers: BTreeSet<(&str, &str)> = edges(&index, &references)
+    let consumers: BTreeSet<(&str, &str)> = edges(&index, &references, &local)
         .map(|edge| (edge.source_repo, edge.source_file))
-        .filter(|consumer| !local.contains(consumer))
         .collect();
+    let local: BTreeSet<_> = local.iter().map(|&(repo, path, _)| (repo, path)).collect();
     let total = definitions.len() + local.len() + consumers.len();
     let matches: Vec<_> = [
         ("definition", "declaration", definitions),
@@ -257,12 +282,43 @@ mod tests {
             reference(EdgeKind::Call, "Process", false),
         ];
         let index = declaration_index(&declarations);
-        let edges = edges(&index, &references).collect::<Vec<_>>();
+        let local = local_matches(&declarations, &references);
+        let edges = edges(&index, &references, &local).collect::<Vec<_>>();
         assert_eq!(edges.len(), 3);
         assert!(
             edges
                 .iter()
                 .all(|edge| edge.target_repo == "b" && edge.provenance == "cross_repo")
         );
+    }
+    #[test]
+    fn cross_repository_matches_exclude_symbols_resolved_in_the_source_file() {
+        let declarations = ["a", "b"].map(|repo| Declaration {
+            symbol: "Process".into(),
+            repo: repo.into(),
+            path: "lib.rs".into(),
+        });
+        let reference = |path: &str, local_path: Option<&str>| Reference {
+            repo: "a".into(),
+            path: path.into(),
+            line: 1,
+            kind: EdgeKind::Call,
+            target: "Process".into(),
+            qualifier: None,
+            local_path: local_path.map(str::to_owned),
+            name_only: true,
+        };
+        let references = [
+            reference("closed.rs", Some("lib.rs")),
+            reference("closed.rs", None),
+            reference("open.rs", None),
+        ];
+        let index = declaration_index(&declarations);
+        let local = local_matches(&declarations, &references);
+        let cross = edges(&index, &references, &local).collect::<Vec<_>>();
+        assert_eq!(local, BTreeSet::from([("a", "closed.rs", "Process")]));
+        assert_eq!(cross.len(), 1);
+        assert_eq!(cross[0].source_file, "open.rs");
+        assert_eq!(cross[0].target_repo, "b");
     }
 }
