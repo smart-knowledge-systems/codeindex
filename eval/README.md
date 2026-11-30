@@ -26,7 +26,7 @@ The queries come from the TypeScript eval sets `eval/dataset.json` and `eval/cro
 - `recall` at each k: the mean share of each query's labeled files found in the top k.
 - `mrr_at_10`: the mean reciprocal rank of the first labeled file, counting zero beyond rank 10.
 - `coverage`: whether every labeled file is in the index. A `partial` status lists the missing files and the command prints `PARTIAL INDEX` to stderr. An `unknown` status means the results carried no file inventory or the slice has no queries. Either status still prints the report but makes the command exit non-zero unless `--allow-partial` is passed. Treat scores from either as incomplete.
-- `latency`: `cold_ms` is the run's first query. Overall always reports it, and a kind's slice reports it only when the run's first query is of that kind, otherwise null. `warm_median_ms` and `warm_p95_ms` cover the slice's other queries. The p95 uses the nearest rank. In live mode the cold time includes resolving the index and loading the model.
+- `latency`: `cold_ms` is the run's first query. A kind's slice reports it only when the run's first query is of that kind, and it is null when that query has no `latency_ms`. `warm_median_ms` and `warm_p95_ms` cover the slice's other queries. The p95 uses the nearest rank. In live mode the cold time includes resolving the index and loading the model.
 
 `--k` takes comma-separated cutoffs and defaults to `1,5,10`. Live search returns at most 50 files, so live cutoffs must be 50 or less.
 
