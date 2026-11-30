@@ -42,7 +42,8 @@ struct ModelFile {
 #[derive(Serialize)]
 pub(crate) struct ModelStatus {
     name: String,
-    version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
     path: PathBuf,
     pub(crate) verified: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -82,7 +83,7 @@ impl Cache {
         let path = model_path.join(version);
         if let Some(existing) = open_optional_dir(&model, version)? {
             verify_dir(&existing)?;
-            return Ok(model_status(name, version, path, Ok(())));
+            return Ok(model_status(name, Some(version), path, Ok(())));
         }
 
         let remote = Remote::new(base_url, name, version)?;
@@ -119,7 +120,7 @@ impl Cache {
             };
             verify_dir(&existing)?;
         }
-        Ok(model_status(name, version, path, Ok(())))
+        Ok(model_status(name, Some(version), path, Ok(())))
     }
 
     pub(crate) fn status(&self) -> io::Result<Vec<ModelStatus>> {
@@ -128,13 +129,23 @@ impl Cache {
         };
         let mut reports = Vec::new();
         for name in ids(&models)? {
-            let model = models.open_dir_nofollow(&name)?;
-            for version in ids(&model)? {
-                let path = self.data_dir.join("models").join(&name).join(&version);
+            let model_path = self.data_dir.join("models").join(&name);
+            let versions = models
+                .open_dir_nofollow(&name)
+                .and_then(|model| Ok((ids(&model)?, model)));
+            let (versions, model) = match versions {
+                Ok(found) => found,
+                Err(err) => {
+                    reports.push(model_status(&name, None, model_path, Err(err)));
+                    continue;
+                }
+            };
+            for version in versions {
                 let result = model
                     .open_dir_nofollow(&version)
                     .and_then(|dir| verify_dir(&dir));
-                reports.push(model_status(&name, &version, path, result));
+                let path = model_path.join(&version);
+                reports.push(model_status(&name, Some(&version), path, result));
             }
         }
         Ok(reports)
@@ -270,10 +281,15 @@ fn open_regular(dir: &Dir, path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn model_status(name: &str, version: &str, path: PathBuf, result: io::Result<()>) -> ModelStatus {
+fn model_status(
+    name: &str,
+    version: Option<&str>,
+    path: PathBuf,
+    result: io::Result<()>,
+) -> ModelStatus {
     ModelStatus {
         name: name.to_owned(),
-        version: version.to_owned(),
+        version: version.map(str::to_owned),
         path,
         verified: result.is_ok(),
         error: result.err().map(|err| err.to_string()),

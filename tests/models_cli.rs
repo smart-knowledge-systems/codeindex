@@ -282,3 +282,29 @@ fn unusable_data_directory_falls_back_to_discovery() {
     );
     assert!(String::from_utf8_lossy(&output.stderr).contains("skipping the cidx model cache"));
 }
+
+#[test]
+fn status_reports_a_stray_model_entry_and_continues() {
+    let data = tempfile::tempdir().unwrap();
+    let version = version_path(&data);
+    fs::create_dir_all(&version).unwrap();
+    fs::write(version.join("weights"), WEIGHTS).unwrap();
+    fs::write(
+        version.join(".verified"),
+        json!({"files": [descriptor("weights", WEIGHTS)]}).to_string(),
+    )
+    .unwrap();
+    fs::write(data.path().join("models/stray"), []).unwrap();
+
+    let status = model(&data, "status");
+    assert!(status.status.success(), "{status:?}");
+    let reports = report(&status);
+    assert_eq!(reports[0]["name"], "embeddinggemma-2");
+    assert_eq!(reports[0]["verified"], true);
+    assert_eq!(reports[1]["name"], "stray");
+    assert_eq!(reports[1]["verified"], false);
+    assert!(reports[1]["error"].is_string());
+    let verify = model(&data, "verify");
+    assert!(!verify.status.success());
+    assert_eq!(report(&verify), reports);
+}
