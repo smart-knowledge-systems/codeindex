@@ -37,6 +37,11 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
         .filter(|word| !word.is_empty())
 }
 
+/// A lowercase letter or digit followed by an uppercase letter starts a new identifier part.
+fn hump(previous: char, current: char) -> bool {
+    (previous.is_lowercase() || previous.is_numeric()) && current.is_uppercase()
+}
+
 /// Splits snake_case, camelCase and PascalCase words, keeping acronyms such as `HTTPServer` whole.
 fn subwords(word: &str) -> Vec<&str> {
     let chars: Vec<(usize, char)> = word.char_indices().collect();
@@ -54,7 +59,7 @@ fn subwords(word: &str) -> Vec<&str> {
         let next_is_lower = chars
             .get(position + 1)
             .is_some_and(|&(_, next)| next.is_lowercase());
-        let camel = previous.is_lowercase() && current.is_uppercase();
+        let camel = hump(previous, current);
         let acronym_end = previous.is_uppercase() && current.is_uppercase() && next_is_lower;
         if (camel || acronym_end) && start < index {
             parts.push(&word[start..index]);
@@ -108,7 +113,7 @@ pub(crate) fn is_identifier(token: &str) -> bool {
     let camel_hump = core
         .chars()
         .zip(core.chars().skip(1))
-        .any(|(previous, current)| previous.is_lowercase() && current.is_uppercase());
+        .any(|(previous, current)| hump(previous, current));
     call || backticked
         || inner_underscore
         || camel_hump
@@ -228,6 +233,10 @@ mod tests {
                 "search",
                 "rs",
             ]
+        );
+        assert_eq!(
+            terms("Base64Encoder"),
+            ["base64encoder", "base64", "encoder"]
         );
         assert_eq!(
             terms("__init__ café_Ünïcode"),
