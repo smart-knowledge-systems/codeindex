@@ -449,7 +449,8 @@ fn search(dataset: &Dataset, args: EvalArgs, limit: u32) -> Result<Run, Box<dyn 
     }
     let cold_start = Instant::now();
     let models =
-        crate::model_settings::ModelSettings::resolve(&args.models, args.model_dir.as_deref())?;
+        crate::model_settings::ModelSettings::resolve(&args.models, args.model_dir.as_deref())?
+            .for_workload(crate::model_settings::Workload::Sustained);
     let scope = SearchScope {
         path: args.path.unwrap_or_else(|| PathBuf::from(".")),
         db: args.db,

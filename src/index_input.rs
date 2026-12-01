@@ -28,6 +28,15 @@ impl UpdateRequest {
             None => crate::model_settings::WriteLoad::Foreground,
         }
     }
+
+    /// The post-commit hook's update is brief background work, and any other update can embed
+    /// a whole tree.
+    pub(crate) fn workload(&self) -> crate::model_settings::Workload {
+        match self.commit {
+            Some(_) => crate::model_settings::Workload::OneShot,
+            None => crate::model_settings::Workload::Sustained,
+        }
+    }
 }
 
 use std::{error::Error, io, path::Path};

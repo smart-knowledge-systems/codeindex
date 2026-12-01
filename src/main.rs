@@ -1051,7 +1051,8 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
                 let tokenizer = tokenizer.load()?;
                 return write_report(&index_input::preview(&path, &tokenizer, max_tokens)?);
             }
-            let models = ModelSettings::resolve(&models, tokenizer.model_dir.as_deref())?;
+            let models = ModelSettings::resolve(&models, tokenizer.model_dir.as_deref())?
+                .for_workload(model_settings::Workload::Sustained);
             let path = repository_path(path, repo.as_deref(), db.as_deref(), postgres)?;
             write_index(path, db, postgres, replace_model, tokenizer, &models)
         }
@@ -1074,6 +1075,7 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
                 commit,
                 max_tokens: max_tokens.map(usize::from),
             };
+            let models = models.for_workload(request.workload());
             run_update(&location, &models, model_dir.as_deref(), &request)
         }
         #[cfg(not(feature = "inference"))]
@@ -1308,7 +1310,15 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
             }
         }
         #[cfg(feature = "inference")]
-        Command::Mcp { scope } => mcp::serve(scope.try_into()?),
+        Command::Mcp { scope } => {
+            let scope = retrieval::SearchScope::try_from(scope)?;
+            mcp::serve(retrieval::SearchScope {
+                models: scope
+                    .models
+                    .for_workload(model_settings::Workload::Sustained),
+                ..scope
+            })
+        }
         #[cfg(feature = "inference")]
         Command::McpConfig(args) => args.run(),
         Command::Config(args) => args.run(),

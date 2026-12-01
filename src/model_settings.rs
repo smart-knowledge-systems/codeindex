@@ -207,6 +207,8 @@ pub(crate) struct ModelSettings {
     pub(crate) level: Setting<&'static str>,
     pub(crate) index_model: Setting<ModelRef>,
     pub(crate) query_model: Setting<ModelRef>,
+    #[serde(skip)]
+    pub(crate) workload: Workload,
 }
 
 impl ModelSettings {
@@ -224,6 +226,11 @@ impl ModelSettings {
             Err(env::VarError::NotUnicode(_)) => Err(invalid(format!("{name} must use UTF-8"))),
         })?
         .with_model_dir(model_dir.is_some())
+    }
+
+    /// The settings for a command that keeps its models for `workload`.
+    pub(crate) fn for_workload(self, workload: Workload) -> Self {
+        Self { workload, ..self }
     }
 
     /// The defaults, for an operation that loads no model and so reads no model variable.
@@ -261,6 +268,7 @@ impl ModelSettings {
             },
             index_model: from_dir.clone(),
             query_model: from_dir,
+            workload: self.workload,
         })
     }
 
@@ -348,6 +356,7 @@ impl ModelSettings {
             level,
             index_model,
             query_model,
+            workload: Workload::default(),
         })
     }
 
@@ -438,11 +447,23 @@ fn env_value(name: &str) -> io::Result<Option<String>> {
     }
 }
 
+/// How long a command keeps its light model and how much it embeds, which decides the device
+/// `auto` loads it on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Workload {
+    /// A one-shot query or the post-commit hook, where load time and memory outweigh speed.
+    #[default]
+    OneShot,
+    /// Bulk indexing or a long-lived server, where embedding speed outweighs load time and memory.
+    Sustained,
+}
+
 /// The device a light model asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum QqiDevice {
-    /// MLX when this build has it and a Metal GPU is present, or else the CPU.
+    /// MLX for [`Workload::Sustained`] when this build has it and a Metal GPU is present, or
+    /// else the CPU.
     Auto,
     Cpu,
     Mlx,
