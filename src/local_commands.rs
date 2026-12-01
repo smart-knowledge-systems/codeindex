@@ -249,6 +249,8 @@ impl Config {
 struct EmbedThreads {
     value: Option<NonZeroUsize>,
     source: Origin,
+    /// The light model's device these threads serve; on MLX each batch is one call on one thread.
+    applies_to: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     post_commit: Option<NonZeroUsize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -263,12 +265,14 @@ impl EmbedThreads {
             Ok((every, post_commit)) => Self {
                 value: Some(every.value),
                 source: every.source,
+                applies_to: "cpu",
                 post_commit: Some(post_commit.value),
                 error: None,
             },
             Err(error) => Self {
                 value: None,
                 source: Origin::Env(THREADS_ENV),
+                applies_to: "cpu",
                 post_commit: None,
                 error: Some(error.to_string()),
             },

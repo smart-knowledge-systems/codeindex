@@ -350,7 +350,12 @@ fn config_reports_sources_and_reads_schema_without_creating_an_index() {
     assert_eq!(report["schema_version"], schema);
     assert_eq!(
         report["embed_threads"],
-        serde_json::json!({"value": 3, "source": "CIDX_EMBED_THREADS", "post_commit": 3})
+        serde_json::json!({
+            "value": 3,
+            "source": "CIDX_EMBED_THREADS",
+            "applies_to": "cpu",
+            "post_commit": 3,
+        })
     );
     assert_eq!(report["database_backend"]["source"], "--db");
     assert_eq!(
@@ -402,6 +407,7 @@ fn config_reports_sources_and_reads_schema_without_creating_an_index() {
         serde_json::json!({
             "value": null,
             "source": "CIDX_EMBED_THREADS",
+            "applies_to": "cpu",
             "error": "CIDX_EMBED_THREADS: expected a whole number of threads from 1, got \"0\"",
         })
     );
