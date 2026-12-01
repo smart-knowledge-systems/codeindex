@@ -302,6 +302,7 @@ enum Command {
         scope: SearchArgs,
     },
     /// Print an MCP stdio configuration snippet for an agent.
+    #[cfg(feature = "inference")]
     McpConfig(local_commands::McpConfig),
     /// Report effective settings and their sources without writing an index.
     #[command(
@@ -1218,6 +1219,7 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
         }
         #[cfg(feature = "inference")]
         Command::Mcp { scope } => mcp::serve(scope.into()),
+        #[cfg(feature = "inference")]
         Command::McpConfig(args) => args.run(),
         Command::Config(args) => args.run(),
         Command::Setup(args) => args.run(),

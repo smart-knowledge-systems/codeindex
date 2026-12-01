@@ -5,6 +5,7 @@ use std::path::{self, Path, PathBuf};
 
 use clap::Args;
 use serde::Serialize;
+#[cfg(feature = "inference")]
 use serde_json::json;
 
 use crate::{StoreArgs, health, location, models, storage, walker, write_report, write_text};
@@ -23,9 +24,15 @@ struct LocalArgs {
     model_dir: Option<PathBuf>,
 }
 
+#[cfg(feature = "inference")]
 impl LocalArgs {
     fn launch_args(&self) -> io::Result<Vec<String>> {
-        let mut args = vec!["mcp".to_owned(), absolute_arg(&self.path)?];
+        let root = walker::ScanRoot::open(&self.path)?;
+        let mut args = vec![
+            "mcp".to_owned(),
+            "--path".to_owned(),
+            absolute_arg(root.path())?,
+        ];
         if let Some(db) = &self.store.db {
             args.extend(["--db".to_owned(), absolute_arg(db)?]);
         }
@@ -39,6 +46,7 @@ impl LocalArgs {
     }
 }
 
+#[cfg(feature = "inference")]
 fn absolute_arg(path: &Path) -> io::Result<String> {
     path::absolute(path)?
         .into_os_string()
@@ -46,6 +54,7 @@ fn absolute_arg(path: &Path) -> io::Result<String> {
         .map_err(|_| io::Error::other("MCP configuration paths must be valid UTF-8"))
 }
 
+#[cfg(feature = "inference")]
 #[derive(Args)]
 pub(crate) struct McpConfig {
     #[command(flatten)]
@@ -55,14 +64,18 @@ pub(crate) struct McpConfig {
     name: String,
 }
 
+#[cfg(feature = "inference")]
 impl McpConfig {
     pub(crate) fn run(self) -> Result<(), Box<dyn Error>> {
         let mut server = json!({
             "command": absolute_arg(&env::current_exe()?)?,
             "args": self.local.launch_args()?,
         });
+        if let Some(data_dir) = env::var_os("CIDX_DATA_DIR") {
+            server["env"] = json!({"CIDX_DATA_DIR": absolute_arg(Path::new(&data_dir))?});
+        }
         if self.local.store.postgres {
-            server["env"] = json!({"CIDX_DATABASE_URL": "<set this>"});
+            eprintln!("cidx: set CIDX_DATABASE_URL in the agent's environment for PostgreSQL");
         }
         write_report(&json!({"mcpServers": {self.name: server}}))
     }
@@ -346,6 +359,28 @@ mod tests {
 
     use super::*;
 
+    #[cfg(feature = "inference")]
+    #[test]
+    fn mcp_config_launch_arguments_parse() {
+        use clap::Parser;
+
+        let cli = crate::Cli::parse_from([
+            "cidx",
+            "mcp-config",
+            ".",
+            "--postgres",
+            "--model-dir",
+            "model",
+        ]);
+        let Some(crate::Command::McpConfig(config)) = cli.command else {
+            panic!("expected mcp-config");
+        };
+        let args = config.local.launch_args().unwrap();
+        crate::Cli::command()
+            .try_get_matches_from(std::iter::once("cidx").chain(args.iter().map(String::as_str)))
+            .unwrap();
+    }
+
     #[test]
     fn agent_guide_names_valid_commands() {
         let cli = crate::Cli::command();
@@ -355,7 +390,9 @@ mod tests {
                 continue;
             };
             let name = invocation.split_whitespace().next().unwrap();
-            if !cfg!(feature = "inference") && matches!(name, "search" | "mcp" | "serve") {
+            if !cfg!(feature = "inference")
+                && matches!(name, "search" | "mcp" | "serve" | "mcp-config")
+            {
                 continue;
             }
             assert!(

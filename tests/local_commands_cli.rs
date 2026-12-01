@@ -39,11 +39,15 @@ fn serve_is_an_alias_for_mcp() {
     assert_eq!(stdout(&mcp), stdout(&serve));
 }
 
+#[cfg(feature = "inference")]
 #[test]
-fn mcp_config_uses_absolute_paths_and_placeholders() {
+fn mcp_config_uses_absolute_paths_and_inherits_postgres_credentials() {
     let scratch = TempDir::new().unwrap();
     let root = scratch.path().canonicalize().unwrap();
-    let output = cidx(&root, &["mcp-config"]).output().unwrap();
+    let output = cidx(&root, &["mcp-config"])
+        .env_remove("CIDX_DATA_DIR")
+        .output()
+        .unwrap();
     let server = &json(&output)["mcpServers"]["codeindex"];
     let executable = Path::new(server["command"].as_str().unwrap());
     assert!(executable.is_absolute());
@@ -53,8 +57,12 @@ fn mcp_config_uses_absolute_paths_and_placeholders() {
             .canonicalize()
             .unwrap()
     );
-    assert_eq!(server["args"], serde_json::json!(["mcp", root]));
+    assert_eq!(server["args"], serde_json::json!(["mcp", "--path", root]));
 
+    assert!(server.get("env").is_none());
+    let missing = cidx(&root, &["mcp-config", "repo"]).output().unwrap();
+    assert!(!missing.status.success());
+    fs::create_dir(root.join("repo")).unwrap();
     let output = cidx(
         &root,
         &[
@@ -75,6 +83,7 @@ fn mcp_config_uses_absolute_paths_and_placeholders() {
         server["args"],
         serde_json::json!([
             "mcp",
+            "--path",
             root.join("repo"),
             "--db",
             root.join("my index.db"),
@@ -82,9 +91,13 @@ fn mcp_config_uses_absolute_paths_and_placeholders() {
             root.join("model")
         ])
     );
-    assert!(server.get("env").is_none());
+    assert_eq!(
+        server["env"],
+        serde_json::json!({"CIDX_DATA_DIR": root.join("data")})
+    );
 
     let output = cidx(&root, &["mcp-config", "--postgres"])
+        .env_remove("CIDX_DATA_DIR")
         .env("CIDX_DATABASE_URL", "postgres://dbuser:secret@invalid/db")
         .output()
         .unwrap();
@@ -92,9 +105,21 @@ fn mcp_config_uses_absolute_paths_and_placeholders() {
     let server = &json(&output)["mcpServers"]["codeindex"];
     assert_eq!(
         server["args"],
-        serde_json::json!(["mcp", root, "--postgres"])
+        serde_json::json!(["mcp", "--path", root, "--postgres"])
     );
-    assert_eq!(server["env"]["CIDX_DATABASE_URL"], "<set this>");
+    assert!(server.get("env").is_none());
+    let note = String::from_utf8_lossy(&output.stderr);
+    assert!(note.contains("CIDX_DATABASE_URL"));
+    assert!(!note.contains("secret"));
+}
+
+#[cfg(not(feature = "inference"))]
+#[test]
+fn mcp_config_requires_inference() {
+    let scratch = TempDir::new().unwrap();
+    let output = cidx(scratch.path(), &["mcp-config"]).output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
 }
 
 #[test]

@@ -15,7 +15,7 @@ Search, indexing and the MCP server require a build with `mlx` or `inference`. U
 
 ## MCP
 
-Run `cidx mcp-config .` for an agent settings snippet. It launches `cidx mcp .` (alias `cidx serve .`) over stdio for the selected directory. Include the database and model flags that the index uses. For PostgreSQL, supply `CIDX_DATABASE_URL` in the agent's environment and replace the snippet's placeholder if the client expects an explicit value.
+Run `cidx mcp-config .` for an agent settings snippet. It launches `cidx mcp .` (alias `cidx serve .`) over stdio for the selected directory. Include the database and model flags that the index uses. If `CIDX_DATA_DIR` is set, the snippet includes its absolute path. For PostgreSQL, the agent's environment must provide `CIDX_DATABASE_URL`.
 
 - `search`, `batchSearch` and `searchChanged` retrieve results from the configured index. Use `limit`, `lang`, `dir`, `include_snippet`, `include_summary` and `explain` to focus searches.
 - `getImporters`, `getDependencies`, `traceImportChain`, `findCallers`, `findImplementors` and `impact` navigate indexed edges.
