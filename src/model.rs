@@ -11,7 +11,9 @@ use std::{
 use gemlet::{BatchOptions, Embeddings, FullBackend, FullEmbedder, FullOptions, Input};
 
 use crate::{
-    model_settings::{ModelRef, ModelSettings, WriteLoad, embed_threads},
+    model_settings::{
+        ModelRef, ModelSettings, QQI_DEVICE_ENV, QqiDevice, WriteLoad, embed_threads, qqi_device,
+    },
     models::{CachedModel, ModelBackend, ModelMetadata, NotInstalled},
     storage::{IndexIdentity, QueryPairing},
 };
@@ -295,8 +297,21 @@ fn load_full(
     Ok((Engine::Full(Box::new(model)), identity))
 }
 
-/// The name diagnostics give a light model's device.
-fn device_name(device: gemlet::QqiDevice) -> &'static str {
+/// The device a light model loads on when `requested`, or why it cannot load there.
+pub(crate) fn light_device(requested: QqiDevice) -> Result<gemlet::QqiDevice, String> {
+    let preferred = gemlet::QqiDevice::preferred();
+    match requested {
+        QqiDevice::Auto => Ok(preferred),
+        QqiDevice::Cpu => Ok(gemlet::QqiDevice::Cpu),
+        QqiDevice::Mlx if preferred == gemlet::QqiDevice::Mlx => Ok(gemlet::QqiDevice::Mlx),
+        QqiDevice::Mlx => Err(format!(
+            "{QQI_DEVICE_ENV} asks for MLX, which needs a cidx built with --features mlx and a Metal GPU"
+        )),
+    }
+}
+
+/// The name `config` and diagnostics give a light model's device.
+pub(crate) fn device_name(device: gemlet::QqiDevice) -> &'static str {
     match device {
         gemlet::QqiDevice::Cpu => "cpu",
         gemlet::QqiDevice::Mlx => "mlx",
@@ -304,7 +319,7 @@ fn device_name(device: gemlet::QqiDevice) -> &'static str {
 }
 
 fn load_qqi(model: &ModelRef, path: &Path) -> Result<(Engine, IndexIdentity), Box<dyn Error>> {
-    let device = gemlet::QqiDevice::preferred();
+    let device = light_device(qqi_device()?.value).map_err(io::Error::other)?;
     let qqi = gemlet::Qqi::load(Some(path), device, true)?;
     let metadata = qqi
         .identity()

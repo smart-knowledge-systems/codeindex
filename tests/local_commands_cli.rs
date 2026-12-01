@@ -406,6 +406,37 @@ fn config_reports_sources_and_reads_schema_without_creating_an_index() {
         })
     );
 
+    let device = |value: Option<&str>| {
+        let mut command = cidx(&root, &["config", "--json"]);
+        match value {
+            Some(value) => command.env("CIDX_QQI_DEVICE", value),
+            None => command.env_remove("CIDX_QQI_DEVICE"),
+        };
+        json(&command.output().unwrap())["qqi_device"].clone()
+    };
+    let unset = device(None);
+    assert_eq!(unset["source"], "default");
+    assert_eq!(unset["requested"], "auto");
+    let cpu = if cfg!(feature = "inference") {
+        serde_json::json!({"value": "cpu", "source": "CIDX_QQI_DEVICE", "requested": "cpu"})
+    } else {
+        serde_json::json!({
+            "value": null,
+            "source": "CIDX_QQI_DEVICE",
+            "requested": "cpu",
+            "error": "this cidx has no light model runtime; build it with --features inference",
+        })
+    };
+    assert_eq!(device(Some("cpu")), cpu);
+    assert_eq!(
+        device(Some("gpu")),
+        serde_json::json!({
+            "value": null,
+            "source": "CIDX_QQI_DEVICE",
+            "error": "CIDX_QQI_DEVICE: expected auto, cpu or mlx, got \"gpu\"",
+        })
+    );
+
     fs::write(root.join("notes.db"), "not a database").unwrap();
     let output = cidx(&root, &["config", "--json", "--db", "notes.db"])
         .output()

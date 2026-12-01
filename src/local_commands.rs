@@ -14,7 +14,8 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::model_settings::{
-    ConfiguredModel, ModelFlags, ModelSettings, Origin, THREADS_ENV, WriteLoad, embed_threads,
+    ConfiguredModel, ModelFlags, ModelSettings, Origin, QQI_DEVICE_ENV, QqiDevice, THREADS_ENV,
+    WriteLoad, embed_threads, qqi_device,
 };
 use crate::{StoreArgs, location, models, storage, walker, write_report};
 #[cfg(feature = "inference")]
@@ -134,6 +135,7 @@ struct ConfigReport {
     index_model: ConfiguredModel,
     query_model: ConfiguredModel,
     embed_threads: EmbedThreads,
+    qqi_device: LightDevice,
     model_base_url: Setting<String>,
     schema_version: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -229,6 +231,7 @@ impl Config {
             index_model: ConfiguredModel::new(models.index_model, self.local.model_dir.as_deref()),
             query_model: ConfiguredModel::new(models.query_model, self.local.model_dir.as_deref()),
             embed_threads: EmbedThreads::configured(),
+            qqi_device: LightDevice::configured(),
             model_base_url,
             schema_version,
             schema_error,
@@ -270,6 +273,54 @@ impl EmbedThreads {
                 error: Some(error.to_string()),
             },
         }
+    }
+}
+
+/// The device a light model would load on, the device `CIDX_QQI_DEVICE` asks for, and why it
+/// cannot load there.
+#[derive(Serialize)]
+struct LightDevice {
+    value: Option<&'static str>,
+    source: Origin,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requested: Option<QqiDevice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+impl LightDevice {
+    fn configured() -> Self {
+        let requested = match qqi_device() {
+            Ok(requested) => requested,
+            Err(error) => {
+                return Self {
+                    value: None,
+                    source: Origin::Env(QQI_DEVICE_ENV),
+                    requested: None,
+                    error: Some(error.to_string()),
+                };
+            }
+        };
+        let (value, error) = match Self::resolve(requested.value) {
+            Ok(device) => (Some(device), None),
+            Err(error) => (None, Some(error)),
+        };
+        Self {
+            value,
+            source: requested.source,
+            requested: Some(requested.value),
+            error,
+        }
+    }
+
+    #[cfg(feature = "inference")]
+    fn resolve(requested: QqiDevice) -> Result<&'static str, String> {
+        crate::model::light_device(requested).map(crate::model::device_name)
+    }
+
+    #[cfg(not(feature = "inference"))]
+    fn resolve(_requested: QqiDevice) -> Result<&'static str, String> {
+        Err("this cidx has no light model runtime; build it with --features inference".to_owned())
     }
 }
 

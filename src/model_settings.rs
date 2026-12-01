@@ -14,6 +14,7 @@ const LEVEL_ENV: &str = "CIDX_MODEL_LEVEL";
 const INDEX_ENV: &str = "CIDX_INDEX_MODEL";
 const QUERY_ENV: &str = "CIDX_QUERY_MODEL";
 pub(crate) const THREADS_ENV: &str = "CIDX_EMBED_THREADS";
+pub(crate) const QQI_DEVICE_ENV: &str = "CIDX_QQI_DEVICE";
 const MODEL_DIR_FLAG: &str = "--model-dir";
 
 /// The light model the hybrid and light presets select.
@@ -424,15 +425,55 @@ pub(crate) enum WriteLoad {
 /// The threads a light model embeds an index write on: `CIDX_EMBED_THREADS` when set, or else
 /// every core the system reports, or half of them for a post-commit update.
 pub(crate) fn embed_threads(load: WriteLoad) -> io::Result<Setting<NonZeroUsize>> {
-    let value = match env::var(THREADS_ENV) {
-        Ok(value) => Some(value),
-        Err(env::VarError::NotPresent) => None,
-        Err(env::VarError::NotUnicode(_)) => {
-            return Err(invalid(format!("{THREADS_ENV} must use UTF-8")));
-        }
-    };
+    let value = env_value(THREADS_ENV)?;
     let cores = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
     resolve_threads(value.as_deref(), cores, load)
+}
+
+fn env_value(name: &str) -> io::Result<Option<String>> {
+    match env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => Err(invalid(format!("{name} must use UTF-8"))),
+    }
+}
+
+/// The device a light model asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum QqiDevice {
+    /// MLX when this build has it and a Metal GPU is present, or else the CPU.
+    Auto,
+    Cpu,
+    Mlx,
+}
+
+/// The light model's device from `CIDX_QQI_DEVICE`, or `auto` when it is unset.
+pub(crate) fn qqi_device() -> io::Result<Setting<QqiDevice>> {
+    resolve_qqi_device(env_value(QQI_DEVICE_ENV)?.as_deref())
+}
+
+fn resolve_qqi_device(value: Option<&str>) -> io::Result<Setting<QqiDevice>> {
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return Ok(Setting {
+            value: QqiDevice::Auto,
+            source: Origin::Default,
+        });
+    };
+    let device = match value {
+        "auto" => QqiDevice::Auto,
+        "cpu" => QqiDevice::Cpu,
+        "mlx" => QqiDevice::Mlx,
+        _ => {
+            return Err(invalid(format!(
+                "{QQI_DEVICE_ENV}: expected auto, cpu or mlx, got {value:?}"
+            )));
+        }
+    };
+    Ok(Setting {
+        value: device,
+        source: Origin::Env(QQI_DEVICE_ENV),
+    })
 }
 
 fn resolve_threads(
@@ -769,6 +810,31 @@ mod tests {
                     )
                 );
             }
+        }
+    }
+
+    #[test]
+    fn qqi_device_defaults_to_auto_and_refuses_other_names() {
+        let device =
+            |value| resolve_qqi_device(value).map(|setting| (setting.value, setting.source));
+        for unset in [None, Some("")] {
+            assert_eq!(device(unset).unwrap(), (QqiDevice::Auto, Origin::Default));
+        }
+        let chosen = Origin::Env(QQI_DEVICE_ENV);
+        for (value, expected) in [
+            ("auto", QqiDevice::Auto),
+            ("cpu", QqiDevice::Cpu),
+            ("mlx", QqiDevice::Mlx),
+        ] {
+            assert_eq!(device(Some(value)).unwrap(), (expected, chosen));
+        }
+        for refused in ["gpu", "MLX", " cpu", "metal"] {
+            let error = device(Some(refused)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                error.to_string(),
+                format!("CIDX_QQI_DEVICE: expected auto, cpu or mlx, got {refused:?}")
+            );
         }
     }
 }
