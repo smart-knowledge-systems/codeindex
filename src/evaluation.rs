@@ -37,6 +37,8 @@ pub(crate) struct EvalArgs {
     /// Locate the matching model in an Ollama store or Hugging Face snapshot.
     #[arg(long)]
     model_dir: Option<PathBuf>,
+    #[command(flatten)]
+    models: crate::model_settings::ModelFlags,
     /// Exit successfully even when coverage is partial or unknown.
     #[arg(long)]
     allow_partial: bool,
@@ -451,6 +453,7 @@ fn search(dataset: &Dataset, args: EvalArgs, limit: u32) -> Result<Run, Box<dyn 
         db: args.db,
         postgres: args.postgres,
         model_dir: args.model_dir,
+        models: crate::model_settings::ModelSettings::resolve(&args.models)?,
     }
     .resolve()?;
     let session = SearchSession::open(&scope)?;

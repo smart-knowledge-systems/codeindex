@@ -3,7 +3,9 @@ mod inference;
 #[cfg(all(feature = "inference", test))]
 pub(crate) use inference::FixtureModel;
 #[cfg(feature = "inference")]
-pub(crate) use inference::{DocumentModel, check_update, persist, persist_with, update};
+pub(crate) use inference::{
+    DocumentModel, check_update, index_budget, persist, persist_with, update,
+};
 
 #[cfg(feature = "inference")]
 /// The files an update considers. With neither field set, it considers every file.

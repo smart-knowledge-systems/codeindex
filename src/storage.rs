@@ -93,6 +93,16 @@ pub(super) struct IndexIdentity {
     pub(super) dimensions: usize,
     /// Where the loaded model came from, for diagnostics. It takes no part in matching.
     pub(super) source: String,
+    /// Set on a query model other than the configured index model. Writes ignore it.
+    pub(super) pairing: Option<QueryPairing>,
+}
+
+/// A query model that searches vectors another model wrote, if it declares that model.
+#[cfg(any(feature = "inference", test))]
+pub(crate) struct QueryPairing {
+    pub(crate) model: String,
+    pub(crate) index_model: String,
+    pub(crate) compatible: Vec<crate::models::CompatibleModel>,
 }
 
 /// Whether a write may replace a repository's stored model identity.
@@ -363,6 +373,20 @@ impl IndexIdentity {
         Ok(())
     }
 
+    /// Fails unless a search with this query model would accept the stored identity.
+    #[cfg(feature = "inference")]
+    pub(crate) fn require_query_stored(
+        &self,
+        stored: &StoredIdentity,
+    ) -> Result<(), Box<dyn Error>> {
+        let dimensions = self.validate(&[])?;
+        self.require_queryable(
+            (&stored.backend, &stored.fingerprint, stored.dimensions),
+            dimensions,
+        )?;
+        Ok(())
+    }
+
     fn require_match(
         &self,
         stored: (&str, &str, i32),
@@ -371,10 +395,47 @@ impl IndexIdentity {
         if stored == (&self.backend, &self.fingerprint, dimensions) {
             return Ok(());
         }
-        Err(crate::retrieval::SearchFailure::ModelMismatch(
-            self.source.clone(),
-        ))
+        Err(crate::retrieval::SearchFailure::ModelMismatch {
+            loaded: self.source.clone(),
+            stored: describe_stored(stored),
+        })
     }
+
+    /// Accepts the index model itself, or vectors of a model the query model declares.
+    fn require_queryable(
+        &self,
+        stored: (&str, &str, i32),
+        dimensions: i32,
+    ) -> Result<(), crate::retrieval::SearchFailure> {
+        let Some(pairing) = &self.pairing else {
+            return self.require_match(stored, dimensions);
+        };
+        let (_, fingerprint, width) = stored;
+        if stored == (&self.backend, &self.fingerprint, dimensions)
+            || width == dimensions
+                && pairing
+                    .compatible
+                    .iter()
+                    .any(|model| model.fingerprint == fingerprint)
+        {
+            return Ok(());
+        }
+        Err(crate::retrieval::SearchFailure::QueryModelIncompatible {
+            query: pairing.model.clone(),
+            index: describe_stored(stored),
+            configured_index: pairing.index_model.clone(),
+            compatible: crate::models::CompatibleModel::describe_all(&pairing.compatible),
+        })
+    }
+}
+
+/// Names a stored identity for diagnostics.
+#[cfg(any(feature = "inference", test))]
+fn describe_stored((backend, fingerprint, dimensions): (&str, &str, i32)) -> String {
+    format!(
+        "model {} on {backend} with {dimensions} dimensions",
+        crate::models::short_fingerprint(fingerprint)
+    )
 }
 
 enum SqliteState {
@@ -1377,6 +1438,7 @@ mod snapshot_tests {
             fingerprint: "first".into(),
             dimensions: 2,
             source: "fixture".into(),
+            pairing: None,
         };
         let row = |title: &str, embedding| IndexedEmbedding {
             kind: "chunk",
@@ -1534,6 +1596,7 @@ mod snapshot_tests {
             fingerprint: "stored".into(),
             dimensions: 2,
             source: "fixture".into(),
+            pairing: None,
         };
         let root = "/fixture";
         check_sqlite_model(&path, root, &identity, ModelPolicy::RequireMatch).unwrap();
@@ -1555,7 +1618,7 @@ mod snapshot_tests {
             check_sqlite_model(&path, root, &identity, ModelPolicy::RequireMatch).unwrap_err();
         assert!(matches!(
             mismatch.downcast_ref(),
-            Some(crate::retrieval::SearchFailure::ModelMismatch(_))
+            Some(crate::retrieval::SearchFailure::ModelMismatch { .. })
         ));
         check_sqlite_model(&path, root, &identity, ModelPolicy::Replace).unwrap();
         check_sqlite_model(&path, "/other", &identity, ModelPolicy::RequireMatch).unwrap();
@@ -1576,6 +1639,7 @@ pub(crate) mod shared_checks {
             fingerprint: fingerprint.into(),
             dimensions: 2,
             source: "fixture".into(),
+            pairing: None,
         }
     }
 
@@ -1722,7 +1786,7 @@ pub(crate) mod shared_checks {
                 ModelPolicy::RequireMatch,
                 &edit
             )),
-            SearchFailure::ModelMismatch(_)
+            SearchFailure::ModelMismatch { .. }
         ));
         // A write planned before another landed must not overwrite it.
         edit.base_generation = Some(before.generation - 1);

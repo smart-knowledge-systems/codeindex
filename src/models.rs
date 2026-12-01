@@ -22,6 +22,8 @@ use ureq::{
 
 mod package;
 
+use crate::model_settings::ModelRef;
+
 pub(crate) use package::{PackageFile, PackageSource, package};
 
 pub(crate) const DEFAULT_NAME: &str = "embeddinggemma-2";
@@ -92,8 +94,33 @@ impl std::str::FromStr for CompatibleModel {
     }
 }
 
+/// The first characters of a fingerprint, enough to tell models apart in a message.
+#[cfg(any(feature = "inference", test))]
+pub(crate) fn short_fingerprint(fingerprint: &str) -> &str {
+    fingerprint.get(..12).unwrap_or(fingerprint)
+}
+
 impl CompatibleModel {
     const MAX_NAME_BYTES: usize = 256;
+
+    /// Names each declared model for diagnostics.
+    #[cfg(any(feature = "inference", test))]
+    pub(crate) fn describe_all(models: &[Self]) -> String {
+        if models.is_empty() {
+            return "no index models".to_owned();
+        }
+        models
+            .iter()
+            .map(|model| {
+                format!(
+                    "{} ({})",
+                    model.model,
+                    short_fingerprint(&model.fingerprint)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 
     fn check(&self) -> io::Result<()> {
         if self.model.is_empty()
@@ -304,19 +331,19 @@ impl Cache {
         Ok(reports)
     }
 
-    fn open_default(&self) -> io::Result<Option<(PathBuf, Dir)>> {
+    fn open_version(&self, model: &ModelRef) -> io::Result<Option<(PathBuf, Dir)>> {
         let Some(models) = self.open_models()? else {
             return Ok(None);
         };
-        let Some(model) = open_optional_dir(&models, DEFAULT_NAME)? else {
+        let Some(versions) = open_optional_dir(&models, &model.name)? else {
             return Ok(None);
         };
         let path = self
             .data_dir
             .join("models")
-            .join(DEFAULT_NAME)
-            .join(DEFAULT_VERSION);
-        Ok(open_optional_dir(&model, DEFAULT_VERSION)?.map(|version| (path, version)))
+            .join(&model.name)
+            .join(&model.version);
+        Ok(open_optional_dir(&versions, &model.version)?.map(|version| (path, version)))
     }
 
     fn open_models(&self) -> io::Result<Option<Dir>> {
@@ -328,15 +355,79 @@ impl Cache {
     }
 }
 
-/// The default model in the cidx cache, located but not yet verified.
+/// A model version in the cidx cache, located but not yet verified.
 pub(crate) struct CachedModel {
+    model: ModelRef,
     path: PathBuf,
     dir: Dir,
 }
 
+/// What `cidx config` reports about a configured model without hashing its files.
+#[derive(Serialize)]
+pub(crate) struct InstalledModel {
+    installed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<PathBuf>,
+    #[serde(flatten)]
+    metadata: ModelMetadata,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
 impl CachedModel {
+    /// Finds the default model, and on an unusable data directory warns and finds none.
     pub(crate) fn find() -> Option<Self> {
-        locate_default().map(|(path, dir)| Self { path, dir })
+        locate_default().map(|(path, dir)| Self {
+            model: ModelRef::full(),
+            path,
+            dir,
+        })
+    }
+
+    /// Finds an installed version, failing when the cache cannot be read.
+    pub(crate) fn open(model: &ModelRef) -> io::Result<Option<Self>> {
+        Ok(Cache::from_env()?
+            .open_version(model)?
+            .map(|(path, dir)| Self {
+                model: model.clone(),
+                path,
+                dir,
+            }))
+    }
+
+    /// Reports a configured model from its verified marker.
+    pub(crate) fn describe(model: &ModelRef) -> InstalledModel {
+        let found = Self::open(model).and_then(|cached| match cached {
+            Some(cached) => Ok(Some((read_marker(&cached.dir)?.metadata, cached.path))),
+            None => Ok(None),
+        });
+        match found {
+            Ok(Some((metadata, path))) => InstalledModel {
+                installed: true,
+                path: Some(path),
+                metadata,
+                error: None,
+            },
+            Ok(None) => InstalledModel {
+                installed: false,
+                path: None,
+                metadata: ModelMetadata::default(),
+                error: None,
+            },
+            Err(err) => InstalledModel {
+                installed: false,
+                path: None,
+                metadata: ModelMetadata::default(),
+                error: Some(err.to_string()),
+            },
+        }
+    }
+
+    /// The metadata its verified marker carries from the fetched manifest.
+    pub(crate) fn metadata(&self) -> Result<ModelMetadata, CacheFailure> {
+        read_marker(&self.dir)
+            .map(|manifest| manifest.metadata)
+            .map_err(|err| self.failure(err))
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -376,15 +467,33 @@ impl CachedModel {
 
     fn failure(&self, cause: io::Error) -> CacheFailure {
         CacheFailure {
+            model: self.model.clone(),
             path: self.path.clone(),
             cause,
         }
     }
 }
 
+/// A configured model that the cache does not hold. The message names no local path.
+#[derive(Debug)]
+pub(crate) struct NotInstalled(pub(crate) ModelRef);
+
+impl std::fmt::Display for NotInstalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "model {} is not installed. Run cidx model fetch --name {} --version {}",
+            self.0, self.0.name, self.0.version
+        )
+    }
+}
+
+impl std::error::Error for NotInstalled {}
+
 /// The default cached model failed verification, so loading stops instead of falling back.
 #[derive(Debug)]
 pub(crate) struct CacheFailure {
+    model: ModelRef,
     path: PathBuf,
     cause: io::Error,
 }
@@ -394,8 +503,8 @@ impl CacheFailure {
     #[cfg(feature = "inference")]
     pub(crate) fn without_path(&self) -> String {
         format!(
-            "cached model {DEFAULT_NAME}/{DEFAULT_VERSION} failed verification: {}. Run cidx model status to find the version directory, remove it, and run cidx model fetch",
-            self.cause
+            "cached model {} failed verification: {}. Run cidx model status to find the version directory, remove it, and run cidx model fetch",
+            self.model, self.cause
         )
     }
 }
@@ -404,7 +513,8 @@ impl std::fmt::Display for CacheFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "cached model {DEFAULT_NAME}/{DEFAULT_VERSION} failed verification: {}. Remove {} and run cidx model fetch",
+            "cached model {} failed verification: {}. Remove {} and run cidx model fetch",
+            self.model,
             self.cause,
             self.path.display()
         )
@@ -419,7 +529,7 @@ impl std::error::Error for CacheFailure {
 
 /// An unusable data directory means there is no cache to trust, so discovery proceeds.
 fn locate_default() -> Option<(PathBuf, Dir)> {
-    match Cache::from_env().and_then(|cache| cache.open_default()) {
+    match Cache::from_env().and_then(|cache| cache.open_version(&ModelRef::full())) {
         Ok(found) => found,
         Err(err) => {
             eprintln!(
@@ -502,7 +612,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
         && id
             .bytes()

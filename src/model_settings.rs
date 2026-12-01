@@ -1,0 +1,453 @@
+//! Which installed model packages write the index and embed queries.
+
+use std::{env, fmt, io, str::FromStr};
+
+use clap::Args;
+use serde::{Serialize, Serializer};
+
+use crate::models;
+
+const LEVEL_FLAG: &str = "--model-level";
+const INDEX_FLAG: &str = "--index-model";
+const QUERY_FLAG: &str = "--query-model";
+const LEVEL_ENV: &str = "CIDX_MODEL_LEVEL";
+const INDEX_ENV: &str = "CIDX_INDEX_MODEL";
+const QUERY_ENV: &str = "CIDX_QUERY_MODEL";
+
+/// The light model the hybrid and light presets select.
+const LIGHT_NAME: &str = "embeddinggemma-2-qqi";
+const LIGHT_VERSION: &str = "v64k-e8-l6-1";
+
+/// An installed model package, written `name/version` like its cache path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ModelRef {
+    pub(crate) name: String,
+    pub(crate) version: String,
+}
+
+impl ModelRef {
+    fn new(name: &str, version: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            version: version.to_owned(),
+        }
+    }
+
+    pub(crate) fn full() -> Self {
+        Self::new(models::DEFAULT_NAME, models::DEFAULT_VERSION)
+    }
+
+    fn light() -> Self {
+        Self::new(LIGHT_NAME, LIGHT_VERSION)
+    }
+
+    /// Only the default full model may fall back to Ollama or Hugging Face discovery.
+    pub(crate) fn is_default(&self) -> bool {
+        *self == Self::full()
+    }
+}
+
+impl FromStr for ModelRef {
+    type Err = String;
+
+    fn from_str(spec: &str) -> Result<Self, Self::Err> {
+        spec.split_once('/')
+            .filter(|(name, version)| models::valid_id(name) && models::valid_id(version))
+            .map(|(name, version)| Self::new(name, version))
+            .ok_or_else(|| format!("expected an installed model as NAME/VERSION, got {spec:?}"))
+    }
+}
+
+impl fmt::Display for ModelRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.name, self.version)
+    }
+}
+
+impl Serialize for ModelRef {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+/// A preset pair of index and query models.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ModelLevel {
+    /// The full model indexes and embeds queries.
+    Full,
+    /// The full model indexes and the light model embeds queries.
+    Hybrid,
+    /// The light model indexes and embeds queries.
+    Light,
+}
+
+impl ModelLevel {
+    const ALL: [Self; 3] = [Self::Full, Self::Hybrid, Self::Light];
+
+    fn index(self) -> ModelRef {
+        match self {
+            Self::Full | Self::Hybrid => ModelRef::full(),
+            Self::Light => ModelRef::light(),
+        }
+    }
+
+    fn query(self) -> ModelRef {
+        match self {
+            Self::Full => ModelRef::full(),
+            Self::Hybrid | Self::Light => ModelRef::light(),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Hybrid => "hybrid",
+            Self::Light => "light",
+        }
+    }
+}
+
+impl FromStr for ModelLevel {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|level| level.name() == value)
+            .ok_or_else(|| format!("expected full, hybrid or light, got {value:?}"))
+    }
+}
+
+/// Where a setting's value came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Origin {
+    Flag(&'static str),
+    Env(&'static str),
+    Default,
+}
+
+impl Serialize for Origin {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(match self {
+            Self::Flag(name) | Self::Env(name) => name,
+            Self::Default => "default",
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Setting<T> {
+    pub(crate) value: T,
+    pub(crate) source: Origin,
+}
+
+/// Model selection flags shared by every command that loads a model, including `cidx mcp`.
+#[derive(Args, Clone, Debug, Default)]
+pub(crate) struct ModelFlags {
+    /// Preset index and query models: full, hybrid or light. Overrides CIDX_MODEL_LEVEL.
+    #[arg(long, value_name = "LEVEL")]
+    pub(crate) model_level: Option<ModelLevel>,
+    /// Installed model NAME/VERSION that writes the index. Overrides CIDX_INDEX_MODEL and the
+    /// level.
+    #[arg(long, value_name = "NAME/VERSION")]
+    pub(crate) index_model: Option<ModelRef>,
+    /// Installed model NAME/VERSION that embeds queries. Overrides CIDX_QUERY_MODEL and the
+    /// level.
+    #[arg(long, value_name = "NAME/VERSION")]
+    pub(crate) query_model: Option<ModelRef>,
+}
+
+/// The resolved index and query models.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct ModelSettings {
+    /// The preset the two models match, or `custom`.
+    pub(crate) level: &'static str,
+    pub(crate) index_model: Setting<ModelRef>,
+    pub(crate) query_model: Setting<ModelRef>,
+}
+
+impl ModelSettings {
+    /// Resolves flags over environment variables, and within each, an explicit model over the
+    /// level's preset.
+    pub(crate) fn resolve(flags: &ModelFlags) -> io::Result<Self> {
+        Self::resolve_with(flags, |name| match env::var(name) {
+            Ok(value) => Ok(Some(value)),
+            Err(env::VarError::NotPresent) => Ok(None),
+            Err(env::VarError::NotUnicode(_)) => Err(invalid(format!("{name} must use UTF-8"))),
+        })
+    }
+
+    fn resolve_with(
+        flags: &ModelFlags,
+        var: impl Fn(&'static str) -> io::Result<Option<String>>,
+    ) -> io::Result<Self> {
+        let parsed = |name: &'static str| -> io::Result<Option<Setting<String>>> {
+            Ok(var(name)?
+                .filter(|value| !value.is_empty())
+                .map(|value| Setting {
+                    value,
+                    source: Origin::Env(name),
+                }))
+        };
+        fn parse<T: FromStr<Err = String>>(
+            setting: Option<Setting<String>>,
+        ) -> io::Result<Option<Setting<T>>> {
+            setting
+                .map(|setting| {
+                    let name = match setting.source {
+                        Origin::Env(name) | Origin::Flag(name) => name,
+                        Origin::Default => "default",
+                    };
+                    setting
+                        .value
+                        .parse()
+                        .map(|value| Setting {
+                            value,
+                            source: setting.source,
+                        })
+                        .map_err(|err| invalid(format!("{name}: {err}")))
+                })
+                .transpose()
+        }
+        let flag = |value: Option<&ModelRef>, name| {
+            value.map(|value| Setting {
+                value: value.clone(),
+                source: Origin::Flag(name),
+            })
+        };
+        let level_flag = flags.model_level.map(|value| Setting {
+            value,
+            source: Origin::Flag(LEVEL_FLAG),
+        });
+        let level_env = parse::<ModelLevel>(parsed(LEVEL_ENV)?)?;
+        let index_env = parse::<ModelRef>(parsed(INDEX_ENV)?)?;
+        let query_env = parse::<ModelRef>(parsed(QUERY_ENV)?)?;
+        let preset = |level: &Option<Setting<ModelLevel>>, pick: fn(ModelLevel) -> ModelRef| {
+            level.as_ref().map(|level| Setting {
+                value: pick(level.value),
+                source: level.source,
+            })
+        };
+        let default = |pick: fn(ModelLevel) -> ModelRef| Setting {
+            value: pick(ModelLevel::Full),
+            source: Origin::Default,
+        };
+        let index_model = flag(flags.index_model.as_ref(), INDEX_FLAG)
+            .or_else(|| preset(&level_flag, ModelLevel::index))
+            .or(index_env)
+            .or_else(|| preset(&level_env, ModelLevel::index))
+            .unwrap_or_else(|| default(ModelLevel::index));
+        let query_model = flag(flags.query_model.as_ref(), QUERY_FLAG)
+            .or_else(|| preset(&level_flag, ModelLevel::query))
+            .or(query_env)
+            .or_else(|| preset(&level_env, ModelLevel::query))
+            .unwrap_or_else(|| default(ModelLevel::query));
+        let level = ModelLevel::ALL
+            .into_iter()
+            .find(|level| level.index() == index_model.value && level.query() == query_model.value)
+            .map_or("custom", ModelLevel::name);
+        Ok(Self {
+            level,
+            index_model,
+            query_model,
+        })
+    }
+
+    /// Whether queries use a different model from the one that writes the index.
+    pub(crate) fn is_split(&self) -> bool {
+        self.index_model.value != self.query_model.value
+    }
+
+    /// Launch arguments that pin each model a flag or variable chose, so a server started in
+    /// another environment uses the same models.
+    #[cfg(any(feature = "inference", test))]
+    pub(crate) fn launch_args(&self) -> Vec<String> {
+        let mut args = self.index_args();
+        if self.query_model.source != Origin::Default {
+            args.extend([QUERY_FLAG.to_owned(), self.query_model.value.to_string()]);
+        }
+        args
+    }
+
+    /// Hook arguments that pin the index model when a flag or variable chose it.
+    pub(crate) fn index_args(&self) -> Vec<String> {
+        if self.index_model.source == Origin::Default {
+            return Vec::new();
+        }
+        vec![INDEX_FLAG.to_owned(), self.index_model.value.to_string()]
+    }
+}
+
+/// A configured model as `cidx config` reports it: the setting and what the cache holds.
+#[derive(Serialize)]
+pub(crate) struct ConfiguredModel {
+    #[serde(flatten)]
+    setting: Setting<ModelRef>,
+    #[serde(flatten)]
+    installed: models::InstalledModel,
+}
+
+impl ConfiguredModel {
+    pub(crate) fn new(setting: Setting<ModelRef>) -> Self {
+        Self {
+            installed: models::CachedModel::describe(&setting.value),
+            setting,
+        }
+    }
+}
+
+fn invalid(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    fn resolve(flags: &ModelFlags, env: &[(&'static str, &str)]) -> io::Result<ModelSettings> {
+        let env: BTreeMap<_, _> = env.iter().copied().collect();
+        ModelSettings::resolve_with(flags, |name| Ok(env.get(name).map(|v| (*v).to_owned())))
+    }
+
+    fn pair(settings: &ModelSettings) -> (String, Origin, String, Origin, &'static str) {
+        (
+            settings.index_model.value.to_string(),
+            settings.index_model.source,
+            settings.query_model.value.to_string(),
+            settings.query_model.source,
+            settings.level,
+        )
+    }
+
+    const FULL: &str = "embeddinggemma-2/1";
+    const LIGHT: &str = "embeddinggemma-2-qqi/v64k-e8-l6-1";
+
+    #[test]
+    fn resolves_flags_over_environment_and_explicit_models_over_levels() {
+        let none = ModelFlags::default();
+        let hybrid = ModelFlags {
+            model_level: Some(ModelLevel::Hybrid),
+            ..ModelFlags::default()
+        };
+        let custom_index = ModelFlags {
+            index_model: Some("other/2".parse().unwrap()),
+            ..ModelFlags::default()
+        };
+        let cases: [(&ModelFlags, &[(&'static str, &str)], _); 7] = [
+            (
+                &none,
+                &[],
+                (FULL, Origin::Default, FULL, Origin::Default, "full"),
+            ),
+            (
+                &hybrid,
+                &[],
+                (
+                    FULL,
+                    Origin::Flag(LEVEL_FLAG),
+                    LIGHT,
+                    Origin::Flag(LEVEL_FLAG),
+                    "hybrid",
+                ),
+            ),
+            (
+                &none,
+                &[(LEVEL_ENV, "light")],
+                (
+                    LIGHT,
+                    Origin::Env(LEVEL_ENV),
+                    LIGHT,
+                    Origin::Env(LEVEL_ENV),
+                    "light",
+                ),
+            ),
+            (
+                &hybrid,
+                &[(LEVEL_ENV, "light"), (QUERY_ENV, "other/1")],
+                (
+                    FULL,
+                    Origin::Flag(LEVEL_FLAG),
+                    LIGHT,
+                    Origin::Flag(LEVEL_FLAG),
+                    "hybrid",
+                ),
+            ),
+            (
+                &none,
+                &[(LEVEL_ENV, "light"), (QUERY_ENV, FULL)],
+                (
+                    LIGHT,
+                    Origin::Env(LEVEL_ENV),
+                    FULL,
+                    Origin::Env(QUERY_ENV),
+                    "custom",
+                ),
+            ),
+            (
+                &custom_index,
+                &[(LEVEL_ENV, "hybrid"), (INDEX_ENV, LIGHT)],
+                (
+                    "other/2",
+                    Origin::Flag(INDEX_FLAG),
+                    LIGHT,
+                    Origin::Env(LEVEL_ENV),
+                    "custom",
+                ),
+            ),
+            (
+                &none,
+                &[(LEVEL_ENV, ""), (INDEX_ENV, "")],
+                (FULL, Origin::Default, FULL, Origin::Default, "full"),
+            ),
+        ];
+        for (flags, env, expected) in cases {
+            let settings = resolve(flags, env).unwrap();
+            let (index, index_source, query, query_source, level) = pair(&settings);
+            assert_eq!(
+                (
+                    index.as_str(),
+                    index_source,
+                    query.as_str(),
+                    query_source,
+                    level
+                ),
+                expected,
+                "{flags:?} {env:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_environment_values_by_name() {
+        for (name, value) in [
+            (LEVEL_ENV, "tiny"),
+            (INDEX_ENV, "embeddinggemma-2"),
+            (QUERY_ENV, "../escape/1"),
+        ] {
+            let err = resolve(&ModelFlags::default(), &[(name, value)]).unwrap_err();
+            assert!(err.to_string().starts_with(name), "{err}");
+        }
+        assert!("Name/1".parse::<ModelRef>().is_err());
+        assert!("a/b/c".parse::<ModelRef>().is_err());
+    }
+
+    #[test]
+    fn launch_arguments_pin_only_the_models_a_flag_or_variable_chose() {
+        let settings = resolve(&ModelFlags::default(), &[(LEVEL_ENV, "hybrid")]).unwrap();
+        assert_eq!(
+            settings.launch_args(),
+            [INDEX_FLAG, FULL, QUERY_FLAG, LIGHT]
+        );
+        assert_eq!(settings.index_args(), [INDEX_FLAG, FULL]);
+        assert!(settings.is_split());
+        let query_only = resolve(&ModelFlags::default(), &[(QUERY_ENV, LIGHT)]).unwrap();
+        assert_eq!(query_only.launch_args(), [QUERY_FLAG, LIGHT]);
+        assert!(query_only.index_args().is_empty());
+        let default = resolve(&ModelFlags::default(), &[]).unwrap();
+        assert!(default.launch_args().is_empty());
+        assert!(!default.is_split());
+    }
+}

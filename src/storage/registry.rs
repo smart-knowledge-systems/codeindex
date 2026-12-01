@@ -509,6 +509,7 @@ pub(super) mod tests {
             fingerprint: "registry".into(),
             dimensions: 2,
             source: "fixture".into(),
+            pairing: None,
         };
         let mut consumer = full_write(vec![
             shared_checks::chunk("client.rs", 0, "fn client() { helper(); }"),

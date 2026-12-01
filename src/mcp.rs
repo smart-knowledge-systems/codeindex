@@ -19,12 +19,13 @@ use crate::{
     freshness,
     graph::query::{self, Direction, KindFilter, QueryError},
     health, index_input,
-    models::CacheFailure,
+    model::Embedder,
+    models::{CacheFailure, NotInstalled},
     retrieval::{
         DEFAULT_LIMIT, DEFAULT_MIN_SCORE, ResolvedScope, SearchFailure, SearchOptions, SearchScope,
         SearchSession, reject_option, validate_queries, validate_query,
     },
-    storage::{self, GraphFailure, StoredGraph},
+    storage::{self, GraphFailure, IndexIdentity, StoredGraph},
     timestamp,
 };
 
@@ -643,9 +644,14 @@ fn search_diagnostic(error: &(dyn Error + 'static), fallback: &str) -> String {
         return failure.to_string();
     }
     match error.downcast_ref::<SearchFailure>() {
-        Some(SearchFailure::ModelMismatch(_)) => {
+        Some(SearchFailure::ModelMismatch { .. }) => {
             return format!(
-                "{error}. Set --model-dir in this MCP server's launch arguments to the model that built the index, or run cidx index --replace-model with this model to rebuild the index"
+                "{error}. Set --index-model or --model-dir in this MCP server's launch arguments to the model that built the index, or run cidx index --replace-model with this model to rebuild the index"
+            );
+        }
+        Some(SearchFailure::QueryModelIncompatible { .. }) => {
+            return format!(
+                "{error}. Set --query-model or --model-level in this MCP server's launch arguments to a query model that declares the index model"
             );
         }
         Some(error) => return error.to_string(),
@@ -654,22 +660,78 @@ fn search_diagnostic(error: &(dyn Error + 'static), fallback: &str) -> String {
     if let Some(failure) = error.downcast_ref::<CacheFailure>() {
         return failure.without_path();
     }
+    if let Some(failure) = error.downcast_ref::<NotInstalled>() {
+        return failure.to_string();
+    }
     fallback.to_owned()
 }
 
-const MODEL_UNAVAILABLE: &str = "could not load the embedding model. Check the local weights, runtime, and the --model-dir launch argument";
+const MODEL_UNAVAILABLE: &str = "could not load the embedding model. Check the local weights, runtime, and the model launch arguments";
 
-/// Loads the model on first use and keeps it for later requests.
-fn session<'a>(
-    session: &'a mut Option<SearchSession>,
-    scope: &ResolvedScope,
-) -> Result<&'a SearchSession, String> {
-    if session.is_none() {
-        let opened = SearchSession::open(scope)
-            .map_err(|error| search_diagnostic(error.as_ref(), MODEL_UNAVAILABLE))?;
-        *session = Some(opened);
+/// The models the worker loads on first use and keeps for later requests.
+#[derive(Default)]
+struct Models {
+    query: Option<SearchSession>,
+    /// The index model when the settings give queries a different one.
+    index: Option<(Embedder, IndexIdentity)>,
+}
+
+impl Models {
+    fn session(&mut self, scope: &ResolvedScope) -> Result<&SearchSession, String> {
+        if self.query.is_none() {
+            let opened = SearchSession::open(scope)
+                .map_err(|error| search_diagnostic(error.as_ref(), MODEL_UNAVAILABLE))?;
+            self.query = Some(opened);
+        }
+        Ok(self.query.as_ref().expect("session was just opened"))
     }
-    Ok(session.as_ref().expect("session was just opened"))
+
+    /// Loads the configured models and compares them with the stored identity.
+    fn compare(
+        &mut self,
+        scope: &ResolvedScope,
+        stored: &crate::storage::StoredIdentity,
+        split: bool,
+    ) -> Result<health::ModelCheck, health::ModelCheck> {
+        self.index(scope).map_err(health::ModelCheck::Unavailable)?;
+        if split {
+            self.session(scope)
+                .map_err(health::ModelCheck::Unavailable)?;
+        }
+        let index = match &self.index {
+            Some((_, identity)) => identity,
+            None => self
+                .query
+                .as_ref()
+                .expect("index model was loaded")
+                .identity(),
+        };
+        let query = split.then(|| {
+            self.query
+                .as_ref()
+                .expect("query model was loaded")
+                .identity()
+        });
+        Ok(health::ModelCheck::compare(stored, index, query, |error| {
+            search_diagnostic(error, "the loaded model differs from the index")
+        }))
+    }
+
+    /// The model that writes the index, shared with queries unless the settings split them.
+    fn index(&mut self, scope: &ResolvedScope) -> Result<(&Embedder, &IndexIdentity), String> {
+        if !scope.models().is_split() {
+            let session = self.session(scope)?;
+            return Ok((session.model(), session.identity()));
+        }
+        if self.index.is_none() {
+            let loaded = scope
+                .load_index_model()
+                .map_err(|error| search_diagnostic(error.as_ref(), MODEL_UNAVAILABLE))?;
+            self.index = Some(loaded);
+        }
+        let (model, identity) = self.index.as_ref().expect("index model was just loaded");
+        Ok((model, identity))
+    }
 }
 
 fn json(value: impl serde::Serialize) -> Result<serde_json::Value, Box<dyn Error>> {
@@ -679,7 +741,7 @@ fn json(value: impl serde::Serialize) -> Result<serde_json::Value, Box<dyn Error
 fn run(
     work: Work,
     scope: &ResolvedScope,
-    active: &mut Option<SearchSession>,
+    active: &mut Models,
 ) -> Result<serde_json::Value, String> {
     let location = scope.location();
     let fallback = "could not read the configured index";
@@ -688,7 +750,8 @@ fn run(
             let roots = scope
                 .roots(&options)
                 .map_err(|error| search_diagnostic(error.as_ref(), fallback))?;
-            session(active, scope)?
+            active
+                .session(scope)?
                 .search_roots(scope, &roots, &query, &options)
                 .and_then(json)
         }
@@ -696,7 +759,8 @@ fn run(
             let roots = scope
                 .roots(&options)
                 .map_err(|error| search_diagnostic(error.as_ref(), fallback))?;
-            session(active, scope)?
+            active
+                .session(scope)?
                 .search_batch(scope, &roots, &queries, &options)
                 .and_then(|results| Ok(serde_json::json!({ "results": json(results)? })))
         }
@@ -712,33 +776,25 @@ fn run(
             };
             index_input::check_update(location, &request)
                 .map_err(|error| search_diagnostic(error.as_ref(), fallback))?;
-            let active = session(active, scope)?;
+            let (model, identity) = active.index(scope)?;
             scope
                 .ensure_current()
                 .map_err(Into::into)
                 .and_then(|()| {
-                    index_input::update(
-                        location,
-                        active.model(),
-                        active.identity(),
-                        &request,
-                        timestamp::now_ms(),
-                    )
+                    index_input::update(location, model, identity, &request, timestamp::now_ms())
                 })
                 .and_then(json)
         }
         Work::Status => health::status(location).and_then(json),
         Work::Check(options) => health::status(location).and_then(|status| {
-            let model = match (&status.model, session(active, scope)) {
-                (None, _) => health::ModelCheck::Skipped("no stored model to compare"),
-                (Some(stored), Ok(active)) => match active.identity().require_stored(stored) {
-                    Ok(()) => health::ModelCheck::Matched,
-                    Err(error) => health::ModelCheck::Mismatched(search_diagnostic(
-                        error.as_ref(),
-                        "the loaded model differs from the index",
-                    )),
-                },
-                (Some(_), Err(error)) => health::ModelCheck::Unavailable(error),
+            let model = match &status.model {
+                None => health::ModelCheck::Skipped("no stored model to compare"),
+                Some(stored) => {
+                    let split = scope.models().is_split();
+                    match active.compare(scope, stored, split) {
+                        Ok(check) | Err(check) => check,
+                    }
+                }
             };
             json(health::evaluate(
                 &status,
@@ -898,7 +954,7 @@ pub(crate) fn serve(scope: SearchScope) -> Result<(), Box<dyn Error>> {
     thread::Builder::new()
         .name("cidx-worker".into())
         .spawn(move || {
-            let mut active = None;
+            let mut active = Models::default();
             while let Some(Job { work, reply }) = jobs.blocking_recv() {
                 if reply.is_closed() {
                     continue;

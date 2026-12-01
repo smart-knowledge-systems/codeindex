@@ -12,11 +12,10 @@ use serde::Serialize;
 #[cfg(feature = "inference")]
 use serde_json::json;
 
+use crate::model_settings::{ConfiguredModel, ModelFlags, ModelSettings};
 use crate::{StoreArgs, location, models, storage, walker, write_report};
 #[cfg(feature = "inference")]
-use crate::{index_input, write_text};
-#[cfg(feature = "inference")]
-use gemlet::FullEmbedder;
+use crate::{index_input, model::Embedder, model_settings::ModelRef, write_text};
 use gemlet::FullTokenizer;
 
 pub(crate) const AGENT_GUIDE: &str = include_str!("../llm.txt");
@@ -31,6 +30,8 @@ struct LocalArgs {
     /// Select a model directory instead of discovering one.
     #[arg(long)]
     model_dir: Option<PathBuf>,
+    #[command(flatten)]
+    models: ModelFlags,
 }
 
 #[cfg(feature = "inference")]
@@ -51,6 +52,7 @@ impl LocalArgs {
         if let Some(model) = &self.model_dir {
             args.extend(["--model-dir".to_owned(), absolute_arg(model)?]);
         }
+        args.extend(ModelSettings::resolve(&self.models)?.launch_args());
         Ok(args)
     }
 }
@@ -118,7 +120,10 @@ struct ConfigReport {
     database_url_present: Setting<bool>,
     default_sqlite_path: Setting<String>,
     model_dir: Setting<Option<String>>,
-    model_id: Setting<String>,
+    /// The preset the index and query models match, or `custom`.
+    model_level: &'static str,
+    index_model: ConfiguredModel,
+    query_model: ConfiguredModel,
     model_base_url: Setting<String>,
     schema_version: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -127,6 +132,7 @@ struct ConfigReport {
 
 impl Config {
     pub(crate) fn run(self) -> Result<(), Box<dyn Error>> {
+        let models = ModelSettings::resolve(&self.local.models)?;
         let root = walker::ScanRoot::open(&self.local.path)?;
         let key = root
             .path()
@@ -203,10 +209,9 @@ impl Config {
                 "default",
             ),
             model_dir,
-            model_id: Setting::new(
-                format!("{}/{}", models::DEFAULT_NAME, models::DEFAULT_VERSION),
-                "default",
-            ),
+            model_level: models.level,
+            index_model: ConfiguredModel::new(models.index_model),
+            query_model: ConfiguredModel::new(models.query_model),
             model_base_url,
             schema_version,
             schema_error,
@@ -269,7 +274,8 @@ pub(crate) struct Setup {
     /// Install a post-commit update hook after indexing.
     #[arg(long)]
     install_hook: bool,
-    /// Token budget per chunk. Reuse the recorded budget, or default to 2048 for a new index.
+    /// Token budget per chunk. Reuse the recorded budget, or default to the index model's limit
+    /// for a new index.
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=FullTokenizer::MAX_TOKENS as i64))]
     max_tokens: Option<u16>,
     /// Rebuild a snapshot that a different model wrote, replacing its stored model identity.
@@ -301,12 +307,16 @@ enum IndexStep {
 
 #[cfg(feature = "inference")]
 struct SetupPlan {
-    fetch_model: bool,
-    max_tokens: usize,
+    /// Configured models that setup fetches before indexing.
+    fetch: Vec<ModelRef>,
+    /// The recorded or requested chunk budget. `None` uses the index model's limit.
+    max_tokens: Option<usize>,
+    /// The budget the plan shows, from the installed manifest when the model is not loaded.
+    planned_tokens: usize,
     snapshot: Option<PlannedSnapshot>,
     /// `None` when the model that decides the step is fetched during setup.
     step: Option<IndexStep>,
-    model: Option<(FullEmbedder, storage::IndexIdentity)>,
+    model: Option<(Embedder, storage::IndexIdentity)>,
 }
 
 /// Chooses how to bring an existing snapshot up to date with the selected model. A model change
@@ -323,7 +333,7 @@ fn index_step(
         (true, false, _) => Ok(IndexStep::Rebuild(storage::ModelPolicy::RequireMatch)),
         (false, _, true) => Ok(IndexStep::Rebuild(storage::ModelPolicy::Replace)),
         (false, _, false) => Err(io::Error::other(format!(
-            "the index snapshot needs a rebuild because a different model wrote it, and setup loaded {}. Pass --replace-model to rebuild it with this model, or --model-dir to select the model that built it",
+            "the index snapshot needs a rebuild because a different model wrote it, and setup loaded {}. Pass --replace-model to rebuild it with this model, or --index-model or --model-dir to select the model that built it",
             identity.source
         ))),
     }
@@ -343,6 +353,7 @@ impl Setup {
                     &location,
                     &self.local.store,
                     self.local.model_dir.as_deref(),
+                    &ModelSettings::resolve(&self.local.models)?,
                 )?;
                 crate::hooks::require_replaceable_hook(&paths)?;
             }
@@ -366,11 +377,25 @@ impl Setup {
         let coverage = snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.coverage.as_ref());
+        let models = ModelSettings::resolve(&self.local.models)?;
+        let index = &models.index_model.value;
+        let installed_index = match &self.local.model_dir {
+            Some(_) => None,
+            None => models::CachedModel::open(index)?,
+        };
+        let limit = match &installed_index {
+            Some(cached) => crate::model::token_limit(&cached.metadata()?),
+            None => FullTokenizer::MAX_TOKENS,
+        };
         let requested = self.max_tokens.map(usize::from);
         let max_tokens = match coverage.and_then(|coverage| coverage.max_tokens) {
-            Some(stored) => index_input::require_token_budget(usize::try_from(stored)?, requested)?,
-            None => requested.unwrap_or(FullTokenizer::MAX_TOKENS),
+            Some(stored) => Some(index_input::require_token_budget(
+                usize::try_from(stored)?,
+                requested,
+            )?),
+            None => requested,
         };
+        let planned_tokens = max_tokens.unwrap_or(limit);
         let snapshot = snapshot.map(|snapshot| PlannedSnapshot {
             updatable: snapshot.lexical
                 && snapshot.vectors
@@ -381,27 +406,35 @@ impl Setup {
             identity: snapshot.identity,
             generation: snapshot.generation,
         });
-        let cached = self.local.model_dir.is_none() && models::CachedModel::find().is_some();
-        let fetch_model = match crate::describe_model(self.local.model_dir.clone()) {
-            Ok(_) => false,
-            Err(error) if self.local.model_dir.is_some() => {
-                return Err(io::Error::other(format!(
-                    "setup could not use the selected model: {error}"
-                ))
-                .into());
+        let fetch_index = if self.local.model_dir.is_none() && !index.is_default() {
+            installed_index.is_none()
+        } else {
+            match crate::describe_model(self.local.model_dir.clone()) {
+                Ok(_) => false,
+                Err(error) if self.local.model_dir.is_some() => {
+                    return Err(io::Error::other(format!(
+                        "setup could not use the selected model: {error}"
+                    ))
+                    .into());
+                }
+                Err(error) if installed_index.is_some() => {
+                    return Err(io::Error::other(format!(
+                        "setup could not use cached model {index}: {error}"
+                    ))
+                    .into());
+                }
+                Err(_) => true,
             }
-            Err(error) if cached => {
-                return Err(io::Error::other(format!(
-                    "setup could not use cached model {}/{}: {error}",
-                    models::DEFAULT_NAME,
-                    models::DEFAULT_VERSION
-                ))
-                .into());
-            }
-            Err(_) => true,
         };
+        let query = &models.query_model.value;
+        let fetch_query = models.is_split() && models::CachedModel::open(query)?.is_none();
+        let fetch = [(fetch_index, index), (fetch_query, query)]
+            .into_iter()
+            .filter(|(missing, _)| *missing)
+            .map(|(_, model)| model.clone())
+            .collect();
         // Only an existing snapshot needs the model's identity before any write.
-        let model = match (&snapshot, fetch_model) {
+        let model = match (&snapshot, fetch_index) {
             (Some(_), false) => Some(self.load_model()?),
             _ => None,
         };
@@ -413,8 +446,9 @@ impl Setup {
             (Some(_), None) => None,
         };
         Ok(SetupPlan {
-            fetch_model,
+            fetch,
             max_tokens,
+            planned_tokens,
             snapshot,
             step,
             model,
@@ -422,9 +456,10 @@ impl Setup {
     }
 
     #[cfg(feature = "inference")]
-    fn load_model(&self) -> Result<(FullEmbedder, storage::IndexIdentity), Box<dyn Error>> {
+    fn load_model(&self) -> Result<(Embedder, storage::IndexIdentity), Box<dyn Error>> {
         let model_dir = self.local.model_dir.as_deref();
-        crate::model::load(model_dir).map_err(|error| {
+        let models = ModelSettings::resolve(&self.local.models)?;
+        crate::model::load_index(&models, model_dir).map_err(|error| {
             if model_dir.is_some() {
                 io::Error::other(format!("setup could not use the selected model: {error}")).into()
             } else {
@@ -442,13 +477,8 @@ impl Setup {
             storage::Target::Sqlite(db) => format!("SQLite at {}", db.display()),
         };
         let mut text = format!("Set up {}\n", location.root.path().display());
-        if plan.fetch_model {
-            let _ = writeln!(
-                text,
-                "  model fetch {}/{}",
-                models::DEFAULT_NAME,
-                models::DEFAULT_VERSION
-            );
+        for model in &plan.fetch {
+            let _ = writeln!(text, "  model fetch {model}");
         }
         if let Some(model) = &self.local.model_dir {
             let _ = writeln!(text, "  model directory {}", model.display());
@@ -470,7 +500,11 @@ impl Setup {
                 "update if the fetched model wrote the snapshot, otherwise stop before indexing. Pass --replace-model to rebuild it instead"
             }
         };
-        let _ = writeln!(text, "  {action} ({} tokens per chunk)", plan.max_tokens);
+        let _ = writeln!(
+            text,
+            "  {action} ({} tokens per chunk)",
+            plan.planned_tokens
+        );
         if self.install_hook {
             text.push_str("  install-hook\n");
         }
@@ -479,14 +513,13 @@ impl Setup {
 
     #[cfg(feature = "inference")]
     fn apply(&self, location: &location::Location, plan: SetupPlan) -> Result<(), Box<dyn Error>> {
-        if plan.fetch_model {
-            models::Cache::from_env()?.fetch(
-                models::DEFAULT_NAME,
-                models::DEFAULT_VERSION,
-                None,
-                None,
-            )?;
-            write_text("Fetched the default model.\n")?;
+        for model in &plan.fetch {
+            models::Cache::from_env()?.fetch(&model.name, &model.version, None, None)?;
+            if model.is_default() {
+                write_text("Fetched the default model.\n")?;
+            } else {
+                write_text(&format!("Fetched model {model}.\n"))?;
+            }
         }
         let (model, identity) = match plan.model {
             Some(loaded) => loaded,
@@ -501,14 +534,8 @@ impl Setup {
             .snapshot
             .as_ref()
             .map_or(0, |snapshot| snapshot.generation);
-        self.index_and_install_hook(
-            location,
-            step,
-            generation,
-            plan.max_tokens,
-            &model,
-            &identity,
-        )
+        let max_tokens = index_input::index_budget(plan.max_tokens, model.max_tokens())?;
+        self.index_and_install_hook(location, step, generation, max_tokens, &model, &identity)
     }
 
     /// Initializes and writes the index, then installs the hook, so a failed write leaves no
@@ -529,8 +556,12 @@ impl Setup {
             location, step, generation, max_tokens, model, identity,
         )?)?;
         if self.install_hook {
-            let (paths, spec) =
-                crate::prepare_hook(location, &self.local.store, self.local.model_dir.as_deref())?;
+            let (paths, spec) = crate::prepare_hook(
+                location,
+                &self.local.store,
+                self.local.model_dir.as_deref(),
+                &ModelSettings::resolve(&self.local.models)?,
+            )?;
             crate::hooks::install(&paths, &spec, false)?;
             write_text("Post-commit hook is ready.\n")?;
         }

@@ -690,4 +690,47 @@ fn package_records_light_model_metadata_that_fetch_keeps_and_config_reports() {
     drop(server);
     let verify = model(&data, "verify");
     assert!(verify.status.success(), "{verify:?}");
+
+    let config = |flags: &[&str], env: &[(&str, &str)]| {
+        let mut command = cidx(&data);
+        for name in ["CIDX_MODEL_LEVEL", "CIDX_INDEX_MODEL", "CIDX_QUERY_MODEL"] {
+            command.env_remove(name);
+        }
+        let output = command
+            .args(["config", "--json"])
+            .arg(scratch.path())
+            .args(flags)
+            .envs(env.iter().copied())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        report(&output)
+    };
+    let hybrid = config(&[], &[("CIDX_MODEL_LEVEL", "hybrid")]);
+    assert_eq!(hybrid["model_level"], "hybrid");
+    assert_eq!(
+        hybrid["index_model"],
+        json!({"value": VERSION, "source": "CIDX_MODEL_LEVEL", "installed": false})
+    );
+    let query = &hybrid["query_model"];
+    assert_eq!(query["value"], "embeddinggemma-2-qqi/v64k-e8-l6-1");
+    assert_eq!(query["source"], "CIDX_MODEL_LEVEL");
+    assert_eq!(query["installed"], true);
+    assert_eq!(
+        Path::new(query["path"].as_str().unwrap()),
+        data.path().join("models/embeddinggemma-2-qqi/v64k-e8-l6-1")
+    );
+    for (field, value) in metadata.as_object().unwrap() {
+        assert_eq!(&query[field], value, "{query}");
+    }
+
+    let flagged = config(
+        &["--model-level", "full", "--query-model", "other/1"],
+        &[("CIDX_MODEL_LEVEL", "light")],
+    );
+    assert_eq!(flagged["model_level"], "custom");
+    assert_eq!(flagged["index_model"]["source"], "--model-level");
+    assert_eq!(flagged["query_model"]["value"], "other/1");
+    assert_eq!(flagged["query_model"]["source"], "--query-model");
+    assert_eq!(config(&[], &[])["index_model"]["source"], "default");
 }

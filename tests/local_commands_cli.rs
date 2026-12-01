@@ -197,7 +197,12 @@ fn config_reports_sources_and_reads_schema_without_creating_an_index() {
         report["model_dir"]["value"],
         root.join("model").to_str().unwrap()
     );
-    assert_eq!(report["model_id"]["value"], "embeddinggemma-2/1");
+    assert_eq!(report["model_level"], "full");
+    for model in ["index_model", "query_model"] {
+        assert_eq!(report[model]["value"], "embeddinggemma-2/1");
+        assert_eq!(report[model]["source"], "default");
+        assert_eq!(report[model]["installed"], false);
+    }
     assert_eq!(report["model_base_url"]["source"], "CIDX_MODEL_BASE_URL");
     assert_eq!(
         report["model_base_url"]["value"],

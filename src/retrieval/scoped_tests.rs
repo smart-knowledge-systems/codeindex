@@ -27,6 +27,7 @@ pub(super) fn model_identity() -> IndexIdentity {
         fingerprint: "scoped-search".into(),
         dimensions: 2,
         source: "synthetic tokenizer".into(),
+        pairing: None,
     }
 }
 

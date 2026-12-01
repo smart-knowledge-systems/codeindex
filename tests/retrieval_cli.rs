@@ -440,3 +440,137 @@ fn mcp_reports_a_failed_cache_verification_without_its_path() {
     assert!(child.0.wait().unwrap().success());
     reader.join().unwrap();
 }
+
+/// Flags, environment variables and the expected diagnostic.
+type Case<'a> = (&'a [&'a str], &'a [(&'a str, &'a str)], &'a str);
+
+const MODEL_VARS: [&str; 3] = ["CIDX_MODEL_LEVEL", "CIDX_INDEX_MODEL", "CIDX_QUERY_MODEL"];
+
+fn cidx_with_models(data: &std::path::Path, env: &[(&str, &str)]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cidx"));
+    command.env("CIDX_DATA_DIR", data);
+    for name in MODEL_VARS {
+        command.env_remove(name);
+    }
+    command.envs(env.iter().copied());
+    command
+}
+
+#[test]
+fn cli_and_mcp_resolve_the_same_query_model_from_flags_and_environment() {
+    let scratch = tempfile::tempdir().unwrap();
+    let repository = scratch.path().join("repo");
+    std::fs::create_dir(&repository).unwrap();
+    let data = scratch.path().join("data");
+    let light = "model embeddinggemma-2-qqi/v64k-e8-l6-1 is not installed";
+    let cases: [Case; 4] = [
+        (&["--model-level", "light"], &[], light),
+        (&[], &[("CIDX_MODEL_LEVEL", "hybrid")], light),
+        (
+            &["--query-model", "other/2"],
+            &[("CIDX_MODEL_LEVEL", "hybrid")],
+            "model other/2 is not installed",
+        ),
+        (
+            &[],
+            &[("CIDX_QUERY_MODEL", "other/3")],
+            "model other/3 is not installed",
+        ),
+    ];
+    for (flags, env, expected) in cases {
+        let cli = cidx_with_models(&data, env)
+            .args(["search", "parse source", "--path"])
+            .arg(&repository)
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(!cli.status.success());
+        let diagnostic = String::from_utf8(cli.stderr).unwrap();
+        assert!(
+            diagnostic.contains(expected),
+            "{flags:?} {env:?}: {diagnostic}"
+        );
+
+        let (mut child, output, reader) = initialize(
+            cidx_with_models(&data, env)
+                .args(["mcp", "--path"])
+                .arg(&repository)
+                .args(flags),
+        );
+        send(
+            &mut child,
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "search", "arguments": {"query": "parse source"}}
+            }),
+        );
+        let rejected = result(&output, 2);
+        assert_eq!(rejected["isError"], true);
+        let message = rejected["content"][0]["text"].as_str().unwrap();
+        assert!(message.contains(expected), "{flags:?} {env:?}: {message}");
+        assert!(!message.contains(data.to_str().unwrap()), "{message}");
+        drop(child.0.stdin.take());
+        assert!(child.0.wait().unwrap().success());
+        reader.join().unwrap();
+    }
+
+    for command in ["search", "mcp"] {
+        let invalid = cidx_with_models(&data, &[])
+            .args([command, "--model-level", "tiny"])
+            .output()
+            .unwrap();
+        assert!(!invalid.status.success());
+        let query: &[&str] = if command == "search" { &["q"] } else { &[] };
+        let invalid = cidx_with_models(&data, &[("CIDX_INDEX_MODEL", "no-version")])
+            .arg(command)
+            .args(query)
+            .arg("--path")
+            .arg(&repository)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!invalid.status.success());
+        assert!(
+            String::from_utf8_lossy(&invalid.stderr).contains("CIDX_INDEX_MODEL"),
+            "{invalid:?}"
+        );
+    }
+}
+
+#[test]
+fn mcp_config_pins_the_models_a_flag_or_variable_chose() {
+    let scratch = tempfile::tempdir().unwrap();
+    let repository = scratch.path().join("repo");
+    std::fs::create_dir(&repository).unwrap();
+    let data = scratch.path().join("data");
+    let args = |flags: &[&str], env: &[(&str, &str)]| {
+        let output = cidx_with_models(&data, env)
+            .arg("mcp-config")
+            .arg(&repository)
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let config: Value = serde_json::from_slice(&output.stdout).unwrap();
+        config["mcpServers"]["codeindex"]["args"].clone()
+    };
+    let root = repository.canonicalize().unwrap();
+    let root = root.to_str().unwrap();
+    assert_eq!(args(&[], &[]), json!(["mcp", "--path", root]));
+    assert_eq!(
+        args(&[], &[("CIDX_MODEL_LEVEL", "hybrid")]),
+        json!([
+            "mcp",
+            "--path",
+            root,
+            "--index-model",
+            "embeddinggemma-2/1",
+            "--query-model",
+            "embeddinggemma-2-qqi/v64k-e8-l6-1"
+        ])
+    );
+    assert_eq!(
+        args(&["--query-model", "other/1"], &[]),
+        json!(["mcp", "--path", root, "--query-model", "other/1"])
+    );
+}

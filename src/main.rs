@@ -15,6 +15,7 @@ mod location;
 mod mcp;
 #[cfg(feature = "inference")]
 mod model;
+mod model_settings;
 mod models;
 #[cfg(any(feature = "inference", test))]
 mod ranking;
@@ -36,6 +37,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use gemlet::FullTokenizer;
+use model_settings::{ModelFlags, ModelSettings};
 use serde::Serialize;
 
 #[derive(Parser)]
@@ -91,6 +93,8 @@ enum Command {
         replace_model: bool,
         #[command(flatten)]
         tokenizer: TokenizerOptions,
+        #[command(flatten)]
+        models: ModelFlags,
     },
     /// Re-embed changed files and remove deleted or newly excluded ones.
     Update {
@@ -110,6 +114,8 @@ enum Command {
         /// Choose a model directory instead of discovering one.
         #[arg(long)]
         model_dir: Option<PathBuf>,
+        #[command(flatten)]
+        models: ModelFlags,
         /// Token budget per chunk. Defaults to, and must equal, the value the index recorded.
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..=FullTokenizer::MAX_TOKENS as i64))]
         max_tokens: Option<u16>,
@@ -178,6 +184,8 @@ enum Command {
         /// Skip loading the model to compare it with the index.
         #[arg(long)]
         skip_model: bool,
+        #[command(flatten)]
+        models: ModelFlags,
         /// Print JSON instead of text.
         #[arg(long)]
         json: bool,
@@ -198,6 +206,8 @@ enum Command {
         /// Choose a model directory instead of discovering one.
         #[arg(long)]
         model_dir: Option<PathBuf>,
+        #[command(flatten)]
+        models: ModelFlags,
         /// Print JSON instead of text.
         #[arg(long)]
         json: bool,
@@ -237,6 +247,8 @@ enum Command {
         /// Model directory for the hook's updates.
         #[arg(long)]
         model_dir: Option<PathBuf>,
+        #[command(flatten)]
+        models: ModelFlags,
         /// Move a post-commit hook that cidx did not install aside and install anyway.
         #[arg(long)]
         force: bool,
@@ -800,6 +812,8 @@ struct SearchArgs {
     /// Choose a model directory instead of discovering one.
     #[arg(long)]
     model_dir: Option<PathBuf>,
+    #[command(flatten)]
+    models: ModelFlags,
 }
 
 #[cfg(feature = "inference")]
@@ -898,14 +912,17 @@ impl SearchFlags {
 }
 
 #[cfg(feature = "inference")]
-impl From<SearchArgs> for retrieval::SearchScope {
-    fn from(args: SearchArgs) -> Self {
-        Self {
+impl TryFrom<SearchArgs> for retrieval::SearchScope {
+    type Error = io::Error;
+
+    fn try_from(args: SearchArgs) -> io::Result<Self> {
+        Ok(Self {
+            models: ModelSettings::resolve(&args.models)?,
             path: args.path,
             db: args.db,
             postgres: args.postgres,
             model_dir: args.model_dir,
-        }
+        })
     }
 }
 
@@ -917,12 +934,18 @@ struct TokenizerOptions {
     /// Choose the tokenizer's model directory instead of discovering one.
     #[arg(long)]
     model_dir: Option<PathBuf>,
-    /// Token budget per chunk, including the document prompt.
-    #[arg(long, default_value_t = FullTokenizer::MAX_TOKENS as u16, value_parser = clap::value_parser!(u16).range(1..=FullTokenizer::MAX_TOKENS as i64))]
-    max_tokens: u16,
+    /// Token budget per chunk, including the document prompt. Defaults to the model's limit.
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=FullTokenizer::MAX_TOKENS as i64))]
+    max_tokens: Option<u16>,
 }
 
 impl TokenizerOptions {
+    /// The budget for commands that measure with the full model's tokenizer.
+    fn full_budget(&self) -> usize {
+        self.max_tokens
+            .map_or(FullTokenizer::MAX_TOKENS, usize::from)
+    }
+
     fn load(&self) -> Result<FullTokenizer, Box<dyn Error>> {
         if let Some(path) = &self.tokenizer {
             return Ok(FullTokenizer::from_file(path)?);
@@ -965,7 +988,7 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
                     format!("could not read {}: {err}", path.display()),
                 )
             })?;
-            let max_tokens = usize::from(tokenizer.max_tokens);
+            let max_tokens = tokenizer.full_budget();
             let tokenizer = tokenizer.load()?;
             let report = chunks::with_tokenizer(&path, &source, max_tokens, &tokenizer)?;
             let output = ChunkOutput {
@@ -994,14 +1017,16 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
             postgres,
             replace_model,
             tokenizer,
+            models,
         } => {
-            let max_tokens = usize::from(tokenizer.max_tokens);
             if dry_run {
+                let max_tokens = tokenizer.full_budget();
                 let tokenizer = tokenizer.load()?;
                 return write_report(&index_input::preview(&path, &tokenizer, max_tokens)?);
             }
+            let models = ModelSettings::resolve(&models)?;
             let path = repository_path(path, repo.as_deref(), db.as_deref(), postgres)?;
-            write_index(path, db, postgres, replace_model, tokenizer)
+            write_index(path, db, postgres, replace_model, tokenizer, &models)
         }
         #[cfg(feature = "inference")]
         Command::Update {
@@ -1011,8 +1036,10 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
             commit,
             store,
             model_dir,
+            models,
             max_tokens,
         } => {
+            let models = ModelSettings::resolve(&models)?;
             let path = repository_path(path, repo.as_deref(), store.db.as_deref(), store.postgres)?;
             let location = store.locate(&path)?;
             let request = index_input::UpdateRequest {
@@ -1020,7 +1047,7 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
                 commit,
                 max_tokens: max_tokens.map(usize::from),
             };
-            run_update(&location, model_dir.as_deref(), &request)
+            run_update(&location, &models, model_dir.as_deref(), &request)
         }
         #[cfg(not(feature = "inference"))]
         Command::Update { .. } => Err(embedding_unavailable()),
@@ -1080,14 +1107,16 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
             max_stale_files,
             model_dir,
             skip_model,
+            models,
             json,
         } => {
+            let models = ModelSettings::resolve(&models)?;
             let location = store.locate(&path)?;
             let status = health::status(&location)?;
             let model = if skip_model {
                 health::ModelCheck::Skipped("--skip-model was passed")
             } else {
-                model_check(&status, model_dir.as_deref())
+                model_check(&status, &models, model_dir.as_deref())
             };
             let options = health::CheckOptions { max_stale_files };
             let report = health::evaluate(&status, &model, &options, timestamp::now_ms());
@@ -1107,10 +1136,12 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
             path,
             store,
             model_dir,
+            models,
             json,
         } => {
+            let models = ModelSettings::resolve(&models)?;
             let location = store.locate(&path)?;
-            let report = health::doctor(&location, describe_model(model_dir));
+            let report = health::doctor(&location, describe_models(&models, model_dir));
             if json {
                 write_report(&report)?;
             } else {
@@ -1177,10 +1208,12 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
             path,
             store,
             model_dir,
+            models,
             force,
         } => {
+            let models = ModelSettings::resolve(&models)?;
             let location = store.locate(&path)?;
-            install_hook(&location, &store, model_dir.as_deref(), force)
+            install_hook(&location, &store, model_dir.as_deref(), &models, force)
         }
         Command::UninstallHook { path } => {
             let root = walker::ScanRoot::open(&path)?;
@@ -1221,7 +1254,7 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
             let options = options.into_options(timestamp::now_ms())?;
             let filter = options.validate()?;
             retrieval::validate_queries(&queries)?;
-            let scope = retrieval::SearchScope::from(scope).resolve()?;
+            let scope = retrieval::SearchScope::try_from(scope)?.resolve()?;
             let roots = scope.roots(&options)?;
             let session = retrieval::SearchSession::open(&scope)?;
             let results = session.search_batch(&scope, &roots, &queries, &options)?;
@@ -1246,7 +1279,7 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
             }
         }
         #[cfg(feature = "inference")]
-        Command::Mcp { scope } => mcp::serve(scope.into()),
+        Command::Mcp { scope } => mcp::serve(scope.try_into()?),
         #[cfg(feature = "inference")]
         Command::McpConfig(args) => args.run(),
         Command::Config(args) => args.run(),
@@ -1426,7 +1459,7 @@ fn run_search(
         )
         .into());
     }
-    let scope = retrieval::SearchScope::from(scope).resolve()?;
+    let scope = retrieval::SearchScope::try_from(scope)?.resolve()?;
     let roots = scope.roots(&options)?;
     let Some(query) = query else {
         let report = scope.changed(&roots, &options)?;
@@ -1530,6 +1563,7 @@ fn write_index(
     postgres: bool,
     replace_model: bool,
     tokenizer: TokenizerOptions,
+    models: &ModelSettings,
 ) -> Result<(), Box<dyn Error>> {
     if tokenizer.tokenizer.is_some() {
         return Err(io::Error::other(
@@ -1540,8 +1574,9 @@ fn write_index(
     let location = location::Location::open(&path, db.as_deref(), postgres)?;
     index_at(
         &location,
+        models,
         tokenizer.model_dir.as_deref(),
-        usize::from(tokenizer.max_tokens),
+        tokenizer.max_tokens.map(usize::from),
         replace_model,
     )
 }
@@ -1549,12 +1584,14 @@ fn write_index(
 #[cfg(feature = "inference")]
 fn index_at(
     location: &location::Location,
+    models: &ModelSettings,
     model_dir: Option<&Path>,
-    max_tokens: usize,
+    max_tokens: Option<usize>,
     replace_model: bool,
 ) -> Result<(), Box<dyn Error>> {
     let report = index_input::persist(
         location,
+        models,
         model_dir,
         max_tokens,
         if replace_model {
@@ -1571,9 +1608,10 @@ fn install_hook(
     location: &location::Location,
     store: &StoreArgs,
     model_dir: Option<&Path>,
+    models: &ModelSettings,
     force: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let (paths, spec) = prepare_hook(location, store, model_dir)?;
+    let (paths, spec) = prepare_hook(location, store, model_dir, models)?;
     write_report(&hooks::install(&paths, &spec, force)?)
 }
 
@@ -1581,8 +1619,9 @@ fn prepare_hook(
     location: &location::Location,
     store: &StoreArgs,
     model_dir: Option<&Path>,
+    models: &ModelSettings,
 ) -> Result<(hooks::HookPaths, hooks::HookSpec), Box<dyn Error>> {
-    let spec = hook_spec(location, store, model_dir)?;
+    let spec = hook_spec(location, store, model_dir, models)?;
     hooks::require_default_hooks(&location.root, &spec)?;
     Ok((hooks::locate(&location.root)?, spec))
 }
@@ -1590,11 +1629,12 @@ fn prepare_hook(
 #[cfg(feature = "inference")]
 fn run_update(
     location: &location::Location,
+    models: &ModelSettings,
     model_dir: Option<&Path>,
     request: &index_input::UpdateRequest,
 ) -> Result<(), Box<dyn Error>> {
     index_input::check_update(location, request)?;
-    let (model, identity) = model::load(model_dir)?;
+    let (model, identity) = model::load_index(models, model_dir)?;
     write_report(&index_input::update(
         location,
         &model,
@@ -1604,27 +1644,41 @@ fn run_update(
     )?)
 }
 
-/// Compares the model a search would load with the stored identity.
+/// Compares the configured index model, and a separate query model, with the stored identity.
 #[cfg(feature = "inference")]
-fn model_check(status: &health::StatusReport, model_dir: Option<&Path>) -> health::ModelCheck {
+fn model_check(
+    status: &health::StatusReport,
+    models: &ModelSettings,
+    model_dir: Option<&Path>,
+) -> health::ModelCheck {
     let Some(stored) = &status.model else {
         return health::ModelCheck::Skipped("no stored model to compare");
     };
-    match model::load(model_dir) {
-        Ok((_, identity)) => match identity.require_stored(stored) {
-            Ok(()) => health::ModelCheck::Matched,
-            Err(error) => {
-                health::ModelCheck::Mismatched(format!("{error}{}", hint(error.as_ref())))
-            }
-        },
-        Err(error) => {
-            health::ModelCheck::Unavailable(format!("could not load the embedding model: {error}"))
-        }
-    }
+    let unavailable =
+        |error| health::ModelCheck::Unavailable(format!("could not load the {error}"));
+    let index = match model::load_index(models, model_dir) {
+        Ok((_, identity)) => identity,
+        Err(error) => return unavailable(format!("embedding model: {error}")),
+    };
+    let query = match models
+        .is_split()
+        .then(|| model::load_query(models, model_dir))
+        .transpose()
+    {
+        Ok(query) => query.map(|(_, identity)| identity),
+        Err(error) => return unavailable(format!("query model: {error}")),
+    };
+    health::ModelCheck::compare(stored, &index, query.as_ref(), |error| {
+        format!("{error}{}", hint(error))
+    })
 }
 
 #[cfg(not(feature = "inference"))]
-fn model_check(_: &health::StatusReport, _: Option<&Path>) -> health::ModelCheck {
+fn model_check(
+    _: &health::StatusReport,
+    _: &ModelSettings,
+    _: Option<&Path>,
+) -> health::ModelCheck {
     health::ModelCheck::Skipped("this build cannot load embedding models")
 }
 
@@ -1633,17 +1687,52 @@ fn embedding_unavailable() -> Box<dyn Error> {
     io::Error::other("writing embeddings requires a build with --features mlx or inference").into()
 }
 
-/// Finds the tokenizer the model commands would use, without loading inference weights.
+/// Finds the tokenizer of the default or explicit full model, without loading inference weights.
 fn describe_model(model_dir: Option<PathBuf>) -> Result<String, String> {
     let options = TokenizerOptions {
         tokenizer: None,
         model_dir,
-        max_tokens: FullTokenizer::MAX_TOKENS as u16,
+        max_tokens: None,
     };
     options
         .load()
         .map(|tokenizer| format!("found a model with tokenizer {}", tokenizer.fingerprint()))
         .map_err(|error| format!("{error}. Run cidx model fetch or pass --model-dir"))
+}
+
+/// Finds the configured index model, and a separate query model, without loading weights.
+fn describe_models(models: &ModelSettings, model_dir: Option<PathBuf>) -> Result<String, String> {
+    let index = &models.index_model.value;
+    let found = if model_dir.is_some() || index.is_default() {
+        describe_model(model_dir)?
+    } else {
+        installed(index)?
+    };
+    if !models.is_split() {
+        return Ok(found);
+    }
+    let query = installed(&models.query_model.value)?;
+    Ok(format!("{found}; {query}"))
+}
+
+/// Confirms that a configured model package is cached, from its verified marker.
+fn installed(model: &model_settings::ModelRef) -> Result<String, String> {
+    match models::CachedModel::open(model) {
+        Ok(Some(cached)) => cached
+            .metadata()
+            .map(|metadata| {
+                format!(
+                    "found {} model {model}",
+                    match metadata.backend.unwrap_or_default() {
+                        models::ModelBackend::Full => "full",
+                        models::ModelBackend::Qqi => "QQI",
+                    }
+                )
+            })
+            .map_err(|error| error.to_string()),
+        Ok(None) => Err(models::NotInstalled(model.clone()).to_string()),
+        Err(error) => Err(format!("could not read the cidx model cache: {error}")),
+    }
 }
 
 /// What a post-commit hook runs for this location. A default SQLite index stays unnamed so each
@@ -1652,6 +1741,7 @@ fn hook_spec(
     location: &location::Location,
     store: &StoreArgs,
     model_dir: Option<&Path>,
+    models: &ModelSettings,
 ) -> Result<hooks::HookSpec, Box<dyn Error>> {
     let utf8 = |path: &Path| {
         path.to_str()
@@ -1667,6 +1757,7 @@ fn hook_spec(
     if let Some(model_dir) = model_dir {
         options.extend(["--model-dir".to_owned(), utf8(&model_dir.canonicalize()?)?]);
     }
+    options.extend(models.index_args());
     Ok(hooks::HookSpec {
         cidx: utf8(&std::env::current_exe()?.canonicalize()?)?,
         subdirectory: hooks::worktree_subdirectory(&location.root)?,
@@ -1771,6 +1862,7 @@ fn write_index(
     _: bool,
     _: bool,
     _: TokenizerOptions,
+    _: &ModelSettings,
 ) -> Result<(), Box<dyn Error>> {
     Err(embedding_unavailable())
 }
@@ -1795,8 +1887,11 @@ fn hint(err: &(dyn Error + 'static)) -> &'static str {
         return hint(source);
     }
     match err.downcast_ref() {
-        Some(retrieval::SearchFailure::ModelMismatch(_)) => {
-            ". Pass --model-dir to choose the model that built the index, or run cidx index --replace-model to rebuild the index with this model"
+        Some(retrieval::SearchFailure::ModelMismatch { .. }) => {
+            ". Pass --index-model or --model-dir to choose the model that built the index, or run cidx index --replace-model to rebuild the index with this model"
+        }
+        Some(retrieval::SearchFailure::QueryModelIncompatible { .. }) => {
+            ". Choose a query model that declares the index model with --query-model or --model-level, or rebuild the index with the configured index model and cidx index --replace-model"
         }
         _ => "",
     }

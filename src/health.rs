@@ -472,6 +472,26 @@ pub(crate) enum ModelCheck {
     Skipped(&'static str),
 }
 
+#[cfg(feature = "inference")]
+impl ModelCheck {
+    /// Requires the index model to match the stored identity, and a separate query model to be
+    /// one that can search it.
+    pub(crate) fn compare(
+        stored: &StoredIdentity,
+        index: &storage::IndexIdentity,
+        query: Option<&storage::IndexIdentity>,
+        describe: impl Fn(&(dyn Error + 'static)) -> String,
+    ) -> Self {
+        let result = index
+            .require_stored(stored)
+            .and_then(|()| query.map_or(Ok(()), |query| query.require_query_stored(stored)));
+        match result {
+            Ok(()) => Self::Matched,
+            Err(error) => Self::Mismatched(describe(error.as_ref())),
+        }
+    }
+}
+
 pub(crate) struct CheckOptions {
     /// Differing working-tree files tolerated before the freshness policy fails. Without a
     /// limit, freshness only warns, since uncommitted edits are normal between updates.
