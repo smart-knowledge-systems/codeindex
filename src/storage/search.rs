@@ -533,6 +533,15 @@ pub(crate) fn read_sqlite<T>(
             )
             .optional()?
             .ok_or(SearchFailure::MissingSnapshot)?;
+    if version >= 7
+        && !transaction.query_row(
+            "SELECT vectors FROM repositories WHERE root = ?1",
+            [root],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Err(SearchFailure::VectorsRedacted.into());
+    }
     require_snapshot(identity, (&backend, &fingerprint, width), lexical)?;
     let mut reader = SqliteReader {
         transaction,
@@ -1413,12 +1422,42 @@ mod tests {
             failure(search("a", &SearchOptions::default())),
             SearchFailure::ReindexRequired
         ));
-        crate::storage::shared_checks::check_keyword_snapshot_upgrade(
-            crate::storage::Target::Postgres(&connection),
-            || {
+        let target = crate::storage::Target::Postgres(&connection);
+        crate::storage::shared_checks::check_keyword_snapshot_upgrade(target, || {
+            use crate::storage::{
+                POSTGRES_FILE_STATE_MIGRATION, POSTGRES_GRAPH_MIGRATION,
+                POSTGRES_SUMMARIES_MIGRATION,
+                shared_checks::{check_registry_upgrade, registry_upgrade_fixture},
+            };
+            let mut db = super::super::connect_postgres(&connection).unwrap();
+            db.batch_execute(
+                &[
+                    POSTGRES_FILE_STATE_MIGRATION,
+                    POSTGRES_GRAPH_MIGRATION,
+                    POSTGRES_SUMMARIES_MIGRATION,
+                ]
+                .concat(),
+            )
+            .unwrap();
+            db.batch_execute(&registry_upgrade_fixture(
+                "cidx_rust.",
+                "'[1,0]'::public.vector",
+            ))
+            .unwrap();
+            check_registry_upgrade(target, || {
                 init_postgres(&connection).unwrap();
-            },
-        );
+            });
+            let has_vectors_column: bool = db
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM information_schema.columns
+                 WHERE table_schema = 'cidx_rust' AND table_name = 'repositories'
+                   AND column_name = 'vectors')",
+                    &[],
+                )
+                .unwrap()
+                .get(0);
+            assert!(!has_vectors_column);
+        });
         assert!(matches!(
             failure(search("a", &SearchOptions::default())),
             SearchFailure::ReindexRequired
@@ -1561,6 +1600,7 @@ mod tests {
         );
         crate::storage::shared_checks::check_graph_writes(target);
         crate::storage::shared_checks::check_summary_writes(target);
+        crate::storage::registry::tests::check_registry(target);
         crate::storage::shared_checks::check_prune(target, || {
             let mut client = super::super::connect_postgres(&connection).unwrap();
             client

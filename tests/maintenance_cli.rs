@@ -219,7 +219,7 @@ fn reports_status_and_fails_checks_until_the_index_is_current() {
 
     let health = json(&fixture.run("health", &[]));
     assert_eq!(health["connection_ok"], true);
-    assert_eq!(health["schema_version"], 6);
+    assert_eq!(health["schema_version"], 7);
     assert_eq!(health["files"], 2);
 
     // A partial snapshot fails coverage even when the working tree matches it.
@@ -241,6 +241,208 @@ fn reports_status_and_fails_checks_until_the_index_is_current() {
 }
 
 #[test]
+fn registers_a_shared_index_exports_one_snapshot_and_requires_force_to_purge() {
+    let fixture = Fixture::new();
+    let root = fixture.repository.to_str().unwrap();
+    let db = fixture.db.to_str().unwrap();
+    let run = |args: &[&str]| {
+        let mut command = vec!["repo", "--db", db];
+        command.extend_from_slice(args);
+        cidx(&command)
+    };
+    let nested = fixture.repository.join("src");
+    std::fs::create_dir(&nested).unwrap();
+    let rejected = run(&["add", nested.to_str().unwrap(), "--name", "nested"]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("worktree top level"));
+    let entry = json(&run(&["add", root, "--name", "fixture"]));
+    assert_eq!(entry["name"], "fixture");
+    assert_eq!(entry["root"], root);
+    assert_eq!(json(&run(&["status", "fixture"]))["indexed"], false);
+
+    fixture.store(
+        &[("a.rs", "fn a() {}\n"), ("b.md", "# private marker\n")],
+        "rules",
+    );
+    let status = json(&run(&["status", "fixture"]));
+    assert_eq!(status["indexed_files"], 2);
+    assert_eq!(
+        status["revision"],
+        git(&fixture.repository, &["rev-parse", "HEAD"])
+    );
+    assert_eq!(
+        json(&cidx(&[
+            "status", "--repo", "fixture", "--db", db, "--json"
+        ]))["repo"],
+        "fixture"
+    );
+
+    let manifest = json(&fixture.run("manifest", &[]));
+    assert_eq!(
+        manifest["indexed"]["files"]["paths"],
+        serde_json::json!(["a.rs", "b.md"])
+    );
+
+    let destination = fixture._scratch.path().join("portable.db");
+    let out = destination.to_str().unwrap();
+    let export = || {
+        fixture.run(
+            "export",
+            &["--out", out, "--exclude", "*.md", "--redact-commits"],
+        )
+    };
+    assert_eq!(json(&export())["files"], 1);
+    assert!(!export().status.success());
+    let portable = rusqlite::Connection::open(&destination).unwrap();
+    let row: (String, i64) = portable
+        .query_row("SELECT key, length(embedding) FROM embeddings", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(row, ("a.rs".to_owned(), 0));
+    let revision: Option<String> = portable
+        .query_row("SELECT revision FROM files", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(revision, None);
+    let second_export = fixture._scratch.path().join("second-export.db");
+    let refused = cidx(&[
+        "export",
+        root,
+        "--db",
+        out,
+        "--out",
+        second_export.to_str().unwrap(),
+        "--include-embeddings",
+    ]);
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("source snapshot has redacted embeddings"),
+        "{stderr}"
+    );
+    assert!(!second_export.exists());
+
+    assert!(!run(&["purge", "fixture"]).status.success());
+    assert!(run(&["remove", "fixture"]).status.success());
+    assert_eq!(json(&run(&["list"])), serde_json::json!([]));
+    assert!(!run(&["purge", "fixture", "--force"]).status.success());
+    assert_eq!(json(&fixture.run("health", &[]))["files"], 2);
+    assert!(run(&["add", root, "--name", "fixture"]).status.success());
+    assert!(run(&["purge", "fixture", "--force"]).status.success());
+    assert_eq!(
+        json(&fixture.run("status", &["--json"]))["state"],
+        "not_indexed"
+    );
+}
+
+#[cfg(feature = "inference")]
+#[test]
+fn changed_search_merges_registered_roots_with_a_global_result_limit() {
+    let fixture = Fixture::new();
+    let other = Fixture::new();
+    fixture.store(&[("a.rs", "fn a() {}\n")], "rules");
+    let db = fixture.db.to_str().unwrap();
+    let project = fixture.repository.to_str().unwrap();
+    let remote = other.repository.to_str().unwrap();
+    for (path, name) in [(project, "first"), (remote, "second")] {
+        assert!(
+            cidx(&["repo", "add", path, "--db", db, "--name", name])
+                .status
+                .success()
+        );
+    }
+    let conn = rusqlite::Connection::open(&fixture.db).unwrap();
+    conn.execute(
+        "INSERT INTO repositories (root, backend, fingerprint, dimensions, rules_sha256)
+         VALUES (?1, 'fixture', 'one', 2, 'rules')",
+        [remote],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO files (root, path, sha256, chunks, indexed_at)
+         VALUES (?1, 'a.rs', 'file', 1, 2000)",
+        [remote],
+    )
+    .unwrap();
+    conn.execute("UPDATE repositories SET summaries = 1", [])
+        .unwrap();
+    for (root, summary) in [(project, "Project summary."), (remote, "Remote summary.")] {
+        conn.execute(
+            "INSERT INTO directories (root, path, summary) VALUES (?1, '.', ?2)",
+            [root, summary],
+        )
+        .unwrap();
+    }
+    let changed = |scope, limit| {
+        cidx(&[
+            "search-changed",
+            "--path",
+            project,
+            "--db",
+            db,
+            "--scope",
+            scope,
+            "--changed-since",
+            "1970-01-01",
+            "--limit",
+            limit,
+            "--include-summary",
+        ])
+    };
+    let limited = json(&changed("all", "1"));
+    assert_eq!(limited["files"][0]["repo"], "second", "{limited}");
+    assert_eq!(limited["files"][0]["in_project"], false);
+    assert_eq!(limited["truncated"], true);
+    assert_eq!(
+        limited["summaries"],
+        serde_json::json!({"second:.": "Remote summary."})
+    );
+    let all = json(&changed("all", "10"));
+    assert_eq!(all["files"].as_array().unwrap().len(), 2);
+    assert_eq!(all["files"][1]["in_project"], true);
+    assert_eq!(
+        all["summaries"],
+        serde_json::json!({
+            "first:.": "Project summary.",
+            "second:.": "Remote summary."
+        })
+    );
+    let named = json(&changed("first", "10"));
+    assert_eq!(named["files"][0]["repo"], "first", "{named}");
+    assert_eq!(named["files"][0]["in_project"], true);
+    conn.execute(
+        "UPDATE repositories SET fingerprint = 'mixed' WHERE root = ?1",
+        [remote],
+    )
+    .unwrap();
+    let refused = changed("first,second", "10");
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("repository 'second' uses a different embedding model"),
+        "{stderr}"
+    );
+    conn.execute("DELETE FROM repository_registry WHERE name = 'first'", [])
+        .unwrap();
+    conn.execute(
+        "UPDATE repository_registry SET name = 'REPO' WHERE name = 'second'",
+        [],
+    )
+    .unwrap();
+    let all = json(&changed("all", "10"));
+    assert!(
+        all["scope_note"]
+            .as_str()
+            .unwrap()
+            .contains("skips the current project")
+    );
+    assert_eq!(all["files"][0]["repo"], "REPO");
+    let project = json(&changed("project", "10"));
+    assert_eq!(project["files"][0]["repo"], "project");
+    assert!(project.get("scope_note").is_none());
+}
+
+#[test]
 fn prunes_only_the_selected_root_unless_all_roots_are_named() {
     let fixture = Fixture::new();
     fixture.store(&[("a.rs", "fn a() {}\n")], "rules");
@@ -259,8 +461,20 @@ fn prunes_only_the_selected_root_unless_all_roots_are_named() {
     }
     let own = json(&fixture.run("prune", &["--dry-run", "--json"]));
     assert_eq!(own["roots"], serde_json::json!([]), "{own}");
+    let omitted = json(&fixture.run("prune", &["--all-roots", "--json"]));
+    assert_eq!(omitted["skipped_unregistered"], 3);
+    let omitted = fixture.run("prune", &["--all-roots"]);
+    assert!(String::from_utf8_lossy(&omitted.stdout).contains("--include-unregistered"));
 
-    let planned = json(&fixture.run("prune", &["--all-roots", "--dry-run", "--json"]));
+    let planned = json(&fixture.run(
+        "prune",
+        &[
+            "--all-roots",
+            "--include-unregistered",
+            "--dry-run",
+            "--json",
+        ],
+    ));
     assert_eq!(planned["dry_run"], true);
     assert_eq!(planned["roots"], serde_json::json!([gone]));
     assert_eq!(planned["unreachable"], serde_json::json!([unmounted]));
@@ -268,7 +482,18 @@ fn prunes_only_the_selected_root_unless_all_roots_are_named() {
     let db = fixture.db.to_str().unwrap();
     let named = json(&cidx(&["prune", gone, "--db", db, "--json"]));
     assert_eq!(named["roots"], serde_json::json!([gone]), "{named}");
-    let clean = fixture.run("prune", &["--all-roots"]);
+    let rejected = fixture.run("prune", &["--all-roots", "--include-unregistered"]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("requires --force"));
+    let clean = fixture.run(
+        "prune",
+        &[
+            "--all-roots",
+            "--include-unregistered",
+            "--include-other-hosts",
+            "--force",
+        ],
+    );
     let text = String::from_utf8_lossy(&clean.stdout);
     assert!(text.starts_with("Nothing to prune.\n"), "{text}");
     assert!(text.contains(unmounted), "{text}");
@@ -282,6 +507,161 @@ fn prunes_only_the_selected_root_unless_all_roots_are_named() {
     let refused = cidx(&["prune", ".", "--db", missing_index.to_str().unwrap()]);
     assert!(!refused.status.success());
     assert!(!missing_index.exists());
+}
+
+#[test]
+fn prune_requires_force_to_delete_another_hosts_snapshot() {
+    let fixture = Fixture::new();
+    fixture.store(&[("a.rs", "fn a() {}\n")], "rules");
+    let gone = fixture.repository.with_file_name("remote");
+    let gone = gone.to_str().unwrap();
+    let db = rusqlite::Connection::open(&fixture.db).unwrap();
+    db.execute(
+        "INSERT INTO repositories (root, backend, fingerprint, dimensions)
+         VALUES (?1, 'fixture', 'one', 2)",
+        [gone],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO repository_registry (name, root, host, added_at)
+         VALUES ('remote', ?1, 'other-host', 1)",
+        [gone],
+    )
+    .unwrap();
+    let db_path = fixture.db.to_str().unwrap();
+    let skipped = cidx(&["prune", gone, "--db", db_path]);
+    assert!(skipped.status.success());
+    assert!(String::from_utf8_lossy(&skipped.stdout).contains("owned by host other-host"));
+    let skipped = json(&cidx(&["prune", gone, "--db", db_path, "--json"]));
+    assert_eq!(skipped["skipped_other_host"], "other-host");
+    assert_eq!(skipped["roots"], serde_json::json!([]));
+
+    let skipped = json(&fixture.run("prune", &["--all-roots", "--json"]));
+    assert_eq!(skipped["skipped_other_hosts"], 1);
+    let skipped = fixture.run("prune", &["--all-roots"]);
+    assert!(
+        String::from_utf8_lossy(&skipped.stdout).contains("Skipped 1 root owned by another host")
+    );
+
+    let root = fixture.repository.to_str().unwrap();
+    let add = cidx(&["repo", "add", root, "--db", db_path, "--name", "local"]);
+    assert!(
+        add.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    let local_gone = fixture.repository.with_file_name("local");
+    let local_gone = local_gone.to_str().unwrap();
+    db.execute(
+        "INSERT INTO repositories (root, backend, fingerprint, dimensions)
+         VALUES (?1, 'fixture', 'one', 2)",
+        [local_gone],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE repository_registry SET root = ?1 WHERE name = 'local'",
+        [local_gone],
+    )
+    .unwrap();
+
+    let prune = |extra: &[&str]| {
+        let mut args = vec!["--all-roots", "--include-other-hosts", "--json"];
+        args.extend_from_slice(extra);
+        fixture.run("prune", &args)
+    };
+    let rejected = prune(&[]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("requires --force"));
+    assert_eq!(
+        json(&prune(&["--dry-run"]))["roots"],
+        serde_json::json!([local_gone, gone])
+    );
+    assert_eq!(
+        json(&prune(&["--force"]))["roots"],
+        serde_json::json!([local_gone, gone])
+    );
+    assert_eq!(json(&prune(&["--dry-run"]))["roots"], serde_json::json!([]));
+    let remaining: String = db
+        .query_row("SELECT root FROM repository_registry", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(remaining, local_gone);
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM repository_registry", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn remove_and_purge_require_matching_host_scope() {
+    for (subcommand, flags, keeps_snapshot) in [
+        ("remove", &[][..], true),
+        ("purge", &["--force"][..], false),
+    ] {
+        let fixture = Fixture::new();
+        fixture.store(&[("a.rs", "fn a() {}\n")], "rules");
+        let db_path = fixture.db.to_str().unwrap();
+        let root = fixture.repository.to_str().unwrap();
+        let add = cidx(&["repo", "add", root, "--db", db_path, "--name", "fixture"]);
+        assert!(
+            add.status.success(),
+            "{}",
+            String::from_utf8_lossy(&add.stderr)
+        );
+
+        let mut args = vec!["repo", subcommand, "fixture", "--db", db_path];
+        args.extend_from_slice(flags);
+        let with_other_host = [&args[..], &["--other-host"]].concat();
+        let rejected = cidx(&with_other_host);
+        assert!(!rejected.status.success(), "{subcommand}");
+        let diagnostic = String::from_utf8_lossy(&rejected.stderr);
+        assert!(
+            diagnostic.contains(&format!("repo {subcommand} fixture")),
+            "{diagnostic}"
+        );
+
+        let db = rusqlite::Connection::open(&fixture.db).unwrap();
+        db.execute(
+            "UPDATE repository_registry SET host = 'abcdef1234567890' WHERE name = 'fixture'",
+            [],
+        )
+        .unwrap();
+        let rejected = cidx(&args);
+        assert!(!rejected.status.success(), "{subcommand}");
+        let diagnostic = String::from_utf8_lossy(&rejected.stderr);
+        assert!(
+            diagnostic.contains("host abcdef123456") && diagnostic.contains("--other-host"),
+            "{diagnostic}"
+        );
+
+        let removed = cidx(&with_other_host);
+        assert!(
+            removed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&removed.stderr)
+        );
+        assert_eq!(
+            json(&removed),
+            serde_json::json!({"name": "fixture", "root": root, "host_prefix": "abcdef123456"})
+        );
+        assert!(
+            !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM repository_registry)",
+                [],
+                |row| row.get::<_, bool>(0)
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            db.query_row("SELECT EXISTS(SELECT 1 FROM repositories)", [], |row| row
+                .get::<_, bool>(
+                0
+            ))
+            .unwrap(),
+            keeps_snapshot
+        );
+    }
 }
 
 fn hook_check(fixture: &Fixture) -> Value {

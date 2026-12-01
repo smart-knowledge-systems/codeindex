@@ -74,6 +74,8 @@ struct OptionParameters {
     /// "3m", or an ISO 8601 date or UTC time.
     #[serde(alias = "changedSince")]
     changed_since: Option<String>,
+    /// Search "project", "all", or repository names as an array or comma-separated string.
+    scope: Option<ListParameter>,
     /// Keys no field claims. serde cannot deny unknown fields through `flatten`, so the tools
     /// reject these themselves.
     #[serde(flatten)]
@@ -92,13 +94,14 @@ impl OptionParameters {
 
 impl OptionParameters {
     /// Validates the options shared by every search tool, resolving relative times from `now`.
-    fn into_options(self, now: i64) -> Result<SearchOptions, SearchFailure> {
+    fn into_options(self, now: i64) -> Result<SearchOptions, Box<dyn Error>> {
         self.reject_unknown()?;
         let changed_since = self
             .changed_since
             .map(|since| timestamp::parse_since(&since, now))
             .transpose()
             .map_err(SearchFailure::InvalidQuery)?;
+        let scope = self.scope.map(Vec::from).map(|names| names.join(","));
         let options = SearchOptions {
             limit: self.limit.unwrap_or(DEFAULT_LIMIT),
             min_score: self.min_score.unwrap_or(DEFAULT_MIN_SCORE),
@@ -108,6 +111,7 @@ impl OptionParameters {
             explain: self.explain.unwrap_or_default(),
             include_summary: self.include_summary.unwrap_or_default(),
             changed_since,
+            scope: crate::retrieval_scope::Scope::parse(scope.as_deref())?,
         };
         options.validate()?;
         Ok(options)
@@ -157,6 +161,17 @@ struct CheckParameters {
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct NoParameters {}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CrossRepoParameters {
+    /// Only include outgoing edges from the project or a locally registered root.
+    /// Relative paths start at the project. An empty path selects the project.
+    #[serde(rename = "repoPath", alias = "repo_path")]
+    repo_path: Option<String>,
+    /// Maximum edges to show, from 1 to 500.
+    limit: Option<usize>,
+}
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -255,6 +270,8 @@ enum Work {
     Check(health::CheckOptions),
     Health,
     Graph(GraphWork),
+    CrossRepo(Option<String>, usize),
+    ListRepositories,
     Intent(usize),
     /// Compares the repository-relative AGENTS.md with the summaries at a threshold.
     Drift(String, f64),
@@ -515,6 +532,30 @@ impl Server {
     }
 
     #[tool(
+        name = "getCrossRepoEdges",
+        description = "Summarize name-only import, call and inheritance edges between registered repositories. Returns a bounded edge list with total and truncated.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn get_cross_repo_edges(
+        &self,
+        Parameters(args): Parameters<CrossRepoParameters>,
+    ) -> CallToolResult {
+        match list_limit(args.limit) {
+            Ok(limit) => self.submit(Work::CrossRepo(args.repo_path, limit)).await,
+            Err(error) => tool_error(error.to_string()),
+        }
+    }
+
+    #[tool(
+        name = "listRepositories",
+        description = "List registered repository names, whether each is the server project, and its stored snapshot coverage status.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn list_repositories(&self, Parameters(_): Parameters<NoParameters>) -> CallToolResult {
+        self.submit(Work::ListRepositories).await
+    }
+
+    #[tool(
         description = "Generate AGENTS.md Markdown with one section per indexed directory, shallowest first, from the deterministic directory summaries the index stores: file counts by extension, subdirectories, declared names and Markdown section titles. Returns {markdown, directories, total, truncated} without writing a file. Returns complete sections up to the requested limit and a 128 KiB Markdown JSON budget.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
@@ -577,6 +618,21 @@ fn tool_error(message: impl Into<String>) -> CallToolResult {
 }
 
 fn search_diagnostic(error: &(dyn Error + 'static), fallback: &str) -> String {
+    if let Some(failure) = error.downcast_ref::<crate::retrieval_scope::RepositorySearchError>()
+        && let Some(source) = failure.source()
+    {
+        return format!(
+            "repository '{}': {}",
+            failure.name,
+            search_diagnostic(source, fallback)
+        );
+    }
+    if let Some(failure) = error.downcast_ref::<storage::UpgradeRequired>() {
+        return failure.to_string();
+    }
+    if let Some(failure) = error.downcast_ref::<crate::retrieval_scope::ScopeError>() {
+        return failure.to_string();
+    }
     if let Some(failure) = error.downcast_ref::<GraphFailure>() {
         return failure.to_string();
     }
@@ -628,27 +684,25 @@ fn run(
     let location = scope.location();
     let fallback = "could not read the configured index";
     let encoded = match work {
-        Work::Search(query, options) => session(active, scope)?
-            .search(scope, &query, &options)
-            .and_then(json),
-        Work::Batch(queries, options) => session(active, scope)?
-            .search_batch(scope, &queries, &options)
-            .and_then(|results| Ok(serde_json::json!({ "results": json(results)? }))),
+        Work::Search(query, options) | Work::Changed(Some(query), options) => {
+            let roots = scope
+                .roots(&options)
+                .map_err(|error| search_diagnostic(error.as_ref(), fallback))?;
+            session(active, scope)?
+                .search_roots(scope, &roots, &query, &options)
+                .and_then(json)
+        }
+        Work::Batch(queries, options) => {
+            let roots = scope
+                .roots(&options)
+                .map_err(|error| search_diagnostic(error.as_ref(), fallback))?;
+            session(active, scope)?
+                .search_batch(scope, &roots, &queries, &options)
+                .and_then(|results| Ok(serde_json::json!({ "results": json(results)? })))
+        }
         Work::Changed(None, options) => scope
-            .ensure_current()
-            .map_err(Into::into)
-            .and_then(|()| {
-                let since = options.changed_since.unwrap_or_default();
-                health::changed(
-                    location,
-                    since,
-                    options.limit as usize,
-                    options.include_summary,
-                )
-            })
-            .and_then(json),
-        Work::Changed(Some(query), options) => session(active, scope)?
-            .search(scope, &query, &options)
+            .roots(&options)
+            .and_then(|roots| scope.changed(&roots, &options))
             .and_then(json),
         Work::Reindex(files) => {
             let request = index_input::UpdateRequest {
@@ -699,6 +753,54 @@ fn run(
             .map_err(Into::into)
             .and_then(|()| storage::read_graph(location.target(), &location.key))
             .and_then(|graph| answer(&graph, work)),
+        Work::CrossRepo(repo_path, limit) => (|| {
+            scope.ensure_current()?;
+            let source = repo_path
+                .as_deref()
+                .map(|path| {
+                    let root = location
+                        .root
+                        .path()
+                        .join(path)
+                        .canonicalize()
+                        .map_err(|_| storage::cross_repo::invalid_source_root())?
+                        .into_os_string()
+                        .into_string()
+                        .map_err(|_| storage::cross_repo::invalid_source_root())?;
+                    let host = storage::registry::host()
+                        .map_err(|_| storage::cross_repo::invalid_source_root())?;
+                    Ok::<_, QueryError>((root, host))
+                })
+                .transpose()?;
+            let source = source
+                .as_ref()
+                .map(|(root, host)| storage::cross_repo::SourceRoot {
+                    root,
+                    host,
+                    in_project: root == &location.key,
+                });
+            crate::cross_repo::report(location.target(), limit, source)
+        })(),
+        Work::ListRepositories => (|| {
+            scope.ensure_current()?;
+            let repositories: Vec<_> = storage::registry::repositories(location.target())?
+                .into_iter()
+                .map(|repo| {
+                    let coverage = match (repo.indexed, repo.indexed_files, repo.eligible_files) {
+                        (false, _, _) => "not_indexed",
+                        (true, Some(indexed), Some(eligible)) if indexed == eligible => "covered",
+                        (true, Some(_), Some(_)) => "partial",
+                        (true, _, _) => "untracked",
+                    };
+                    serde_json::json!({
+                        "name": repo.repository.name,
+                        "in_project": repo.repository.root == location.key,
+                        "coverage": coverage,
+                    })
+                })
+                .collect();
+            Ok(serde_json::json!({ "repositories": repositories }))
+        })(),
         Work::Intent(limit) => scope
             .ensure_current()
             .map_err(Into::into)

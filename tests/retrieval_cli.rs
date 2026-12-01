@@ -215,9 +215,9 @@ fn shares_search_option_validation_between_the_cli_and_both_mcp_tools() {
             "the include_skeleton option is not supported yet",
         ),
         (
-            &["--scope", "all"][..],
-            json!({"scope": "all"}),
-            "the scope option is not supported yet",
+            &["--scope", "one,"][..],
+            json!({"scope": ["one", ""]}),
+            "invalid search scope",
         ),
     ];
     for (flags, _, message) in &cases {
@@ -265,11 +265,13 @@ fn shares_search_option_validation_between_the_cli_and_both_mcp_tools() {
             "drift",
             "findCallers",
             "findImplementors",
+            "getCrossRepoEdges",
             "getDependencies",
             "getImporters",
             "health",
             "impact",
             "intent",
+            "listRepositories",
             "reindexFiles",
             "search",
             "searchChanged",
@@ -285,7 +287,9 @@ fn shares_search_option_validation_between_the_cli_and_both_mcp_tools() {
         tool["inputSchema"]["properties"]
             .as_object()
             .is_some_and(|properties| {
-                properties.contains_key("limit") && !properties.contains_key("unknown")
+                properties.contains_key("limit")
+                    && properties.contains_key("scope")
+                    && !properties.contains_key("unknown")
             })
     }));
     let mut id = 3;

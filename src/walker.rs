@@ -33,7 +33,7 @@ const RULES_VERSION: u32 = 1;
 #[derive(Serialize)]
 pub(super) struct ScanReport {
     files: Vec<ScannedFile>,
-    skipped: Vec<SkippedFile>,
+    pub(crate) skipped: Vec<SkippedFile>,
     #[serde(skip)]
     rules: Rules,
 }
@@ -82,15 +82,15 @@ struct ScannedFile {
 }
 
 #[derive(Serialize)]
-struct SkippedFile {
-    path: String,
+pub(crate) struct SkippedFile {
+    pub(crate) path: String,
     #[serde(flatten)]
-    reason: SkipReason,
+    pub(crate) reason: SkipReason,
 }
 
 #[derive(Serialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
-enum SkipReason {
+pub(crate) enum SkipReason {
     CredentialFilename,
     CredentialContent { rules: Vec<&'static str> },
     TooLarge,
@@ -208,6 +208,10 @@ fn is_hard_ignored(name: &OsStr) -> bool {
         ".cidx-rust.db-wal",
         ".cidx-rust.db-shm",
         ".cidx-rust.db-journal",
+        ".cidx-export.db",
+        ".cidx-export.db-wal",
+        ".cidx-export.db-shm",
+        ".cidx-export.db-journal",
     ]
     .into_iter()
     .any(|excluded| name.eq_ignore_ascii_case(excluded))

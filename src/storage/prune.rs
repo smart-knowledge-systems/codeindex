@@ -4,8 +4,8 @@ use rusqlite::TransactionBehavior;
 use serde::Serialize;
 
 use super::{
-    POSTGRES_FORMAT_ID, SCHEMA_VERSION, SqliteState, Target, check_version, checkpoint,
-    connect_postgres, open_sqlite, resolve_sqlite_search_path, sqlite_state,
+    POSTGRES_FORMAT_ID, SqliteState, Target, checkpoint, connect_postgres, open_sqlite,
+    require_current_version, resolve_sqlite_search_path, sqlite_state,
 };
 
 /// Whether an indexed root's directory is still on this machine.
@@ -21,22 +21,11 @@ pub(crate) enum RootPresence {
 
 /// The roots a prune examines.
 #[derive(Clone, Copy)]
-pub(crate) enum PruneScope<'a> {
-    Root(&'a str),
-    AllRoots,
-}
-
-impl PruneScope<'_> {
-    fn roots(self) -> Vec<String> {
-        match self {
-            Self::Root(root) => vec![root.to_owned()],
-            Self::AllRoots => Vec::new(),
-        }
-    }
-
-    fn all(self) -> bool {
-        matches!(self, Self::AllRoots)
-    }
+pub(crate) struct PruneScope<'a> {
+    pub(crate) root: Option<&'a str>,
+    pub(crate) host: &'a dyn Fn() -> io::Result<String>,
+    pub(crate) include_unregistered: bool,
+    pub(crate) include_other_hosts: bool,
 }
 
 /// Rows a prune removed, or would remove with `dry_run`.
@@ -44,6 +33,10 @@ impl PruneScope<'_> {
 pub(crate) struct PruneReport {
     pub(crate) dry_run: bool,
     pub(crate) all_roots: bool,
+    pub(crate) skipped_unregistered: usize,
+    pub(crate) skipped_other_hosts: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) skipped_other_host: Option<String>,
     /// Indexed roots whose directory no longer exists.
     pub(crate) roots: Vec<String>,
     /// Indexed roots kept because their parent directory is missing too.
@@ -82,13 +75,55 @@ fn classify(
     (dead, unreachable)
 }
 
-fn require_current(backend: &str, version: i32) -> io::Result<()> {
-    if version < SCHEMA_VERSION {
-        return Err(io::Error::other(format!(
-            "the {backend} index uses schema {version}. Run cidx init to upgrade it before pruning"
-        )));
+struct SelectedRoots {
+    roots: Vec<String>,
+    skipped_unregistered: usize,
+    skipped_other_hosts: usize,
+    local_host: Option<String>,
+    skipped_other_host: Option<String>,
+}
+
+fn select_roots(
+    scope: PruneScope<'_>,
+    candidates: Vec<(String, Option<String>)>,
+) -> io::Result<SelectedRoots> {
+    let mut selected = SelectedRoots {
+        roots: Vec::new(),
+        skipped_unregistered: 0,
+        skipped_other_hosts: 0,
+        local_host: None,
+        skipped_other_host: None,
+    };
+    for (root, owner) in candidates {
+        let include = match owner {
+            None if scope.root.is_some() || scope.include_unregistered => true,
+            None => {
+                selected.skipped_unregistered += 1;
+                false
+            }
+            Some(owner) => {
+                if selected.local_host.is_none() {
+                    selected.local_host = Some((scope.host)()?);
+                }
+                if selected.local_host.as_deref() == Some(owner.as_str())
+                    || scope.include_other_hosts
+                {
+                    true
+                } else {
+                    selected.skipped_other_hosts += 1;
+                    if scope.root.is_some() {
+                        selected.skipped_other_host =
+                            Some(super::registry::host_prefix(&owner).to_owned());
+                    }
+                    false
+                }
+            }
+        };
+        if include {
+            selected.roots.push(root);
+        }
     }
-    check_version(backend, version)
+    Ok(selected)
 }
 
 /// Removes the scoped roots whose directory is missing, then the scoped rows that no stored
@@ -125,27 +160,51 @@ fn prune_sqlite(
                 io::Error::other(format!("no cidx index at {}", resolved.display())).into(),
             );
         }
-        SqliteState::Owned(version) => require_current("SQLite", version)?,
+        SqliteState::Owned(version) => require_current_version("SQLite", version)?,
     }
-    let all = scope.all();
+    let all = scope.root.is_none();
     transaction.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS dead_roots (root TEXT PRIMARY KEY);
          CREATE TEMP TABLE IF NOT EXISTS scope_roots (root TEXT PRIMARY KEY);
          DELETE FROM temp.dead_roots;
          DELETE FROM temp.scope_roots;",
     )?;
+    let candidates = transaction
+        .prepare(
+            "SELECT candidates.root, rr.host FROM (
+                 SELECT root FROM repository_registry
+                 UNION SELECT root FROM repositories
+                 UNION SELECT root FROM embeddings WHERE ?2
+                 UNION SELECT root FROM files WHERE ?2
+                 UNION SELECT root FROM edges WHERE ?2
+                 UNION SELECT root FROM embedding_terms WHERE ?2
+             ) AS candidates LEFT JOIN repository_registry rr ON rr.root = candidates.root
+             WHERE (?1 IS NULL OR candidates.root = ?1)",
+        )?
+        .query_map(
+            rusqlite::params![scope.root, !all || scope.include_unregistered],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?
+        .collect::<Result<_, _>>()?;
+    let SelectedRoots {
+        roots: scoped,
+        local_host,
+        skipped_unregistered,
+        skipped_other_hosts,
+        skipped_other_host,
+    } = select_roots(scope, candidates)?;
     {
         let mut insert = transaction.prepare("INSERT INTO temp.scope_roots (root) VALUES (?1)")?;
-        for root in scope.roots() {
+        for root in &scoped {
             insert.execute([root])?;
         }
     }
     let roots: Vec<String> = transaction
         .prepare(
             "SELECT root FROM repositories
-             WHERE ?1 OR root IN (SELECT root FROM temp.scope_roots) ORDER BY root",
+             WHERE root IN (SELECT root FROM temp.scope_roots) ORDER BY root",
         )?
-        .query_map([all], |row| row.get(0))?
+        .query_map([], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
     let (dead, unreachable) = classify(roots, presence);
     {
@@ -156,48 +215,57 @@ fn prune_sqlite(
     }
     let mut embeddings = transaction.execute(
         "DELETE FROM embeddings WHERE kind = 'chunk'
-         AND (?1 OR root IN (SELECT root FROM temp.scope_roots))
+         AND root IN (SELECT root FROM temp.scope_roots)
          AND root IN (SELECT root FROM repositories WHERE rules_sha256 IS NOT NULL)
          AND NOT EXISTS (
              SELECT 1 FROM files f WHERE f.root = embeddings.root AND f.path = embeddings.key
          )",
-        [all],
+        [],
     )?;
     embeddings += transaction.execute(
         "DELETE FROM embeddings WHERE root IN (SELECT root FROM temp.dead_roots)
-         OR ((?1 OR root IN (SELECT root FROM temp.scope_roots))
+         OR (root IN (SELECT root FROM temp.scope_roots)
              AND root NOT IN (SELECT root FROM repositories))",
-        [all],
+        [],
     )?;
     let edges = transaction.execute(
         "DELETE FROM edges WHERE root IN (SELECT root FROM temp.dead_roots)
-         OR ((?1 OR root IN (SELECT root FROM temp.scope_roots))
+         OR (root IN (SELECT root FROM temp.scope_roots)
              AND NOT EXISTS (
                  SELECT 1 FROM files f WHERE f.root = edges.root AND f.path = edges.from_path
              ))",
-        [all],
+        [],
     )?;
     let files = transaction.execute(
         "DELETE FROM files WHERE root IN (SELECT root FROM temp.dead_roots)
-         OR ((?1 OR root IN (SELECT root FROM temp.scope_roots))
+         OR (root IN (SELECT root FROM temp.scope_roots)
              AND root NOT IN (SELECT root FROM repositories))",
-        [all],
+        [],
     )?;
     transaction.execute(
         "DELETE FROM repositories WHERE root IN (SELECT root FROM temp.dead_roots)",
         [],
     )?;
+    if scope.include_other_hosts
+        && let Some(host) = local_host
+    {
+        transaction.execute(
+            "DELETE FROM repository_registry
+             WHERE host != ?1 AND root IN (SELECT root FROM temp.dead_roots)",
+            [&host],
+        )?;
+    }
     let keyword_rows = transaction.execute(
         "DELETE FROM embedding_terms WHERE rowid IN (
              SELECT t.rowid FROM embedding_terms t
-             WHERE (?1 OR t.root IN (SELECT root FROM temp.scope_roots)
+             WHERE (t.root IN (SELECT root FROM temp.scope_roots)
                     OR t.root IN (SELECT root FROM temp.dead_roots))
              AND NOT EXISTS (
                  SELECT 1 FROM embeddings e
                  WHERE (e.root, e.kind, e.key, e.ordinal) = (t.root, t.kind, t.key, t.ordinal)
              )
          )",
-        [all],
+        [],
     )?;
     if dry_run {
         transaction.rollback()?;
@@ -208,6 +276,9 @@ fn prune_sqlite(
     Ok(PruneReport {
         dry_run,
         all_roots: all,
+        skipped_unregistered,
+        skipped_other_hosts,
+        skipped_other_host,
         roots: dead,
         unreachable,
         embeddings: embeddings as u64,
@@ -242,14 +313,49 @@ fn prune_postgres(
     if metadata.try_get::<_, &str>(0)? != POSTGRES_FORMAT_ID {
         return Err(io::Error::other("PostgreSQL schema does not belong to cidx").into());
     }
-    require_current("PostgreSQL", metadata.try_get(1)?)?;
-    let all = scope.all();
-    let scoped = scope.roots();
+    require_current_version("PostgreSQL", metadata.try_get(1)?)?;
+    let all = scope.root.is_none();
+    let registry_lock = if scope.include_other_hosts {
+        "LOCK TABLE cidx_rust.repository_registry IN SHARE ROW EXCLUSIVE MODE"
+    } else {
+        "LOCK TABLE cidx_rust.repository_registry IN SHARE MODE"
+    };
+    transaction.batch_execute(registry_lock)?;
+    let candidates = transaction
+        .query(
+            "SELECT candidates.root, rr.host FROM (
+                 SELECT root FROM cidx_rust.repository_registry
+                 UNION SELECT root FROM cidx_rust.repositories
+                 UNION SELECT root FROM cidx_rust.embeddings WHERE $2
+                 UNION SELECT root FROM cidx_rust.files WHERE $2
+                 UNION SELECT root FROM cidx_rust.edges WHERE $2
+             ) AS candidates LEFT JOIN cidx_rust.repository_registry rr ON rr.root = candidates.root
+             WHERE ($1::text IS NULL OR candidates.root = $1)",
+            &[&scope.root, &(!all || scope.include_unregistered)],
+        )?
+        .iter()
+        .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+        .collect::<Result<_, postgres::Error>>()?;
+    let SelectedRoots {
+        roots: scoped,
+        local_host,
+        skipped_unregistered,
+        skipped_other_hosts,
+        skipped_other_host,
+    } = select_roots(scope, candidates)?;
+    if scope.include_other_hosts {
+        // Index writes lock the registration before the snapshot.
+        transaction.query(
+            "SELECT root FROM cidx_rust.repository_registry WHERE root = ANY($1)
+             ORDER BY root COLLATE \"C\" FOR UPDATE",
+            &[&scoped],
+        )?;
+    }
     let roots: Vec<String> = transaction
         .query(
-            "SELECT root FROM cidx_rust.repositories WHERE $1 OR root = ANY($2)
+            "SELECT root FROM cidx_rust.repositories WHERE root = ANY($1)
              ORDER BY root COLLATE \"C\" FOR UPDATE",
-            &[&all, &scoped],
+            &[&scoped],
         )?
         .iter()
         .map(|row| row.try_get(0))
@@ -257,34 +363,42 @@ fn prune_postgres(
     let (dead, unreachable) = classify(roots, presence);
     let mut embeddings = transaction.execute(
         "DELETE FROM cidx_rust.embeddings e WHERE e.kind = 'chunk'
-         AND ($1 OR e.root = ANY($2))
+         AND e.root = ANY($1)
          AND e.root IN (SELECT root FROM cidx_rust.repositories WHERE rules_sha256 IS NOT NULL)
          AND NOT EXISTS (SELECT 1 FROM cidx_rust.files f WHERE f.root = e.root AND f.path = e.key)",
-        &[&all, &scoped],
+        &[&scoped],
     )?;
     embeddings += transaction.execute(
-        "DELETE FROM cidx_rust.embeddings WHERE root = ANY($3)
-         OR (($1 OR root = ANY($2))
+        "DELETE FROM cidx_rust.embeddings WHERE root = ANY($2)
+         OR ((root = ANY($1))
              AND root NOT IN (SELECT root FROM cidx_rust.repositories))",
-        &[&all, &scoped, &dead],
+        &[&scoped, &dead],
     )?;
     let edges = transaction.execute(
-        "DELETE FROM cidx_rust.edges g WHERE g.root = ANY($3)
-         OR (($1 OR g.root = ANY($2)) AND NOT EXISTS (
+        "DELETE FROM cidx_rust.edges g WHERE g.root = ANY($2)
+         OR (g.root = ANY($1) AND NOT EXISTS (
              SELECT 1 FROM cidx_rust.files f WHERE f.root = g.root AND f.path = g.from_path
          ))",
-        &[&all, &scoped, &dead],
+        &[&scoped, &dead],
     )?;
     let files = transaction.execute(
-        "DELETE FROM cidx_rust.files WHERE root = ANY($3)
-         OR (($1 OR root = ANY($2))
+        "DELETE FROM cidx_rust.files WHERE root = ANY($2)
+         OR ((root = ANY($1))
              AND root NOT IN (SELECT root FROM cidx_rust.repositories))",
-        &[&all, &scoped, &dead],
+        &[&scoped, &dead],
     )?;
     transaction.execute(
         "DELETE FROM cidx_rust.repositories WHERE root = ANY($1)",
         &[&dead],
     )?;
+    if scope.include_other_hosts
+        && let Some(host) = local_host
+    {
+        transaction.execute(
+            "DELETE FROM cidx_rust.repository_registry WHERE host != $2 AND root = ANY($1)",
+            &[&dead, &host],
+        )?;
+    }
     if dry_run {
         transaction.rollback()?;
     } else {
@@ -293,6 +407,9 @@ fn prune_postgres(
     Ok(PruneReport {
         dry_run,
         all_roots: all,
+        skipped_unregistered,
+        skipped_other_hosts,
+        skipped_other_host,
         roots: dead,
         unreachable,
         embeddings,

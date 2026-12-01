@@ -15,7 +15,7 @@ pub(crate) struct IndexState {
     pub(crate) snapshot: Option<SnapshotState>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct StoredIdentity {
     pub(crate) backend: String,
     pub(crate) fingerprint: String,
@@ -49,6 +49,7 @@ pub(crate) struct StoredFile {
 pub(crate) struct SnapshotState {
     pub(crate) identity: StoredIdentity,
     pub(crate) lexical: bool,
+    pub(crate) vectors: bool,
     /// Every file's references are stored as edges.
     pub(crate) graph: bool,
     pub(crate) edges: super::EdgeCounts,
@@ -204,6 +205,12 @@ fn read_sqlite_state(
             snapshot: None,
         }));
     };
+    let vectors = version < 7
+        || transaction.query_row(
+            "SELECT vectors FROM repositories WHERE root = ?1",
+            [root],
+            |row| row.get::<_, bool>(0),
+        )?;
     let (chunks, chunk_files): (i64, i64) = transaction.query_row(
         "SELECT count(*), count(DISTINCT key) FROM embeddings WHERE root = ?1 AND kind = 'chunk'",
         [root],
@@ -273,6 +280,7 @@ fn read_sqlite_state(
             generation: repository.generation,
             identity: repository.identity,
             lexical: repository.lexical,
+            vectors,
             graph,
             edges,
             summaries,
@@ -442,6 +450,7 @@ fn read_postgres_state(connection: &str, root: &str) -> Result<Option<IndexState
             generation: repository.generation,
             identity: repository.identity,
             lexical: repository.lexical,
+            vectors: true,
             graph,
             edges,
             summaries,

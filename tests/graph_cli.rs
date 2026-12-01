@@ -290,6 +290,99 @@ fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
 }
 
 #[test]
+fn cross_repository_references_use_registered_declarations_and_preserve_provenance() {
+    let fixture = Fixture::new(true);
+    let (_other, target) = repository(&[("lib.rs", "pub fn save() {}\n")]);
+    let target = target.to_str().unwrap();
+    let db = fixture.db.to_str().unwrap();
+    for (root, name) in [
+        (fixture.root.to_str().unwrap(), "client"),
+        (target, "library"),
+    ] {
+        json(&cidx(&["repo", "add", root, "--db", db, "--name", name]));
+    }
+    let connection = rusqlite::Connection::open(&fixture.db).unwrap();
+    connection.execute(
+        "INSERT INTO repositories (root, backend, fingerprint, dimensions) VALUES (?1, 'fixture', 'one', 2)",
+        [target],
+    ).unwrap();
+    connection
+        .execute(
+            "INSERT INTO embeddings (root, kind, key, ordinal, title, symbol, embedding)
+         VALUES (?1, 'chunk', 'lib.rs', 0, 'save', 'save', x'0000803f00000000')",
+            [target],
+        )
+        .unwrap();
+    let report = json(&cidx(&["cross-repo", "--db", db]));
+    assert_eq!(report["total"], 1);
+    assert_eq!(
+        report["incomplete_graph_repos"],
+        serde_json::json!(["library"])
+    );
+    let edge = &report["edges"][0];
+    assert_eq!(edge["source_file"], "src/cli.rs", "{edge}");
+    assert_eq!(edge["target_repo"], "library");
+    assert_eq!(edge["target_file"], "lib.rs");
+    assert_eq!(edge["provenance"], "cross_repo");
+    let report = json(&cidx(&[
+        "xref", "save", "--db", db, "--format", "json", "--limit", "1",
+    ]));
+    assert_eq!(report["total"], 2);
+    assert_eq!(report["truncated"], true);
+    assert_eq!(report["matches"][0]["match_type"], "definition");
+    assert_eq!(
+        report["incomplete_graph_repos"],
+        serde_json::json!(["library"])
+    );
+    let local = fixture.root.to_str().unwrap();
+    connection
+        .execute(
+            "INSERT INTO embeddings (root, kind, key, ordinal, title, symbol, embedding)
+         VALUES (?1, 'chunk', 'src/store.rs', 0, 'save', 'save', x'0000803f00000000')",
+            [local],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE edges SET to_path = NULL, resolution = 'unresolved', candidates = 0
+             WHERE root = ?1 AND from_path = 'src/cli.rs' AND target = 'save'",
+            [local],
+        )
+        .unwrap();
+    assert_eq!(json(&cidx(&["cross-repo", "--db", db]))["total"], 0);
+    let unresolved = json(&cidx(&["xref", "save", "--db", db, "--format", "json"]));
+    assert!(
+        !unresolved["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| hit["provenance"] == "cross_repo")
+    );
+    connection
+        .execute(
+            "UPDATE edges SET to_path = 'src/store.rs', resolution = 'name', candidates = 1
+             WHERE root = ?1 AND from_path = 'src/cli.rs' AND target = 'save'",
+            [local],
+        )
+        .unwrap();
+    let xref = json(&cidx(&["xref", "save", "--db", db, "--format", "json"]));
+    assert!(
+        xref["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| hit["provenance"] == "local")
+    );
+    assert!(
+        !xref["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| hit["provenance"] == "cross_repo")
+    );
+}
+
+#[test]
 fn answers_graph_questions_within_a_budget() {
     let fixture = Fixture::new(true);
 
@@ -466,7 +559,7 @@ mod mcp {
 
     use serde_json::{Value, json};
 
-    use super::{Fixture, command, json as cli_json};
+    use super::{Fixture, cidx, command, json as cli_json, repository};
 
     struct McpChild(Child);
 
@@ -509,6 +602,39 @@ mod mcp {
     #[test]
     fn graph_tools_return_the_cli_reports() {
         let fixture = Fixture::new(true);
+        let (_outside, outside) = repository(&[("lib.rs", "pub fn lib() {}")]);
+        for (root, name) in [(&fixture.root, "fixture"), (&outside, "outside")] {
+            cli_json(&cidx(&[
+                "repo",
+                "add",
+                root.to_str().unwrap(),
+                "--db",
+                fixture.db.to_str().unwrap(),
+                "--name",
+                name,
+            ]));
+        }
+        let (_foreign, foreign) = repository(&[("lib.rs", "pub fn foreign() {}")]);
+        let db = rusqlite::Connection::open(&fixture.db).unwrap();
+        let foreign = foreign.to_str().unwrap();
+        db.execute(
+            "INSERT INTO repository_registry (name, root, host, added_at)
+             VALUES ('foreign', ?1, 'foreign-host', 1)",
+            [foreign],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO repositories (root, backend, fingerprint, dimensions)
+             VALUES (?1, 'fixture', 'one', 2)",
+            [foreign],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO embeddings (root, kind, key, ordinal, title, symbol, embedding)
+             VALUES (?1, 'chunk', 'lib.rs', 0, 'save', 'save', x'0000803f00000000')",
+            [foreign],
+        )
+        .unwrap();
         let mut child = McpChild(
             command(env!("CARGO_BIN_EXE_cidx"))
                 .env("CIDX_DATA_DIR", "/nonexistent/cidx-test-data")
@@ -662,8 +788,108 @@ mod mcp {
             let text = rejected["content"][0]["text"].as_str().unwrap();
             assert!(text.contains(message), "{text}");
         }
+        let repos = tool(&mut child, &output, 13, "listRepositories", json!({}));
+        assert_eq!(
+            repos["structuredContent"],
+            json!({"repositories": [
+                {"name": "fixture", "in_project": true, "coverage": "covered"},
+                {"name": "foreign", "in_project": false, "coverage": "untracked"},
+                {"name": "outside", "in_project": false, "coverage": "not_indexed"}
+            ]})
+        );
+        let report = cli_json(&cidx(&["cross-repo", "--db", fixture.db.to_str().unwrap()]));
+        let unfiltered = tool(&mut child, &output, 14, "getCrossRepoEdges", json!({}));
+        assert_eq!(unfiltered["structuredContent"], report);
+        assert_eq!(report["incomplete_graph_repos"], json!(["foreign"]));
+        assert_eq!(report["total"], 1);
+        for (id, path, total) in [
+            (15, outside.to_str().unwrap(), 0),
+            (16, "", 1),
+            (17, "./", 1),
+        ] {
+            let filtered = tool(
+                &mut child,
+                &output,
+                id,
+                "getCrossRepoEdges",
+                json!({"repoPath": path}),
+            );
+            assert_eq!(filtered["isError"], false);
+            assert_eq!(filtered["structuredContent"]["total"], total);
+            assert_eq!(
+                filtered["structuredContent"]["incomplete_graph_repos"],
+                json!([])
+            );
+        }
+        let unregistered = tool(
+            &mut child,
+            &output,
+            18,
+            "getCrossRepoEdges",
+            json!({"repoPath": "/unregistered"}),
+        );
+        assert_eq!(unregistered["isError"], true);
+        assert_eq!(
+            unregistered["content"][0]["text"],
+            "repoPath must resolve to the project root or a locally registered root"
+        );
+        let foreign = tool(
+            &mut child,
+            &output,
+            19,
+            "getCrossRepoEdges",
+            json!({"repoPath": foreign}),
+        );
+        assert_eq!(foreign, unregistered);
         drop(child.0.stdin.take());
         assert!(child.0.wait().unwrap().success());
         reader.join().unwrap();
+    }
+}
+
+#[test]
+fn repository_reports_find_the_worktree_index_and_require_it_to_exist() {
+    let (scratch, root) = repository(&[("src/app.ts", "export function run() {}")]);
+    let outside = scratch.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let db = root.join(".cidx-rust.db");
+    let nested = root.join("src");
+    let reports: [&[&str]; 3] = [
+        &["repo", "list"],
+        &["xref", "run", "--format", "json"],
+        &["cross-repo"],
+    ];
+    let run = |dir: &Path, args: &[&str], extra: &[&str]| {
+        command(env!("CARGO_BIN_EXE_cidx"))
+            .current_dir(dir)
+            .args(args)
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    for args in reports {
+        let missing = run(&nested, args, &[]);
+        let stderr = String::from_utf8_lossy(&missing.stderr);
+        assert!(
+            !missing.status.success() && stderr.contains("no cidx index at"),
+            "{stderr}"
+        );
+        assert!(stderr.contains(db.to_str().unwrap()), "{stderr}");
+        let no_repository = run(&outside, args, &[]);
+        let stderr = String::from_utf8_lossy(&no_repository.stderr);
+        assert!(
+            !no_repository.status.success() && stderr.contains("Pass --db or --postgres"),
+            "{stderr}"
+        );
+    }
+    assert!(!db.exists());
+    assert!(!nested.join(".cidx-rust.db").exists());
+    assert!(!outside.join(".cidx-rust.db").exists());
+
+    json(&cidx(&["init", "--db", db.to_str().unwrap()]));
+    for args in reports {
+        json(&run(&nested, args, &[]));
+        json(&run(&outside, args, &["--path", root.to_str().unwrap()]));
+        json(&run(&outside, args, &["--db", db.to_str().unwrap()]));
     }
 }
