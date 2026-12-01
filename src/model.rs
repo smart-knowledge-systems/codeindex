@@ -1,20 +1,33 @@
-use std::{error::Error, io, path::Path};
+use std::{
+    any::Any,
+    error::Error,
+    io,
+    panic::{self, AssertUnwindSafe},
+    path::Path,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    thread,
+};
 
-use gemlet::{BatchOptions, FullBackend, FullEmbedder, FullOptions, Input};
+use gemlet::{BatchOptions, Embeddings, FullBackend, FullEmbedder, FullOptions, Input};
 
 use crate::{
-    model_settings::{ModelRef, ModelSettings},
+    model_settings::{ModelRef, ModelSettings, WriteLoad, embed_threads},
     models::{CachedModel, ModelBackend, ModelMetadata, NotInstalled},
     storage::{IndexIdentity, QueryPairing},
 };
 
 pub(crate) const BATCH_SIZE: usize = 4;
 const DIMENSIONS: usize = 768;
+const OPTIONS: BatchOptions = BatchOptions {
+    batch_size: BATCH_SIZE,
+    dimensions: DIMENSIONS,
+};
 
 /// A loaded embedding model of either backend.
 pub(crate) struct Embedder {
     engine: Engine,
     max_tokens: usize,
+    load: WriteLoad,
 }
 
 enum Engine {
@@ -53,26 +66,132 @@ impl Embedder {
     }
 
     pub(crate) fn embed(&self, inputs: &[Input<'_>]) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
-        let options = BatchOptions {
-            batch_size: BATCH_SIZE,
-            dimensions: DIMENSIONS,
-        };
         let result = match &self.engine {
-            Engine::Full(model) => model.embed(inputs, options)?,
-            Engine::Qqi(model) => model.embed(inputs, options)?,
+            Engine::Full(model) => model.embed(inputs, OPTIONS)?,
+            Engine::Qqi(model) => model.embed(inputs, OPTIONS)?,
             #[cfg(test)]
-            Engine::Fixture(_) => {
-                return Ok(inputs.iter().map(|_| vec![1.0, 0.0]).collect());
-            }
+            Engine::Fixture(_) => return Ok(fixture_vectors(inputs)),
         };
-        if result.embeddings.len() != inputs.len() {
-            return Err(io::Error::other(
-                "gemlet returned a different number of embeddings than inputs",
-            )
-            .into());
-        }
-        Ok(result.embeddings)
+        Ok(vectors(inputs.len(), result)?)
     }
+
+    /// The model for a write of this kind, which sets its default embedding threads.
+    pub(crate) fn with_load(self, load: WriteLoad) -> Self {
+        Self { load, ..self }
+    }
+
+    /// Embeds each batch as one model call and returns every input's vector in input order. An
+    /// engine that embeds each input on its own runs its batches on [`embed_threads`] threads
+    /// without changing a vector; the full model runs them one after another.
+    pub(crate) fn embed_batches(
+        &self,
+        batches: &[Vec<Input<'_>>],
+    ) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
+        let threads = embed_threads(self.load)?.value.get();
+        let embedded = match self.independent() {
+            Some(engine) => in_parallel(batches, threads, |inputs| engine.embed(inputs))
+                .map_err(|error| -> Box<dyn Error> { error })?,
+            None => batches
+                .iter()
+                .map(|inputs| self.embed(inputs))
+                .collect::<Result<_, _>>()?,
+        };
+        Ok(embedded.into_iter().flatten().collect())
+    }
+
+    fn independent(&self) -> Option<Independent<'_>> {
+        match &self.engine {
+            Engine::Full(_) => None,
+            Engine::Qqi(model) => Some(Independent::Qqi(model)),
+            #[cfg(test)]
+            Engine::Fixture(_) => Some(Independent::Fixture),
+        }
+    }
+}
+
+/// An engine whose vector for an input cannot depend on what shares its batch or thread.
+#[derive(Clone, Copy)]
+enum Independent<'a> {
+    Qqi(&'a gemlet::Qqi),
+    #[cfg(test)]
+    Fixture,
+}
+
+impl Independent<'_> {
+    fn embed(self, inputs: &[Input<'_>]) -> Result<Vec<Vec<f32>>, Box<dyn Error + Send + Sync>> {
+        match self {
+            Self::Qqi(model) => Ok(vectors(inputs.len(), model.embed(inputs, OPTIONS)?)?),
+            #[cfg(test)]
+            Self::Fixture => Ok(fixture_vectors(inputs)),
+        }
+    }
+}
+
+#[cfg(test)]
+fn fixture_vectors(inputs: &[Input<'_>]) -> Vec<Vec<f32>> {
+    inputs.iter().map(|_| vec![1.0, 0.0]).collect()
+}
+
+fn vectors(inputs: usize, result: Embeddings) -> io::Result<Vec<Vec<f32>>> {
+    if result.embeddings.len() != inputs {
+        return Err(io::Error::other(
+            "gemlet returned a different number of embeddings than inputs",
+        ));
+    }
+    Ok(result.embeddings)
+}
+
+/// Runs `run` on every item across up to `workers` threads, each taking the next unclaimed item,
+/// and returns the results in item order. One item or one worker runs on the calling thread. A
+/// panic in `run` counts as that item's failure. After a failure no new item starts, and the
+/// first failure in item order is returned.
+fn in_parallel<T: Sync, R: Send, E: Send + From<String>>(
+    items: &[T],
+    workers: usize,
+    run: impl Fn(&T) -> Result<R, E> + Sync,
+) -> Result<Vec<R>, E> {
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let work = || {
+        let mut done = Vec::new();
+        while !failed.load(Ordering::Relaxed) {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(item) = items.get(index) else { break };
+            // A panic fails the whole call, so no state it leaves behind reaches a result.
+            let result = panic::catch_unwind(AssertUnwindSafe(|| run(item)))
+                .unwrap_or_else(|payload| Err(worker_panic(payload.as_ref())));
+            failed.fetch_or(result.is_err(), Ordering::Relaxed);
+            done.push((index, result));
+        }
+        done
+    };
+    let mut done: Vec<(usize, Result<R, E>)> = match workers.min(items.len()) {
+        0 | 1 => work(),
+        workers => thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers).map(|_| scope.spawn(work)).collect();
+            handles
+                .into_iter()
+                .flat_map(|handle| {
+                    handle.join().unwrap_or_else(|payload| {
+                        vec![(items.len(), Err(worker_panic(payload.as_ref())))]
+                    })
+                })
+                .collect()
+        }),
+    };
+    // Items are claimed in order and every claimed item finishes, so the results before the
+    // first failure form an unbroken prefix.
+    done.sort_unstable_by_key(|(index, _)| *index);
+    done.into_iter().map(|(_, result)| result).collect()
+}
+
+fn worker_panic<E: From<String>>(payload: &(dyn Any + Send)) -> E {
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("no message");
+    E::from(format!("an embedding worker panicked: {message}"))
 }
 
 /// Loads the model that writes the index. `model_dir` replaces its package with a full model
@@ -147,6 +266,7 @@ fn loaded(
     let embedder = Embedder {
         engine,
         max_tokens: token_limit(&metadata),
+        load: WriteLoad::Foreground,
     };
     (embedder, identity, metadata)
 }
@@ -246,5 +366,131 @@ fn device_identity(backend: FullBackend) -> io::Result<String> {
     match backend {
         FullBackend::Candle => Ok(format!("cpu/{}", std::env::consts::ARCH)),
         FullBackend::Mlx => Err(io::Error::other("MLX requires Apple Silicon")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A vector that differs for every text, so a vector in the wrong place shows.
+    fn embed_texts(texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+        Ok(texts
+            .iter()
+            .map(|text| {
+                let digest = crate::source::sha256_hex(text.as_bytes());
+                digest.bytes().take(4).map(f32::from).collect()
+            })
+            .collect())
+    }
+
+    fn batches(sizes: &[usize]) -> Vec<Vec<String>> {
+        let mut next = 0;
+        sizes
+            .iter()
+            .map(|&size| {
+                (0..size)
+                    .map(|_| {
+                        next += 1;
+                        format!("input {next}")
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn independent_inputs_get_the_same_vectors_in_input_order_at_any_worker_count() {
+        let cores = thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        for sizes in [&[1][..], &[4, 1, 3, 4, 2, 4, 4, 1, 3][..], &[2; 17][..]] {
+            let batches = batches(sizes);
+            let one_at_a_time: Vec<_> = batches
+                .iter()
+                .flatten()
+                .flat_map(|text| embed_texts(std::slice::from_ref(text)).unwrap())
+                .collect();
+            for workers in [1, 2, 3, 8, 64, cores] {
+                let parallel = in_parallel(&batches, workers, |texts| embed_texts(texts));
+                assert_eq!(
+                    parallel.map(|vectors| vectors.concat()),
+                    Ok(one_at_a_time.clone()),
+                    "sizes {sizes:?}, {workers} workers"
+                );
+            }
+        }
+        let none: &[Vec<String>] = &[];
+        assert_eq!(
+            in_parallel(none, 8, |texts| embed_texts(texts)),
+            Ok(Vec::new())
+        );
+    }
+
+    #[test]
+    fn one_batch_or_one_worker_runs_on_the_calling_thread() {
+        let caller = thread::current().id();
+        let on_caller = |texts: &Vec<String>| {
+            assert_eq!(thread::current().id(), caller);
+            embed_texts(texts)
+        };
+        assert!(in_parallel(&batches(&[4]), 8, on_caller).is_ok());
+        assert!(in_parallel(&batches(&[4, 4, 4]), 1, on_caller).is_ok());
+    }
+
+    #[test]
+    fn a_panicking_batch_fails_the_call_with_its_message_and_starts_no_new_batch() {
+        let batches = batches(&[1; 12]);
+        for workers in [1, 4, 12] {
+            let started = AtomicUsize::new(0);
+            let panicking = |texts: &Vec<String>| {
+                started.fetch_add(1, Ordering::Relaxed);
+                match texts[0].as_str() {
+                    "input 3" => panic!("fixture panic on {}", texts[0]),
+                    "input 9" => Err(texts[0].clone()),
+                    _ => embed_texts(texts),
+                }
+            };
+            assert_eq!(
+                in_parallel(&batches, workers, panicking),
+                Err("an embedding worker panicked: fixture panic on input 3".to_owned()),
+                "{workers} workers"
+            );
+            // Concurrent workers may finish later batches while the panic unwinds, so only a
+            // single worker's count is exact.
+            if workers == 1 {
+                assert_eq!(started.into_inner(), 3);
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_batches_return_the_first_failure_in_batch_order() {
+        let batches = batches(&[1; 12]);
+        let failing = |texts: &Vec<String>| match texts[0].as_str() {
+            "input 3" | "input 9" => Err(texts[0].clone()),
+            _ => embed_texts(texts),
+        };
+        for workers in [1, 4, 12] {
+            assert_eq!(
+                in_parallel(&batches, workers, failing),
+                Err("input 3".to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn no_batch_starts_after_a_failure() {
+        let batches = batches(&[1; 12]);
+        let started = AtomicUsize::new(0);
+        let failing = |texts: &Vec<String>| {
+            started.fetch_add(1, Ordering::Relaxed);
+            match texts[0].as_str() {
+                "input 3" => Err(texts[0].clone()),
+                _ => embed_texts(texts),
+            }
+        };
+        // Concurrent workers may finish batches they claimed before the failure, so only one
+        // worker gives an exact count.
+        assert_eq!(in_parallel(&batches, 1, failing), Err("input 3".to_owned()));
+        assert_eq!(started.into_inner(), 3);
     }
 }

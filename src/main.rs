@@ -1689,7 +1689,7 @@ fn run_update(
     let (model, identity) = model::load_index(models, model_dir)?;
     write_report(&index_input::update(
         location,
-        &model,
+        &model.with_load(request.load()),
         &identity,
         request,
         timestamp::now_ms(),

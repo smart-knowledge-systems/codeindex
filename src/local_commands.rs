@@ -3,6 +3,7 @@ use std::error::Error;
 #[cfg(feature = "inference")]
 use std::io::IsTerminal;
 use std::io::{self, Write};
+use std::num::NonZeroUsize;
 #[cfg(feature = "inference")]
 use std::path::Path;
 use std::path::{self, PathBuf};
@@ -12,7 +13,9 @@ use serde::Serialize;
 #[cfg(feature = "inference")]
 use serde_json::json;
 
-use crate::model_settings::{ConfiguredModel, ModelFlags, ModelSettings};
+use crate::model_settings::{
+    ConfiguredModel, ModelFlags, ModelSettings, Origin, THREADS_ENV, WriteLoad, embed_threads,
+};
 use crate::{StoreArgs, location, models, storage, walker, write_report};
 #[cfg(feature = "inference")]
 use crate::{index_input, model::Embedder, model_settings::ModelRef, write_text};
@@ -130,6 +133,7 @@ struct ConfigReport {
     model_level: crate::model_settings::Setting<&'static str>,
     index_model: ConfiguredModel,
     query_model: ConfiguredModel,
+    embed_threads: EmbedThreads,
     model_base_url: Setting<String>,
     schema_version: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -224,6 +228,7 @@ impl Config {
             model_level: models.level,
             index_model: ConfiguredModel::new(models.index_model, self.local.model_dir.as_deref()),
             query_model: ConfiguredModel::new(models.query_model, self.local.model_dir.as_deref()),
+            embed_threads: EmbedThreads::configured(),
             model_base_url,
             schema_version,
             schema_error,
@@ -232,6 +237,38 @@ impl Config {
             write_report(&report)
         } else {
             report.write_text()
+        }
+    }
+}
+
+/// The threads a light index write embeds on, and those of a post-commit update.
+#[derive(Serialize)]
+struct EmbedThreads {
+    value: Option<NonZeroUsize>,
+    source: Origin,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    post_commit: Option<NonZeroUsize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+impl EmbedThreads {
+    fn configured() -> Self {
+        let both = embed_threads(WriteLoad::Foreground)
+            .and_then(|every| Ok((every, embed_threads(WriteLoad::PostCommit)?)));
+        match both {
+            Ok((every, post_commit)) => Self {
+                value: Some(every.value),
+                source: every.source,
+                post_commit: Some(post_commit.value),
+                error: None,
+            },
+            Err(error) => Self {
+                value: None,
+                source: Origin::Env(THREADS_ENV),
+                post_commit: None,
+                error: Some(error.to_string()),
+            },
         }
     }
 }
