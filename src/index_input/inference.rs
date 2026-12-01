@@ -952,13 +952,16 @@ mod tests {
 
     #[test]
     fn only_an_update_naming_a_commit_embeds_as_the_post_commit_hook() {
-        use crate::model_settings::WriteLoad;
-        assert_eq!(named(&["a.rs"]).load(), WriteLoad::Foreground);
+        use crate::model_settings::{Workload, WriteLoad};
+        let foreground = named(&["a.rs"]);
+        assert_eq!(foreground.load(), WriteLoad::Foreground);
+        assert_eq!(foreground.workload(), Workload::Sustained);
         let hook = UpdateRequest {
             commit: Some("HEAD".into()),
             ..UpdateRequest::default()
         };
         assert_eq!(hook.load(), WriteLoad::PostCommit);
+        assert_eq!(hook.workload(), Workload::OneShot);
     }
 
     #[test]

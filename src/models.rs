@@ -67,7 +67,7 @@ pub(crate) enum ModelBackend {
     /// The full EmbeddingGemma 2 model, on MLX or Candle.
     #[default]
     Full,
-    /// A quantized light model that runs on the CPU.
+    /// A quantized light model that runs on the CPU engine or on MLX.
     Qqi,
 }
 

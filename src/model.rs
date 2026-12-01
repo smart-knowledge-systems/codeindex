@@ -11,7 +11,10 @@ use std::{
 use gemlet::{BatchOptions, Embeddings, FullBackend, FullEmbedder, FullOptions, Input};
 
 use crate::{
-    model_settings::{ModelRef, ModelSettings, WriteLoad, embed_threads},
+    model_settings::{
+        ModelRef, ModelSettings, QQI_DEVICE_ENV, QqiDevice, Workload, WriteLoad, embed_threads,
+        qqi_device,
+    },
     models::{CachedModel, ModelBackend, ModelMetadata, NotInstalled},
     storage::{IndexIdentity, QueryPairing},
 };
@@ -81,8 +84,9 @@ impl Embedder {
     }
 
     /// Embeds each batch as one model call and returns every input's vector in input order. An
-    /// engine that embeds each input on its own runs its batches on [`embed_threads`] threads
-    /// without changing a vector; the full model runs them one after another.
+    /// engine that embeds each input on its own on the CPU runs its batches on [`embed_threads`]
+    /// threads without changing a vector. The full model and QQI on MLX run them one after
+    /// another, each batch a single call to the device.
     pub(crate) fn embed_batches(
         &self,
         batches: &[Vec<Input<'_>>],
@@ -102,17 +106,17 @@ impl Embedder {
     fn independent(&self) -> Option<Independent<'_>> {
         match &self.engine {
             Engine::Full(_) => None,
-            Engine::Qqi(model) => Some(Independent::Qqi(model)),
+            Engine::Qqi(model) => model.cpu().map(Independent::Qqi),
             #[cfg(test)]
             Engine::Fixture(_) => Some(Independent::Fixture),
         }
     }
 }
 
-/// An engine whose vector for an input cannot depend on what shares its batch or thread.
+/// A CPU engine whose vector for an input cannot depend on what shares its batch or thread.
 #[derive(Clone, Copy)]
 enum Independent<'a> {
-    Qqi(&'a gemlet::Qqi),
+    Qqi(gemlet::CpuQqi<'a>),
     #[cfg(test)]
     Fixture,
 }
@@ -200,7 +204,7 @@ pub(crate) fn load_index(
     settings: &ModelSettings,
     model_dir: Option<&Path>,
 ) -> Result<(Embedder, IndexIdentity), Box<dyn Error>> {
-    let (embedder, identity, _) = load(&settings.index_model.value, model_dir)?;
+    let (embedder, identity, _) = load(&settings.index_model.value, model_dir, settings.workload)?;
     Ok((embedder, identity))
 }
 
@@ -214,7 +218,7 @@ pub(crate) fn load_query(
         return load_index(settings, model_dir);
     }
     let query = &settings.query_model.value;
-    let (embedder, mut identity, metadata) = load(query, None)?;
+    let (embedder, mut identity, metadata) = load(query, None, settings.workload)?;
     identity.pairing = Some(QueryPairing {
         model: query.to_string(),
         index_model: settings.index_model.value.to_string(),
@@ -226,6 +230,7 @@ pub(crate) fn load_query(
 fn load(
     model: &ModelRef,
     model_dir: Option<&Path>,
+    workload: Workload,
 ) -> Result<(Embedder, IndexIdentity, ModelMetadata), Box<dyn Error>> {
     if let Some(model_dir) = model_dir {
         let (engine, identity) = load_full(Some(model_dir), "the explicit model directory")?;
@@ -253,7 +258,7 @@ fn load(
             Some(cached.path()),
             &format!("model {model} in the cidx model cache"),
         )?,
-        ModelBackend::Qqi => load_qqi(model, cached.path())?,
+        ModelBackend::Qqi => load_qqi(model, cached.path(), workload)?,
     };
     Ok(loaded(engine, identity, metadata))
 }
@@ -294,19 +299,134 @@ fn load_full(
     Ok((Engine::Full(Box::new(model)), identity))
 }
 
-fn load_qqi(model: &ModelRef, path: &Path) -> Result<(Engine, IndexIdentity), Box<dyn Error>> {
-    let qqi = gemlet::Qqi::load(Some(path), true)?;
-    let fingerprint = qqi
+/// Whether this build and machine can run the light model on MLX.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MlxSupport {
+    NotBuilt,
+    NoGpu,
+    Ready,
+}
+
+fn mlx_support() -> MlxSupport {
+    if !cfg!(feature = "mlx") {
+        MlxSupport::NotBuilt
+    } else if gemlet::QqiDevice::preferred() == gemlet::QqiDevice::Mlx {
+        MlxSupport::Ready
+    } else {
+        MlxSupport::NoGpu
+    }
+}
+
+/// The device a light model loads on for `requested` and `workload`, or why it cannot load there.
+pub(crate) fn light_device(
+    requested: QqiDevice,
+    workload: Workload,
+) -> Result<gemlet::QqiDevice, String> {
+    place_light(requested, workload, mlx_support)
+}
+
+/// `auto` keeps one-shot work on the CPU engine, which loads faster and needs far less memory,
+/// and gives sustained work to MLX, which embeds faster once loaded. Probing MLX starts its
+/// runtime, so `mlx` runs only when the answer matters.
+fn place_light(
+    requested: QqiDevice,
+    workload: Workload,
+    mlx: impl FnOnce() -> MlxSupport,
+) -> Result<gemlet::QqiDevice, String> {
+    match (requested, workload) {
+        (QqiDevice::Cpu, _) | (QqiDevice::Auto, Workload::OneShot) => Ok(gemlet::QqiDevice::Cpu),
+        (QqiDevice::Auto, Workload::Sustained) => Ok(match mlx() {
+            MlxSupport::Ready => gemlet::QqiDevice::Mlx,
+            MlxSupport::NotBuilt | MlxSupport::NoGpu => gemlet::QqiDevice::Cpu,
+        }),
+        (QqiDevice::Mlx, _) => match mlx() {
+            MlxSupport::Ready => Ok(gemlet::QqiDevice::Mlx),
+            MlxSupport::NotBuilt => Err(format!(
+                "{QQI_DEVICE_ENV}=mlx needs a cidx built with --features mlx"
+            )),
+            MlxSupport::NoGpu => Err(format!(
+                "{QQI_DEVICE_ENV}=mlx, but MLX cannot reach a Metal GPU on this machine"
+            )),
+        },
+    }
+}
+
+/// The device a light model retries on when it fails to load on `chosen`. Only `auto` chose MLX
+/// on its own, and both devices share the `qqi/f32` identity, so only it falls back to the CPU;
+/// an explicit `mlx` fails instead.
+pub(crate) fn mlx_fallback(
+    requested: QqiDevice,
+    chosen: gemlet::QqiDevice,
+) -> Option<gemlet::QqiDevice> {
+    (requested == QqiDevice::Auto && chosen == gemlet::QqiDevice::Mlx)
+        .then_some(gemlet::QqiDevice::Cpu)
+}
+
+/// Loads on `device`, or on `fallback` when that fails, with the first failure.
+fn load_with_fallback<T, E>(
+    device: gemlet::QqiDevice,
+    fallback: Option<gemlet::QqiDevice>,
+    load: impl Fn(gemlet::QqiDevice) -> Result<T, E>,
+) -> Result<(T, gemlet::QqiDevice, Option<E>), E> {
+    match (load(device), fallback) {
+        (Ok(loaded), _) => Ok((loaded, device, None)),
+        (Err(error), Some(fallback)) => Ok((load(fallback)?, fallback, Some(error))),
+        (Err(error), None) => Err(error),
+    }
+}
+
+/// The name `config` and diagnostics give a light model's device.
+pub(crate) fn device_name(device: gemlet::QqiDevice) -> &'static str {
+    match device {
+        gemlet::QqiDevice::Cpu => "cpu",
+        gemlet::QqiDevice::Mlx => "mlx",
+    }
+}
+
+/// The backend every light index records. Indexes are keyed on it, so a gemlet that reports
+/// another one is refused rather than allowed to re-key them.
+const QQI_BACKEND: &str = "qqi/f32";
+
+fn qqi_backend(reported: &str) -> io::Result<&'static str> {
+    if reported == QQI_BACKEND {
+        return Ok(QQI_BACKEND);
+    }
+    Err(io::Error::other(format!(
+        "gemlet reports the light model's backend as {reported:?}, but this cidx stores light indexes as {QQI_BACKEND:?} and refuses to load a model that would change it"
+    )))
+}
+
+fn load_qqi(
+    model: &ModelRef,
+    path: &Path,
+    workload: Workload,
+) -> Result<(Engine, IndexIdentity), Box<dyn Error>> {
+    let requested = qqi_device()?.value;
+    let chosen = light_device(requested, workload).map_err(io::Error::other)?;
+    let (qqi, device, mlx_error) =
+        load_with_fallback(chosen, mlx_fallback(requested, chosen), |device| {
+            gemlet::Qqi::load(Some(path), device, true)
+        })?;
+    let fell_back = mlx_error.map(|error| {
+        eprintln!(
+            "cidx: the light model could not load on MLX, so it runs on the CPU engine: {error}"
+        );
+        " after MLX failed to load it"
+    });
+    let metadata = qqi
         .identity()
-        .ok_or_else(|| io::Error::other("gemlet model identity is missing"))?
-        .fingerprint
-        .clone();
+        .ok_or_else(|| io::Error::other("gemlet model identity is missing"))?;
     let identity = IndexIdentity {
-        // QQI computes on the CPU, so its vectors depend on the architecture alone.
-        backend: format!("qqi/cpu/{}", std::env::consts::ARCH),
-        fingerprint,
+        // Every QQI device computes in f32 within the tolerance gemlet's golden vectors check,
+        // so the identity names the precision and never the device.
+        backend: qqi_backend(&metadata.backend)?.to_owned(),
+        fingerprint: metadata.fingerprint.clone(),
         dimensions: DIMENSIONS,
-        source: format!("QQI model {model} from the cidx model cache"),
+        source: format!(
+            "QQI model {model} from the cidx model cache on {}{}",
+            device_name(device),
+            fell_back.unwrap_or_default()
+        ),
         pairing: None,
     };
     Ok((Engine::Qqi(Box::new(qqi)), identity))
@@ -372,6 +492,108 @@ fn device_identity(backend: FullBackend) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_places_one_shot_work_on_the_cpu_and_sustained_work_on_mlx() {
+        use gemlet::QqiDevice::{Cpu, Mlx};
+        use {MlxSupport::*, QqiDevice::*, Workload::*};
+        let unasked = || -> MlxSupport { panic!("asked whether MLX is ready") };
+        for workload in [OneShot, Sustained] {
+            assert_eq!(place_light(QqiDevice::Cpu, workload, unasked), Ok(Cpu));
+        }
+        assert_eq!(place_light(Auto, OneShot, unasked), Ok(Cpu));
+        for (support, sustained) in [(Ready, Mlx), (NoGpu, Cpu), (NotBuilt, Cpu)] {
+            assert_eq!(place_light(Auto, Sustained, || support), Ok(sustained));
+        }
+        for workload in [OneShot, Sustained] {
+            let forced = |support| place_light(QqiDevice::Mlx, workload, move || support);
+            assert_eq!(forced(Ready), Ok(Mlx));
+            assert_eq!(
+                forced(NotBuilt).unwrap_err(),
+                "CIDX_QQI_DEVICE=mlx needs a cidx built with --features mlx"
+            );
+            assert_eq!(
+                forced(NoGpu).unwrap_err(),
+                "CIDX_QQI_DEVICE=mlx, but MLX cannot reach a Metal GPU on this machine"
+            );
+        }
+    }
+
+    #[test]
+    fn light_device_follows_this_build() {
+        let preferred = gemlet::QqiDevice::preferred();
+        assert_eq!(cfg!(feature = "mlx"), mlx_support() != MlxSupport::NotBuilt);
+        for workload in [Workload::OneShot, Workload::Sustained] {
+            assert_eq!(
+                light_device(QqiDevice::Cpu, workload),
+                Ok(gemlet::QqiDevice::Cpu)
+            );
+            let forced = light_device(QqiDevice::Mlx, workload);
+            if cfg!(not(feature = "mlx")) {
+                assert_eq!(
+                    forced.unwrap_err(),
+                    "CIDX_QQI_DEVICE=mlx needs a cidx built with --features mlx"
+                );
+            } else if preferred == gemlet::QqiDevice::Mlx {
+                assert_eq!(forced, Ok(gemlet::QqiDevice::Mlx));
+            } else {
+                assert!(forced.is_err());
+            }
+        }
+        assert_eq!(
+            light_device(QqiDevice::Auto, Workload::OneShot),
+            Ok(gemlet::QqiDevice::Cpu)
+        );
+        assert_eq!(
+            light_device(QqiDevice::Auto, Workload::Sustained),
+            Ok(preferred)
+        );
+    }
+
+    #[test]
+    fn only_auto_falls_back_to_the_cpu_when_mlx_fails_to_load() {
+        use gemlet::QqiDevice::{Cpu, Mlx};
+        assert_eq!(mlx_fallback(QqiDevice::Auto, Mlx), Some(Cpu));
+        assert_eq!(mlx_fallback(QqiDevice::Auto, Cpu), None);
+        assert_eq!(mlx_fallback(QqiDevice::Mlx, Mlx), None);
+        assert_eq!(mlx_fallback(QqiDevice::Cpu, Cpu), None);
+
+        let attempts = std::cell::RefCell::new(Vec::new());
+        let mlx_fails = |device| {
+            attempts.borrow_mut().push(device);
+            match device {
+                Mlx => Err("no usable Metal device"),
+                Cpu => Ok("cpu engine"),
+            }
+        };
+        assert_eq!(
+            load_with_fallback(Mlx, Some(Cpu), mlx_fails),
+            Ok(("cpu engine", Cpu, Some("no usable Metal device")))
+        );
+        assert_eq!(attempts.take(), [Mlx, Cpu]);
+        assert_eq!(
+            load_with_fallback(Mlx, None, mlx_fails),
+            Err("no usable Metal device")
+        );
+        assert_eq!(attempts.take(), [Mlx]);
+        assert_eq!(
+            load_with_fallback(Cpu, None, mlx_fails),
+            Ok(("cpu engine", Cpu, None))
+        );
+        assert_eq!(attempts.take(), [Cpu]);
+        let both_fail = |device| -> Result<(), _> { Err(device) };
+        assert_eq!(load_with_fallback(Mlx, Some(Cpu), both_fail), Err(Cpu));
+    }
+
+    #[test]
+    fn light_indexes_stay_keyed_on_qqi_f32() {
+        assert_eq!(gemlet::Qqi::BACKEND, QQI_BACKEND);
+        assert_eq!(qqi_backend("qqi/f32").unwrap(), "qqi/f32");
+        for reported in ["qqi/cpu/aarch64", "qqi/bf16", ""] {
+            let error = qqi_backend(reported).unwrap_err().to_string();
+            assert!(error.contains(&format!("{reported:?}")), "{error}");
+        }
+    }
 
     /// A vector that differs for every text, so a vector in the wrong place shows.
     fn embed_texts(texts: &[String]) -> Result<Vec<Vec<f32>>, String> {

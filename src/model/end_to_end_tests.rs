@@ -108,6 +108,7 @@ impl Fixture {
             "CIDX_INDEX_MODEL",
             "CIDX_QUERY_MODEL",
             "CIDX_EMBED_THREADS",
+            "CIDX_QQI_DEVICE",
         ] {
             child.env_remove(name);
         }

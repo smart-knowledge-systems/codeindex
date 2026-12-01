@@ -350,7 +350,12 @@ fn config_reports_sources_and_reads_schema_without_creating_an_index() {
     assert_eq!(report["schema_version"], schema);
     assert_eq!(
         report["embed_threads"],
-        serde_json::json!({"value": 3, "source": "CIDX_EMBED_THREADS", "post_commit": 3})
+        serde_json::json!({
+            "value": 3,
+            "source": "CIDX_EMBED_THREADS",
+            "applies_to": "cpu",
+            "post_commit": 3,
+        })
     );
     assert_eq!(report["database_backend"]["source"], "--db");
     assert_eq!(
@@ -402,7 +407,65 @@ fn config_reports_sources_and_reads_schema_without_creating_an_index() {
         serde_json::json!({
             "value": null,
             "source": "CIDX_EMBED_THREADS",
+            "applies_to": "cpu",
             "error": "CIDX_EMBED_THREADS: expected a whole number of threads from 1, got \"0\"",
+        })
+    );
+
+    let device = |value: Option<&str>| {
+        let mut command = cidx(&root, &["config", "--json"]);
+        match value {
+            Some(value) => command.env("CIDX_QQI_DEVICE", value),
+            None => command.env_remove("CIDX_QQI_DEVICE"),
+        };
+        json(&command.output().unwrap())["qqi_device"].clone()
+    };
+    let no_runtime = "this cidx has no light model runtime; build it with --features inference";
+    let unset = device(None);
+    assert_eq!(unset["value"], "auto");
+    assert_eq!(unset["source"], "default");
+    if cfg!(feature = "inference") {
+        assert_eq!(unset["one_shot"], "cpu");
+        let sustained = if cfg!(feature = "mlx") {
+            unset["sustained"].as_str().unwrap()
+        } else {
+            "cpu"
+        };
+        assert!(["cpu", "mlx"].contains(&sustained), "{unset}");
+        assert_eq!(unset["sustained"], sustained);
+        let fallback = (sustained == "mlx").then_some("cpu");
+        assert_eq!(unset["fallback"].as_str(), fallback, "{unset}");
+    } else {
+        assert_eq!(unset["error"], no_runtime);
+    }
+    let cpu = if cfg!(feature = "inference") {
+        serde_json::json!({
+            "value": "cpu",
+            "source": "CIDX_QQI_DEVICE",
+            "one_shot": "cpu",
+            "sustained": "cpu",
+        })
+    } else {
+        serde_json::json!({"value": "cpu", "source": "CIDX_QQI_DEVICE", "error": no_runtime})
+    };
+    assert_eq!(device(Some("cpu")), cpu);
+    if cfg!(not(feature = "mlx")) {
+        let error = if cfg!(feature = "inference") {
+            "CIDX_QQI_DEVICE=mlx needs a cidx built with --features mlx"
+        } else {
+            no_runtime
+        };
+        assert_eq!(
+            device(Some("mlx")),
+            serde_json::json!({"value": "mlx", "source": "CIDX_QQI_DEVICE", "error": error})
+        );
+    }
+    assert_eq!(
+        device(Some("gpu")),
+        serde_json::json!({
+            "value": null,
+            "source": "CIDX_QQI_DEVICE",
+            "error": "CIDX_QQI_DEVICE: expected auto, cpu or mlx, got \"gpu\"",
         })
     );
 

@@ -14,7 +14,8 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::model_settings::{
-    ConfiguredModel, ModelFlags, ModelSettings, Origin, THREADS_ENV, WriteLoad, embed_threads,
+    ConfiguredModel, ModelFlags, ModelSettings, Origin, QQI_DEVICE_ENV, QqiDevice, THREADS_ENV,
+    Workload, WriteLoad, embed_threads, qqi_device,
 };
 use crate::{StoreArgs, location, models, storage, walker, write_report};
 #[cfg(feature = "inference")]
@@ -134,6 +135,7 @@ struct ConfigReport {
     index_model: ConfiguredModel,
     query_model: ConfiguredModel,
     embed_threads: EmbedThreads,
+    qqi_device: LightDevice,
     model_base_url: Setting<String>,
     schema_version: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -229,6 +231,7 @@ impl Config {
             index_model: ConfiguredModel::new(models.index_model, self.local.model_dir.as_deref()),
             query_model: ConfiguredModel::new(models.query_model, self.local.model_dir.as_deref()),
             embed_threads: EmbedThreads::configured(),
+            qqi_device: LightDevice::configured(),
             model_base_url,
             schema_version,
             schema_error,
@@ -246,6 +249,8 @@ impl Config {
 struct EmbedThreads {
     value: Option<NonZeroUsize>,
     source: Origin,
+    /// The light model's device these threads serve; on MLX each batch is one call on one thread.
+    applies_to: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     post_commit: Option<NonZeroUsize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -260,16 +265,88 @@ impl EmbedThreads {
             Ok((every, post_commit)) => Self {
                 value: Some(every.value),
                 source: every.source,
+                applies_to: "cpu",
                 post_commit: Some(post_commit.value),
                 error: None,
             },
             Err(error) => Self {
                 value: None,
                 source: Origin::Env(THREADS_ENV),
+                applies_to: "cpu",
                 post_commit: None,
                 error: Some(error.to_string()),
             },
         }
+    }
+}
+
+/// The device `CIDX_QQI_DEVICE` asks for, and the device the light model loads on for one-shot
+/// and for sustained commands, or why it cannot load.
+#[derive(Serialize)]
+struct LightDevice {
+    value: Option<QqiDevice>,
+    source: Origin,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    one_shot: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sustained: Option<&'static str>,
+    /// The device a light model retries on when `auto` chose MLX and MLX fails to load it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fallback: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+impl LightDevice {
+    fn configured() -> Self {
+        let requested = match qqi_device() {
+            Ok(requested) => requested,
+            Err(error) => {
+                return Self {
+                    value: None,
+                    source: Origin::Env(QQI_DEVICE_ENV),
+                    one_shot: None,
+                    sustained: None,
+                    fallback: None,
+                    error: Some(error.to_string()),
+                };
+            }
+        };
+        let placed = [Workload::OneShot, Workload::Sustained]
+            .map(|workload| Self::resolve(requested.value, workload));
+        let [one_shot, sustained] = placed
+            .clone()
+            .map(|placed| placed.ok().map(|(device, _)| device));
+        Self {
+            value: Some(requested.value),
+            source: requested.source,
+            one_shot,
+            sustained,
+            fallback: placed.iter().flatten().find_map(|&(_, fallback)| fallback),
+            error: placed.into_iter().find_map(Result::err),
+        }
+    }
+
+    /// The device for `workload` and the device it falls back to.
+    #[cfg(feature = "inference")]
+    fn resolve(
+        requested: QqiDevice,
+        workload: Workload,
+    ) -> Result<(&'static str, Option<&'static str>), String> {
+        use crate::model::{device_name, light_device, mlx_fallback};
+        let device = light_device(requested, workload)?;
+        Ok((
+            device_name(device),
+            mlx_fallback(requested, device).map(device_name),
+        ))
+    }
+
+    #[cfg(not(feature = "inference"))]
+    fn resolve(
+        _requested: QqiDevice,
+        _workload: Workload,
+    ) -> Result<(&'static str, Option<&'static str>), String> {
+        Err("this cidx has no light model runtime; build it with --features inference".to_owned())
     }
 }
 
@@ -557,7 +634,7 @@ impl Setup {
     #[cfg(feature = "inference")]
     fn load_model(&self) -> Result<(Embedder, storage::IndexIdentity), Box<dyn Error>> {
         let model_dir = self.local.model_dir.as_deref();
-        let models = self.local.models()?;
+        let models = self.local.models()?.for_workload(Workload::Sustained);
         crate::model::load_index(&models, model_dir).map_err(|error| {
             if model_dir.is_some() {
                 io::Error::other(format!("setup could not use the selected model: {error}")).into()
