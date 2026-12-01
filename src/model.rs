@@ -81,8 +81,9 @@ impl Embedder {
     }
 
     /// Embeds each batch as one model call and returns every input's vector in input order. An
-    /// engine that embeds each input on its own runs its batches on [`embed_threads`] threads
-    /// without changing a vector; the full model runs them one after another.
+    /// engine that embeds each input on its own on the CPU runs its batches on [`embed_threads`]
+    /// threads without changing a vector. The full model and QQI on MLX run them one after
+    /// another, each batch a single call to the device.
     pub(crate) fn embed_batches(
         &self,
         batches: &[Vec<Input<'_>>],
@@ -102,17 +103,17 @@ impl Embedder {
     fn independent(&self) -> Option<Independent<'_>> {
         match &self.engine {
             Engine::Full(_) => None,
-            Engine::Qqi(model) => Some(Independent::Qqi(model)),
+            Engine::Qqi(model) => model.cpu().map(Independent::Qqi),
             #[cfg(test)]
             Engine::Fixture(_) => Some(Independent::Fixture),
         }
     }
 }
 
-/// An engine whose vector for an input cannot depend on what shares its batch or thread.
+/// A CPU engine whose vector for an input cannot depend on what shares its batch or thread.
 #[derive(Clone, Copy)]
 enum Independent<'a> {
-    Qqi(&'a gemlet::Qqi),
+    Qqi(gemlet::CpuQqi<'a>),
     #[cfg(test)]
     Fixture,
 }
@@ -294,19 +295,30 @@ fn load_full(
     Ok((Engine::Full(Box::new(model)), identity))
 }
 
+/// The name diagnostics give a light model's device.
+fn device_name(device: gemlet::QqiDevice) -> &'static str {
+    match device {
+        gemlet::QqiDevice::Cpu => "cpu",
+        gemlet::QqiDevice::Mlx => "mlx",
+    }
+}
+
 fn load_qqi(model: &ModelRef, path: &Path) -> Result<(Engine, IndexIdentity), Box<dyn Error>> {
-    let qqi = gemlet::Qqi::load(Some(path), true)?;
-    let fingerprint = qqi
+    let device = gemlet::QqiDevice::preferred();
+    let qqi = gemlet::Qqi::load(Some(path), device, true)?;
+    let metadata = qqi
         .identity()
-        .ok_or_else(|| io::Error::other("gemlet model identity is missing"))?
-        .fingerprint
-        .clone();
+        .ok_or_else(|| io::Error::other("gemlet model identity is missing"))?;
     let identity = IndexIdentity {
-        // QQI computes on the CPU, so its vectors depend on the architecture alone.
-        backend: format!("qqi/cpu/{}", std::env::consts::ARCH),
-        fingerprint,
+        // Every QQI device computes in f32 within the tolerance gemlet's golden vectors check,
+        // so the identity names the precision and never the device.
+        backend: metadata.backend.clone(),
+        fingerprint: metadata.fingerprint.clone(),
         dimensions: DIMENSIONS,
-        source: format!("QQI model {model} from the cidx model cache"),
+        source: format!(
+            "QQI model {model} from the cidx model cache on {}",
+            device_name(device)
+        ),
         pairing: None,
     };
     Ok((Engine::Qqi(Box::new(qqi)), identity))

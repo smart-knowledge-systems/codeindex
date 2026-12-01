@@ -1192,7 +1192,7 @@ mod tests {
                 .collect()
         };
         let query_model = |fingerprint: &str, dimensions, compatible| IndexIdentity {
-            backend: "qqi/cpu/fixture".into(),
+            backend: "qqi/f32".into(),
             fingerprint: fingerprint.into(),
             dimensions,
             source: "fixture query model".into(),
