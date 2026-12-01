@@ -77,6 +77,7 @@ fn classify(
 struct SelectedRoots {
     roots: Vec<String>,
     skipped_unregistered: usize,
+    local_host: Option<String>,
     skipped_other_host: Option<String>,
 }
 
@@ -84,10 +85,10 @@ fn select_roots(
     scope: PruneScope<'_>,
     candidates: Vec<(String, Option<String>)>,
 ) -> io::Result<SelectedRoots> {
-    let mut local_host = None;
     let mut selected = SelectedRoots {
         roots: Vec::new(),
         skipped_unregistered: 0,
+        local_host: None,
         skipped_other_host: None,
     };
     for (root, owner) in candidates {
@@ -97,17 +98,21 @@ fn select_roots(
                 selected.skipped_unregistered += 1;
                 false
             }
-            Some(_) if scope.include_other_hosts => true,
             Some(owner) => {
-                if local_host.is_none() {
-                    local_host = Some((scope.host)()?);
+                if selected.local_host.is_none() {
+                    selected.local_host = Some((scope.host)()?);
                 }
-                let owned_locally = local_host.as_deref() == Some(owner.as_str());
-                if !owned_locally && scope.root.is_some() {
-                    selected.skipped_other_host =
-                        Some(super::registry::host_prefix(&owner).to_owned());
+                if selected.local_host.as_deref() == Some(owner.as_str())
+                    || scope.include_other_hosts
+                {
+                    true
+                } else {
+                    if scope.root.is_some() {
+                        selected.skipped_other_host =
+                            Some(super::registry::host_prefix(&owner).to_owned());
+                    }
+                    false
                 }
-                owned_locally
             }
         };
         if include {
@@ -179,6 +184,7 @@ fn prune_sqlite(
         .collect::<Result<_, _>>()?;
     let SelectedRoots {
         roots: scoped,
+        local_host,
         skipped_unregistered,
         skipped_other_host,
     } = select_roots(scope, candidates)?;
@@ -235,10 +241,13 @@ fn prune_sqlite(
         "DELETE FROM repositories WHERE root IN (SELECT root FROM temp.dead_roots)",
         [],
     )?;
-    if scope.include_other_hosts {
+    if scope.include_other_hosts
+        && let Some(host) = local_host
+    {
         transaction.execute(
-            "DELETE FROM repository_registry WHERE root IN (SELECT root FROM temp.dead_roots)",
-            [],
+            "DELETE FROM repository_registry
+             WHERE host != ?1 AND root IN (SELECT root FROM temp.dead_roots)",
+            [&host],
         )?;
     }
     let keyword_rows = transaction.execute(
@@ -323,6 +332,7 @@ fn prune_postgres(
         .collect::<Result<_, postgres::Error>>()?;
     let SelectedRoots {
         roots: scoped,
+        local_host,
         skipped_unregistered,
         skipped_other_host,
     } = select_roots(scope, candidates)?;
@@ -374,10 +384,12 @@ fn prune_postgres(
         "DELETE FROM cidx_rust.repositories WHERE root = ANY($1)",
         &[&dead],
     )?;
-    if scope.include_other_hosts {
+    if scope.include_other_hosts
+        && let Some(host) = local_host
+    {
         transaction.execute(
-            "DELETE FROM cidx_rust.repository_registry WHERE root = ANY($1)",
-            &[&dead],
+            "DELETE FROM cidx_rust.repository_registry WHERE host != $2 AND root = ANY($1)",
+            &[&dead, &host],
         )?;
     }
     if dry_run {

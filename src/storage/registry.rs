@@ -796,11 +796,20 @@ pub(super) mod tests {
         )
         .unwrap();
         register(target, &remote, true).unwrap();
+        shared_checks::write(
+            target,
+            root,
+            &identity,
+            ModelPolicy::RequireMatch,
+            &full_write(vec![shared_checks::commit("local snapshot")]),
+        )
+        .unwrap();
+        register(target, &local, true).unwrap();
         for dry_run in [true, false] {
             let report = storage::prune(
                 target,
                 PruneScope {
-                    root: Some(foreign),
+                    root: None,
                     host: &|| Ok(host.clone()),
                     include_unregistered: false,
                     include_other_hosts: true,
@@ -809,9 +818,11 @@ pub(super) mod tests {
                 |_| RootPresence::Missing,
             )
             .unwrap();
-            assert_eq!(report.roots, [foreign]);
+            assert_eq!(report.roots, [foreign, root]);
             assert_eq!(named(target, &remote.name).is_ok(), dry_run);
             assert_eq!(snapshot(foreign).is_some(), dry_run);
+            assert!(named(target, &local.name).is_ok());
+            assert_eq!(snapshot(root).is_some(), dry_run);
         }
         if let Target::Sqlite(path) = target {
             let db = rusqlite::Connection::open(path).unwrap();

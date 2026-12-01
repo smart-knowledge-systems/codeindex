@@ -536,6 +536,27 @@ fn prune_requires_force_to_delete_another_hosts_snapshot() {
     assert_eq!(skipped["skipped_other_host"], "other-host");
     assert_eq!(skipped["roots"], serde_json::json!([]));
 
+    let root = fixture.repository.to_str().unwrap();
+    let add = cidx(&["repo", "add", root, "--db", db_path, "--name", "local"]);
+    assert!(
+        add.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    let local_gone = fixture.repository.with_file_name("local");
+    let local_gone = local_gone.to_str().unwrap();
+    db.execute(
+        "INSERT INTO repositories (root, backend, fingerprint, dimensions)
+         VALUES (?1, 'fixture', 'one', 2)",
+        [local_gone],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE repository_registry SET root = ?1 WHERE name = 'local'",
+        [local_gone],
+    )
+    .unwrap();
+
     let prune = |extra: &[&str]| {
         let mut args = vec!["--all-roots", "--include-other-hosts", "--json"];
         args.extend_from_slice(extra);
@@ -546,13 +567,23 @@ fn prune_requires_force_to_delete_another_hosts_snapshot() {
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("requires --force"));
     assert_eq!(
         json(&prune(&["--dry-run"]))["roots"],
-        serde_json::json!([gone])
+        serde_json::json!([local_gone, gone])
     );
     assert_eq!(
         json(&prune(&["--force"]))["roots"],
-        serde_json::json!([gone])
+        serde_json::json!([local_gone, gone])
     );
     assert_eq!(json(&prune(&["--dry-run"]))["roots"], serde_json::json!([]));
+    let remaining: String = db
+        .query_row("SELECT root FROM repository_registry", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(remaining, local_gone);
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM repository_registry", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 1);
 }
 
 #[test]
