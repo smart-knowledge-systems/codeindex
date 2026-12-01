@@ -335,21 +335,16 @@ fn search_and_check_accept_only_a_query_model_that_declares_the_index_model() {
     };
     assert_eq!(found["isError"], false, "{found}");
 
-    let model_policy = |flags: &[&str]| {
+    let cli_model_policy = |flags: &[&str]| {
         let output = fixture.cidx("check", &[&["--json"][..], flags].concat());
-        let report: Value = serde_json::from_slice(
-            &output.stdout[output.stdout.iter().position(|b| *b == b'{').unwrap()..],
+        model_policy(
+            &serde_json::from_slice(
+                &output.stdout[output.stdout.iter().position(|b| *b == b'{').unwrap()..],
+            )
+            .unwrap(),
         )
-        .unwrap();
-        report["results"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|result| result["policy"] == "model")
-            .unwrap()
-            .clone()
     };
-    let mismatched = model_policy(&incompatible);
+    let mismatched = cli_model_policy(&incompatible);
     assert_eq!(mismatched["outcome"], "fail", "{mismatched}");
     assert!(
         mismatched["message"]
@@ -358,7 +353,61 @@ fn search_and_check_accept_only_a_query_model_that_declares_the_index_model() {
             .contains("cannot search this index"),
         "{mismatched}"
     );
-    assert_eq!(model_policy(&compatible)["outcome"], "pass");
+    assert_eq!(cli_model_policy(&compatible)["outcome"], "pass");
+}
+
+fn model_policy(report: &Value) -> Value {
+    report["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|result| result["policy"] == "model")
+        .unwrap()
+        .clone()
+}
+
+fn mcp_model_policy(result: &Value) -> Value {
+    assert_eq!(result["isError"], false, "{result}");
+    model_policy(&serde_json::from_str(tool_text(result)).unwrap())
+}
+
+#[test]
+fn mcp_checks_a_split_pair_and_reindexes_with_the_separate_index_model() {
+    let fixture = Fixture::new();
+    succeeded(&fixture.cidx("index", &["--index-model", FULL]));
+    let before = fixture.snapshot();
+    std::fs::write(fixture.repository.join("a.rs"), "fn changed() {}\n").unwrap();
+    let check = json!({"name": "check", "arguments": {}});
+    let compatible = ["--index-model", FULL, "--query-model", LIGHT];
+
+    let [mismatched] = &mcp_calls(
+        &fixture,
+        &["--index-model", FULL, "--query-model", OTHER],
+        std::slice::from_ref(&check),
+    )[..] else {
+        unreachable!("one call");
+    };
+    let mismatched = mcp_model_policy(mismatched);
+    assert_eq!(mismatched["outcome"], "fail", "{mismatched}");
+    assert_eq!(mismatched["severity"], "error", "{mismatched}");
+
+    let [matched, reindexed, found] = &mcp_calls(
+        &fixture,
+        &compatible,
+        &[
+            check.clone(),
+            json!({"name": "reindexFiles", "arguments": {"paths": ["a.rs"]}}),
+            json!({"name": "search", "arguments": {"query": "changed"}}),
+        ],
+    )[..] else {
+        unreachable!("three calls");
+    };
+    assert_eq!(mcp_model_policy(matched)["outcome"], "pass");
+    assert_eq!(reindexed["isError"], false, "{reindexed}");
+    assert_eq!(found["isError"], false, "{found}");
+    let after = fixture.snapshot();
+    assert_eq!(after["fingerprint"], fixture.fingerprint(FULL));
+    assert_ne!(after["generation"], before["generation"]);
 }
 
 #[test]
