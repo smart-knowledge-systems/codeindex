@@ -201,6 +201,24 @@ fn config_reports_sources_and_reads_schema_without_creating_an_index() {
         "https://models.example.invalid"
     );
     assert_eq!(fs::read(&db).unwrap(), before);
+
+    fs::write(root.join("notes.db"), "not a database").unwrap();
+    let output = cidx(&root, &["config", "--json", "--db", "notes.db"])
+        .output()
+        .unwrap();
+    let error = json(&output)["schema_error"].as_str().unwrap().to_owned();
+    assert!(
+        error.starts_with("could not read the index schema: "),
+        "{error}"
+    );
+    assert!(error.len() > "could not read the index schema: ".len());
+
+    let output = cidx(&root, &["config", "--json", "--postgres"])
+        .output()
+        .unwrap();
+    let report = json(&output);
+    assert_eq!(report["database_url_present"]["value"], false);
+    assert_eq!(report["schema_error"], "CIDX_DATABASE_URL is not set");
 }
 
 #[test]

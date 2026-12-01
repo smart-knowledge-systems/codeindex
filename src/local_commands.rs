@@ -122,7 +122,7 @@ struct ConfigReport {
     model_base_url: Setting<String>,
     schema_version: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    schema_error: Option<&'static str>,
+    schema_error: Option<String>,
 }
 
 impl Config {
@@ -138,12 +138,16 @@ impl Config {
         let connection = env::var_os("CIDX_DATABASE_URL");
         let database_url_present = Setting::new(connection.is_some(), "CIDX_DATABASE_URL");
         let (database_backend, database_path, schema) = if self.local.store.postgres {
+            // A PostgreSQL error can echo the connection string, so it is reported generically.
             let schema = match connection {
                 Some(url) => url
                     .into_string()
-                    .map_err(|_| "CIDX_DATABASE_URL must use UTF-8")
-                    .and_then(|url| read_schema(storage::Target::Postgres(&url), key)),
-                None => Ok(None),
+                    .map_err(|_| "CIDX_DATABASE_URL must use UTF-8".to_owned())
+                    .and_then(|url| {
+                        read_schema(storage::Target::Postgres(&url), key)
+                            .map_err(|_| "could not read the index schema".to_owned())
+                    }),
+                None => Err("CIDX_DATABASE_URL is not set".to_owned()),
             };
             (Setting::new("postgres", "--postgres"), None, schema)
         } else {
@@ -151,7 +155,8 @@ impl Config {
                 Some(db) => (storage::resolve_sqlite_search_path(&db)?, "--db"),
                 None => (default_sqlite_path.clone(), "default"),
             };
-            let schema = read_schema(storage::Target::Sqlite(&db), key);
+            let schema = read_schema(storage::Target::Sqlite(&db), key)
+                .map_err(|error| format!("could not read the index schema: {error}"));
             (
                 Setting::new("sqlite", source),
                 Some(Setting::new(db, source)),
@@ -208,10 +213,8 @@ impl Config {
     }
 }
 
-fn read_schema(target: storage::Target<'_>, key: &str) -> Result<Option<i32>, &'static str> {
-    storage::read_state(target, key)
-        .map(|state| state.map(|state| state.schema_version))
-        .map_err(|_| "could not read the index schema")
+fn read_schema(target: storage::Target<'_>, key: &str) -> Result<Option<i32>, Box<dyn Error>> {
+    Ok(storage::read_state(target, key)?.map(|state| state.schema_version))
 }
 
 impl ConfigReport {
