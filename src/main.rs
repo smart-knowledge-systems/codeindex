@@ -950,12 +950,14 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
         }
         Command::Init { db, postgres } => {
             if postgres {
-                initialize(storage::Target::Postgres(&location::database_url()?))
+                write_report(&initialize(storage::Target::Postgres(
+                    &location::database_url()?,
+                ))?)
             } else {
                 let db = db
                     .as_deref()
                     .unwrap_or_else(|| Path::new(location::DEFAULT_SQLITE_NAME));
-                initialize(storage::Target::Sqlite(db))
+                write_report(&initialize(storage::Target::Sqlite(db))?)
             }
         }
         Command::Index {
@@ -1467,12 +1469,11 @@ fn run_model(command: ModelCommand) -> Result<(), Box<dyn Error>> {
     }
 }
 
-fn initialize(target: storage::Target<'_>) -> Result<(), Box<dyn Error>> {
-    let report = match target {
-        storage::Target::Sqlite(path) => storage::init_sqlite(path)?,
-        storage::Target::Postgres(connection) => storage::init_postgres(connection)?,
-    };
-    write_report(&report)
+fn initialize(target: storage::Target<'_>) -> Result<storage::InitReport, Box<dyn Error>> {
+    match target {
+        storage::Target::Sqlite(path) => storage::init_sqlite(path),
+        storage::Target::Postgres(connection) => storage::init_postgres(connection),
+    }
 }
 
 #[cfg(feature = "inference")]
@@ -1525,10 +1526,18 @@ fn install_hook(
     model_dir: Option<&Path>,
     force: bool,
 ) -> Result<(), Box<dyn Error>> {
+    let (paths, spec) = prepare_hook(location, store, model_dir)?;
+    write_report(&hooks::install(&paths, &spec, force)?)
+}
+
+fn prepare_hook(
+    location: &location::Location,
+    store: &StoreArgs,
+    model_dir: Option<&Path>,
+) -> Result<(hooks::HookPaths, hooks::HookSpec), Box<dyn Error>> {
     let spec = hook_spec(location, store, model_dir)?;
     hooks::require_default_hooks(&location.root, &spec)?;
-    let paths = hooks::locate(&location.root)?;
-    write_report(&hooks::install(&paths, &spec, force)?)
+    Ok((hooks::locate(&location.root)?, spec))
 }
 
 #[cfg(feature = "inference")]

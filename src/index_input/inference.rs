@@ -162,14 +162,10 @@ fn update_budget(
                 "the index was chunked by a different cidx version. Run cidx index to rebuild it",
             )
         })?;
-    let stored = usize::try_from(stored)?;
-    match requested {
-        Some(requested) if requested != stored => Err(io::Error::other(format!(
-            "--max-tokens {requested} differs from the {stored} the index was built with. Omit it, or run cidx index --max-tokens {requested} to rebuild"
-        ))
-        .into()),
-        _ => Ok(stored),
-    }
+    Ok(super::require_token_budget(
+        usize::try_from(stored)?,
+        requested,
+    )?)
 }
 
 fn write(
@@ -208,7 +204,7 @@ pub(crate) fn persist(
     persist_with(location, &model, &identity, max_tokens, policy, written_at)
 }
 
-fn persist_with(
+pub(crate) fn persist_with(
     location: &Location,
     model: &impl DocumentModel,
     identity: &IndexIdentity,

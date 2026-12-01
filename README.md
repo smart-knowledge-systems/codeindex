@@ -92,12 +92,12 @@ cargo run -- init --postgres
 ## Local setup and settings
 
 ```sh
-cidx setup [DIR] [--yes] [--dry-run] [--install-hook] [--db PATH | --postgres] [--model-dir PATH]
+cidx setup [DIR] [--yes] [--dry-run] [--install-hook] [--db PATH | --postgres] [--model-dir PATH] [--max-tokens N]
 cidx config [DIR] [--json] [--db PATH | --postgres] [--model-dir PATH]
 cidx --llm
 ```
 
-`setup` prints its plan, checks the environment with `doctor`, initializes the index database, fetches the default model if no local model is found, and builds a full index. Pass `--install-hook` to add the post-commit update hook after indexing. Use `--dry-run` to preview the plan or `--yes` to approve it in a script. Otherwise setup prompts on a terminal. Setup requires `mlx` or `inference`. PostgreSQL setup uses the existing local database and pgvector installation configured in `CIDX_DATABASE_URL`.
+`setup` checks for a Git repository and an inference-enabled build before showing its plan. Use `--dry-run` to preview without writing. Setup prompts on a terminal and requires `--yes` for noninteractive runs. It fetches the default model if none is found, then initializes the index database. A compatible snapshot with the same model gets an incremental update. Otherwise setup builds a full snapshot with the selected model. Setup reuses a recorded token budget and rejects a conflicting `--max-tokens`. For a new snapshot, the flag defaults to 2048. Pass `--install-hook` to check hook eligibility during planning and install the post-commit hook after indexing. PostgreSQL setup uses the local database and pgvector installation configured in `CIDX_DATABASE_URL`.
 
 `config` reports where the database and model settings come from and reads the schema version if an index exists. For PostgreSQL it reports whether `CIDX_DATABASE_URL` is set. Use `--json` for scripts. `cidx --llm` prints the embedded CLI and MCP guide.
 

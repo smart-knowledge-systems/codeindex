@@ -1,6 +1,8 @@
 use std::env;
 use std::error::Error;
-use std::io::{self, IsTerminal, Write};
+#[cfg(feature = "inference")]
+use std::io::IsTerminal;
+use std::io::{self, Write};
 use std::path::{self, Path, PathBuf};
 
 use clap::Args;
@@ -8,7 +10,10 @@ use serde::Serialize;
 #[cfg(feature = "inference")]
 use serde_json::json;
 
-use crate::{StoreArgs, health, location, models, storage, walker, write_report, write_text};
+use crate::{StoreArgs, location, models, storage, walker, write_report};
+#[cfg(feature = "inference")]
+use crate::{index_input, write_text};
+use gemlet::FullTokenizer;
 
 pub(crate) const AGENT_GUIDE: &str = include_str!("../llm.txt");
 
@@ -242,102 +247,196 @@ pub(crate) struct Setup {
     /// Install a post-commit update hook after indexing.
     #[arg(long)]
     install_hook: bool,
+    /// Token budget per chunk. Reuse the recorded budget, or default to 2048 for a new index.
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=FullTokenizer::MAX_TOKENS as i64))]
+    max_tokens: Option<u16>,
+}
+
+#[cfg(feature = "inference")]
+struct SetupPlan {
+    fetch_model: bool,
+    max_tokens: usize,
+    update: Option<storage::StoredIdentity>,
+    has_snapshot: bool,
 }
 
 impl Setup {
     pub(crate) fn run(self) -> Result<(), Box<dyn Error>> {
-        write_text(&self.plan()?)?;
-        if self.dry_run {
-            return Ok(());
-        }
-        if !self.yes {
-            confirm()?;
-        }
+        #[cfg(not(feature = "inference"))]
+        return Err(crate::embedding_unavailable());
 
-        let location = self.local.store.locate(&self.local.path)?;
-        let doctor = health::doctor(
-            &location,
-            crate::describe_model(self.local.model_dir.clone()),
-        );
-        write_text(&doctor.text())?;
-        if doctor
-            .checks
-            .iter()
-            .any(|check| !check.passed && matches!(check.check, "git" | "embedding"))
-        {
-            return Err(
-                io::Error::other("setup requires Git and an inference-enabled build").into(),
-            );
-        }
         #[cfg(feature = "inference")]
-        self.apply(&location, &doctor)?;
-        Ok(())
-    }
-
-    fn plan(&self) -> io::Result<String> {
-        let root = path::absolute(&self.local.path)?;
-        let database = if self.local.store.postgres {
-            "PostgreSQL using CIDX_DATABASE_URL".to_owned()
-        } else {
-            let db = match &self.local.store.db {
-                Some(db) => path::absolute(db)?,
-                None => root.join(location::DEFAULT_SQLITE_NAME),
-            };
-            format!("SQLite at {}", db.display())
-        };
-        let mut plan = format!("Set up {}\n  doctor\n  init ({database})\n", root.display());
-        match &self.local.model_dir {
-            Some(model) => {
-                plan.push_str(&format!(
-                    "  index (model directory {})\n",
-                    path::absolute(model)?.display()
-                ));
+        {
+            let location = self.local.store.locate(&self.local.path)?;
+            crate::hooks::git_dir(&location.root)?;
+            if self.install_hook {
+                let (paths, _) = crate::prepare_hook(
+                    &location,
+                    &self.local.store,
+                    self.local.model_dir.as_deref(),
+                )?;
+                crate::hooks::require_replaceable_hook(&paths)?;
             }
-            None => plan.push_str("  model fetch (if no local model is found)\n  index\n"),
+
+            let plan = self.plan(&location)?;
+            write_text(&self.plan_text(&location, &plan))?;
+            if self.dry_run {
+                return Ok(());
+            }
+            if !self.yes {
+                confirm()?;
+            }
+            self.apply(&location, &plan)
         }
-        if self.install_hook {
-            plan.push_str("  install-hook\n");
-        }
-        Ok(plan)
     }
 
     #[cfg(feature = "inference")]
-    fn apply(
-        &self,
-        location: &location::Location,
-        doctor: &health::DoctorReport,
-    ) -> Result<(), Box<dyn Error>> {
-        let model_dir = self.local.model_dir.as_deref();
-        let found_model = doctor
-            .checks
-            .iter()
-            .any(|check| check.check == "model" && check.passed);
-        if !found_model && (model_dir.is_some() || models::CachedModel::find().is_some()) {
-            return Err(io::Error::other("setup could not use the selected model").into());
+    fn plan(&self, location: &location::Location) -> Result<SetupPlan, Box<dyn Error>> {
+        let snapshot =
+            storage::read_state(location.target(), &location.key)?.and_then(|state| state.snapshot);
+        let coverage = snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.coverage.as_ref());
+        let requested = self.max_tokens.map(usize::from);
+        let max_tokens = match coverage.and_then(|coverage| coverage.max_tokens) {
+            Some(stored) => index_input::require_token_budget(usize::try_from(stored)?, requested)?,
+            None => requested.unwrap_or(FullTokenizer::MAX_TOKENS),
+        };
+        let has_snapshot = snapshot.is_some();
+        let update = snapshot
+            .filter(|snapshot| snapshot.lexical && snapshot.vectors)
+            .and_then(|snapshot| {
+                let coverage = snapshot.coverage?;
+                (coverage.max_tokens.is_some()
+                    && coverage.chunker_version == Some(crate::chunks::CHUNKER_VERSION))
+                .then_some(snapshot.identity)
+            });
+        let cached = self.local.model_dir.is_none() && models::CachedModel::find().is_some();
+        let fetch_model = match crate::describe_model(self.local.model_dir.clone()) {
+            Ok(_) => false,
+            Err(error) if self.local.model_dir.is_some() => {
+                return Err(io::Error::other(format!(
+                    "setup could not use the selected model: {error}"
+                ))
+                .into());
+            }
+            Err(error) if cached => {
+                return Err(io::Error::other(format!(
+                    "setup could not use cached model {}/{}: {error}",
+                    models::DEFAULT_NAME,
+                    models::DEFAULT_VERSION
+                ))
+                .into());
+            }
+            Err(_) => true,
+        };
+        Ok(SetupPlan {
+            fetch_model,
+            max_tokens,
+            update,
+            has_snapshot,
+        })
+    }
+
+    #[cfg(feature = "inference")]
+    fn plan_text(&self, location: &location::Location, plan: &SetupPlan) -> String {
+        use std::fmt::Write as _;
+
+        let database = match location.target() {
+            storage::Target::Postgres(_) => "PostgreSQL using CIDX_DATABASE_URL".to_owned(),
+            storage::Target::Sqlite(db) => format!("SQLite at {}", db.display()),
+        };
+        let mut text = format!("Set up {}\n", location.root.path().display());
+        if plan.fetch_model {
+            let _ = writeln!(
+                text,
+                "  model fetch {}/{}",
+                models::DEFAULT_NAME,
+                models::DEFAULT_VERSION
+            );
         }
+        if let Some(model) = &self.local.model_dir {
+            let _ = writeln!(text, "  model directory {}", model.display());
+        }
+        let _ = writeln!(text, "  init ({database})");
+        let action = if plan.update.is_some() {
+            "update if the model matches, otherwise rebuild the index with the selected model"
+        } else if plan.has_snapshot {
+            "index (rebuild the snapshot with the selected model)"
+        } else {
+            "index"
+        };
+        let _ = writeln!(text, "  {action} ({} tokens per chunk)", plan.max_tokens);
+        if self.install_hook {
+            text.push_str("  install-hook\n");
+        }
+        text
+    }
+
+    #[cfg(feature = "inference")]
+    fn apply(&self, location: &location::Location, plan: &SetupPlan) -> Result<(), Box<dyn Error>> {
+        let model_dir = self.local.model_dir.as_deref();
+        if plan.fetch_model {
+            models::Cache::from_env()?.fetch(
+                models::DEFAULT_NAME,
+                models::DEFAULT_VERSION,
+                None,
+                None,
+            )?;
+            write_text("Fetched the default model.\n")?;
+        }
+        let (model, identity) = crate::model::load(model_dir).map_err(|error| {
+            if model_dir.is_some() {
+                io::Error::other(format!("setup could not use the selected model: {error}"))
+            } else {
+                io::Error::other(error)
+            }
+        })?;
         location.root.ensure_current()?;
         crate::initialize(location.target())?;
-        if !found_model {
-            crate::run_model(crate::ModelCommand::Fetch {
-                name: models::DEFAULT_NAME.to_owned(),
-                version: models::DEFAULT_VERSION.to_owned(),
-                base_url: None,
-                max_bytes: None,
-            })?;
+        if plan
+            .update
+            .as_ref()
+            .is_some_and(|stored| identity.require_stored(stored).is_ok())
+        {
+            let request = index_input::UpdateRequest {
+                max_tokens: Some(plan.max_tokens),
+                ..Default::default()
+            };
+            index_input::update(
+                location,
+                &model,
+                &identity,
+                &request,
+                crate::timestamp::now_ms(),
+            )?;
+            write_text("Updated the index.\n")?;
+        } else {
+            let policy = if plan.has_snapshot {
+                storage::ModelPolicy::Replace
+            } else {
+                storage::ModelPolicy::RequireMatch
+            };
+            index_input::persist_with(
+                location,
+                &model,
+                &identity,
+                plan.max_tokens,
+                policy,
+                crate::timestamp::now_ms(),
+            )?;
+            write_text("Built the index.\n")?;
         }
-        crate::index_at(
-            location,
-            model_dir,
-            gemlet::FullTokenizer::MAX_TOKENS,
-            false,
-        )?;
         if self.install_hook {
-            crate::install_hook(location, &self.local.store, model_dir, false)?;
+            let (paths, spec) = crate::prepare_hook(location, &self.local.store, model_dir)?;
+            crate::hooks::install(&paths, &spec, false)?;
+            write_text("Post-commit hook is ready.\n")?;
         }
         Ok(())
     }
 }
 
+#[cfg(feature = "inference")]
 fn confirm() -> io::Result<()> {
     let stdin = io::stdin();
     if !stdin.is_terminal() {

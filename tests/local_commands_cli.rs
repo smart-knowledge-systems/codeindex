@@ -1,19 +1,32 @@
-use std::fs;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::{env, fs};
 
 use serde_json::Value;
 use tempfile::TempDir;
 
 fn cidx(scratch: &Path, args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_cidx"));
+    let mut command = isolated_command(env!("CARGO_BIN_EXE_cidx"), scratch);
     command
-        .current_dir(scratch)
         .env_remove("CIDX_DATABASE_URL")
         .env_remove("CIDX_MODEL_BASE_URL")
         .env("CIDX_DATA_DIR", scratch.join("data"))
         .stdin(Stdio::null())
         .args(args);
+    command
+}
+
+fn isolated_command(program: &str, scratch: &Path) -> Command {
+    let mut command = Command::new(program);
+    for (key, _) in env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"GIT_") {
+            command.env_remove(key);
+        }
+    }
+    command
+        .current_dir(scratch)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
     command
 }
 
@@ -227,45 +240,157 @@ fn llm_prints_the_embedded_agent_guide() {
     assert_eq!(stdout(&output), include_str!("../llm.txt"));
 }
 
+#[cfg(not(feature = "inference"))]
 #[test]
-fn setup_previews_and_requires_noninteractive_approval() {
+fn setup_checks_the_embedding_build_before_prompting() {
     let scratch = TempDir::new().unwrap();
-    let root = scratch.path();
-    let output = cidx(root, &["setup", "future", "--dry-run", "--install-hook"])
-        .output()
-        .unwrap();
-    let plan = stdout(&output);
-    let directory = root.canonicalize().unwrap().join("future");
-    assert!(plan.contains(&format!(
-        "Set up {}\n  doctor\n  init (SQLite at {})\n  model fetch (if no local model is found)\n  index\n  install-hook\n",
-        directory.display(),
-        directory.join(".cidx-rust.db").display()
-    )));
-
-    let output = cidx(root, &["setup", "future", "--install-hook"])
+    let output = cidx(scratch.path(), &["setup", "--dry-run"])
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert_eq!(std::str::from_utf8(&output.stdout).unwrap(), plan);
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Pass --yes"));
-    assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--features mlx or inference"));
+    assert!(output.stdout.is_empty());
+}
+
+#[cfg(feature = "inference")]
+fn git(root: &Path, args: &[&str]) {
+    let output = isolated_command("git", root).args(args).output().unwrap();
+    stdout(&output);
+}
+
+#[cfg(feature = "inference")]
+fn init_repository(root: &Path) {
+    git(root, &["init", "--quiet", "--template="]);
+    fs::create_dir(root.join(".git/hooks")).unwrap();
+}
+
+#[cfg(feature = "inference")]
+fn setup(root: &Path, flags: &[&str]) -> Command {
+    let mut command = cidx(root, &["setup"]);
+    command.env_remove("HOME").args(flags);
+    command
+}
+
+#[cfg(feature = "inference")]
+fn no_setup_writes(root: &Path) {
+    for path in [".cidx-rust.db", "data", ".git/hooks/post-commit"] {
+        assert!(!root.join(path).exists(), "unexpected {path}");
+    }
 }
 
 #[cfg(feature = "inference")]
 #[test]
-fn setup_with_a_tokenizer_reaches_indexing_before_installing_a_hook() {
+fn setup_previews_and_requires_noninteractive_approval() {
     let scratch = TempDir::new().unwrap();
     let root = scratch.path();
-    let git = Command::new("git")
-        .args(["init", "--quiet", "--template="])
-        .current_dir(root)
+
+    let output = setup(root, &["--dry-run"]).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Git repository"));
+    assert!(output.stdout.is_empty());
+
+    init_repository(root);
+    let output = setup(root, &["--dry-run", "--install-hook"])
         .output()
         .unwrap();
-    assert!(
-        git.status.success(),
-        "{}",
-        String::from_utf8_lossy(&git.stderr)
+    let plan = stdout(&output);
+    assert!(plan.contains("model fetch embeddinggemma-2/1"));
+    assert!(plan.contains("init (SQLite at "));
+    assert!(plan.contains("index (2048 tokens per chunk)"));
+    assert!(plan.contains("install-hook"));
+    no_setup_writes(root);
+
+    let output = setup(root, &["--install-hook"]).output().unwrap();
+    assert!(!output.status.success());
+    assert_eq!(std::str::from_utf8(&output.stdout).unwrap(), plan);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Pass --yes"));
+    no_setup_writes(root);
+}
+
+#[cfg(feature = "inference")]
+#[test]
+fn setup_preflights_hook_conflicts_without_writing() {
+    let scratch = TempDir::new().unwrap();
+    let root = scratch.path();
+    init_repository(root);
+
+    let hook = root.join(".git/hooks/post-commit");
+    let foreign = b"#!/bin/sh\nexit 0\n";
+    fs::write(&hook, foreign).unwrap();
+    for flag in ["--dry-run", "--yes"] {
+        let output = setup(root, &["--install-hook", flag]).output().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("was not installed by cidx"));
+        assert!(output.stdout.is_empty());
+        assert_eq!(fs::read(&hook).unwrap(), foreign);
+        assert!(!root.join(".cidx-rust.db").exists());
+        assert!(!root.join("data").exists());
+    }
+
+    fs::remove_file(hook).unwrap();
+    git(
+        root,
+        &["config", "--local", "core.hooksPath", "custom-hooks"],
     );
+    let output = setup(root, &["--dry-run", "--install-hook"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("core.hooksPath is set to custom-hooks")
+    );
+    assert!(output.stdout.is_empty());
+    no_setup_writes(root);
+}
+
+#[cfg(feature = "inference")]
+#[test]
+fn setup_preserves_the_snapshot_token_budget() {
+    let scratch = TempDir::new().unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    init_repository(&root);
+    let output = setup(&root, &["--dry-run", "--max-tokens", "512"])
+        .output()
+        .unwrap();
+    assert!(stdout(&output).contains("index (512 tokens per chunk)"));
+    no_setup_writes(&root);
+
+    let output = cidx(&root, &["init"]).output().unwrap();
+    stdout(&output);
+    let connection = rusqlite::Connection::open(root.join(".cidx-rust.db")).unwrap();
+    connection
+        .execute(
+            "INSERT INTO repositories (root, backend, fingerprint, dimensions, lexical,
+             rules_sha256, max_tokens, chunker_version)
+         VALUES (?1, 'fixture', 'one', 2, 1, 'rules', 512, 1)",
+            [root.to_str().unwrap()],
+        )
+        .unwrap();
+    drop(connection);
+
+    let output = setup(&root, &["--dry-run"]).output().unwrap();
+    let plan = stdout(&output);
+    assert!(plan.contains("update if the model matches"));
+    assert!(plan.contains("512 tokens per chunk"));
+    let output = setup(&root, &["--dry-run", "--max-tokens", "1024"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("--max-tokens 1024 differs from the 512 the index was built with")
+    );
+    assert!(output.stdout.is_empty());
+    assert!(!root.join("data").exists());
+}
+
+#[cfg(feature = "inference")]
+#[test]
+fn setup_prepares_the_model_before_initializing_the_database() {
+    let scratch = TempDir::new().unwrap();
+    let root = scratch.path();
+    init_repository(root);
+
     let model = root.join("model");
     fs::create_dir(&model).unwrap();
     fs::write(
@@ -273,20 +398,30 @@ fn setup_with_a_tokenizer_reaches_indexing_before_installing_a_hook() {
         include_bytes!("fixtures/word-level-tokenizer.json"),
     )
     .unwrap();
-
-    let output = cidx(
-        root,
-        &["setup", "--yes", "--model-dir", "model", "--install-hook"],
-    )
-    .output()
-    .unwrap();
+    let output = setup(root, &["--yes", "--model-dir", "model", "--install-hook"])
+        .output()
+        .unwrap();
     assert!(
         !output.status.success(),
         "the fixture supplies only a tokenizer"
     );
-    let shown = String::from_utf8_lossy(&output.stdout);
-    assert!(shown.contains("[ok] model"), "{shown}");
-    assert!(root.join(".cidx-rust.db").is_file(), "{shown}");
-    assert!(!root.join(".git/hooks/post-commit").exists());
-    assert!(!root.join("data").exists());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("could not use the selected model"));
+    no_setup_writes(root);
+
+    let output = setup(root, &["--yes"])
+        .env("CIDX_MODEL_BASE_URL", "invalid-url")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("model fetch"));
+    assert!(!root.join(".cidx-rust.db").exists());
+
+    let cached = root.join("data/models/embeddinggemma-2/1");
+    fs::create_dir_all(cached).unwrap();
+    let output = setup(root, &["--dry-run"]).output().unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("cached model embeddinggemma-2/1"));
+    assert!(error.contains("cidx model fetch"));
+    assert!(!root.join(".cidx-rust.db").exists());
 }
