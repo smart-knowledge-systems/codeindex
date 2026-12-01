@@ -271,6 +271,7 @@ fn shares_search_option_validation_between_the_cli_and_both_mcp_tools() {
             "health",
             "impact",
             "intent",
+            "listRepositories",
             "reindexFiles",
             "search",
             "searchChanged",
