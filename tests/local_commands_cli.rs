@@ -408,8 +408,8 @@ fn setup_preserves_the_snapshot_token_budget() {
     connection
         .execute(
             "INSERT INTO repositories (root, backend, fingerprint, dimensions, lexical,
-             rules_sha256, max_tokens, chunker_version)
-         VALUES (?1, 'fixture', 'one', 2, 1, 'rules', 512, 1)",
+             rules_sha256, max_tokens)
+         VALUES (?1, 'fixture', 'one', 2, 1, 'rules', 512)",
             [root.to_str().unwrap()],
         )
         .unwrap();
