@@ -427,6 +427,8 @@ fn config_reports_sources_and_reads_schema_without_creating_an_index() {
         };
         assert!(["cpu", "mlx"].contains(&sustained), "{unset}");
         assert_eq!(unset["sustained"], sustained);
+        let fallback = (sustained == "mlx").then_some("cpu");
+        assert_eq!(unset["fallback"].as_str(), fallback, "{unset}");
     } else {
         assert_eq!(unset["error"], no_runtime);
     }

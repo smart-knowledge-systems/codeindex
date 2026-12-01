@@ -351,6 +351,30 @@ fn place_light(
     }
 }
 
+/// The device a light model retries on when it fails to load on `chosen`. Only `auto` chose MLX
+/// on its own, and both devices share the `qqi/f32` identity, so only it falls back to the CPU;
+/// an explicit `mlx` fails instead.
+pub(crate) fn mlx_fallback(
+    requested: QqiDevice,
+    chosen: gemlet::QqiDevice,
+) -> Option<gemlet::QqiDevice> {
+    (requested == QqiDevice::Auto && chosen == gemlet::QqiDevice::Mlx)
+        .then_some(gemlet::QqiDevice::Cpu)
+}
+
+/// Loads on `device`, or on `fallback` when that fails, with the first failure.
+fn load_with_fallback<T, E>(
+    device: gemlet::QqiDevice,
+    fallback: Option<gemlet::QqiDevice>,
+    load: impl Fn(gemlet::QqiDevice) -> Result<T, E>,
+) -> Result<(T, gemlet::QqiDevice, Option<E>), E> {
+    match (load(device), fallback) {
+        (Ok(loaded), _) => Ok((loaded, device, None)),
+        (Err(error), Some(fallback)) => Ok((load(fallback)?, fallback, Some(error))),
+        (Err(error), None) => Err(error),
+    }
+}
+
 /// The name `config` and diagnostics give a light model's device.
 pub(crate) fn device_name(device: gemlet::QqiDevice) -> &'static str {
     match device {
@@ -377,8 +401,18 @@ fn load_qqi(
     path: &Path,
     workload: Workload,
 ) -> Result<(Engine, IndexIdentity), Box<dyn Error>> {
-    let device = light_device(qqi_device()?.value, workload).map_err(io::Error::other)?;
-    let qqi = gemlet::Qqi::load(Some(path), device, true)?;
+    let requested = qqi_device()?.value;
+    let chosen = light_device(requested, workload).map_err(io::Error::other)?;
+    let (qqi, device, mlx_error) =
+        load_with_fallback(chosen, mlx_fallback(requested, chosen), |device| {
+            gemlet::Qqi::load(Some(path), device, true)
+        })?;
+    let fell_back = mlx_error.map(|error| {
+        eprintln!(
+            "cidx: the light model could not load on MLX, so it runs on the CPU engine: {error}"
+        );
+        " after MLX failed to load it"
+    });
     let metadata = qqi
         .identity()
         .ok_or_else(|| io::Error::other("gemlet model identity is missing"))?;
@@ -389,8 +423,9 @@ fn load_qqi(
         fingerprint: metadata.fingerprint.clone(),
         dimensions: DIMENSIONS,
         source: format!(
-            "QQI model {model} from the cidx model cache on {}",
-            device_name(device)
+            "QQI model {model} from the cidx model cache on {}{}",
+            device_name(device),
+            fell_back.unwrap_or_default()
         ),
         pairing: None,
     };
@@ -513,6 +548,41 @@ mod tests {
             light_device(QqiDevice::Auto, Workload::Sustained),
             Ok(preferred)
         );
+    }
+
+    #[test]
+    fn only_auto_falls_back_to_the_cpu_when_mlx_fails_to_load() {
+        use gemlet::QqiDevice::{Cpu, Mlx};
+        assert_eq!(mlx_fallback(QqiDevice::Auto, Mlx), Some(Cpu));
+        assert_eq!(mlx_fallback(QqiDevice::Auto, Cpu), None);
+        assert_eq!(mlx_fallback(QqiDevice::Mlx, Mlx), None);
+        assert_eq!(mlx_fallback(QqiDevice::Cpu, Cpu), None);
+
+        let attempts = std::cell::RefCell::new(Vec::new());
+        let mlx_fails = |device| {
+            attempts.borrow_mut().push(device);
+            match device {
+                Mlx => Err("no usable Metal device"),
+                Cpu => Ok("cpu engine"),
+            }
+        };
+        assert_eq!(
+            load_with_fallback(Mlx, Some(Cpu), mlx_fails),
+            Ok(("cpu engine", Cpu, Some("no usable Metal device")))
+        );
+        assert_eq!(attempts.take(), [Mlx, Cpu]);
+        assert_eq!(
+            load_with_fallback(Mlx, None, mlx_fails),
+            Err("no usable Metal device")
+        );
+        assert_eq!(attempts.take(), [Mlx]);
+        assert_eq!(
+            load_with_fallback(Cpu, None, mlx_fails),
+            Ok(("cpu engine", Cpu, None))
+        );
+        assert_eq!(attempts.take(), [Cpu]);
+        let both_fail = |device| -> Result<(), _> { Err(device) };
+        assert_eq!(load_with_fallback(Mlx, Some(Cpu), both_fail), Err(Cpu));
     }
 
     #[test]

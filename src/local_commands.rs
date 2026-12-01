@@ -286,6 +286,9 @@ struct LightDevice {
     one_shot: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sustained: Option<&'static str>,
+    /// The device a light model retries on when `auto` chose MLX and MLX fails to load it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fallback: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -300,29 +303,45 @@ impl LightDevice {
                     source: Origin::Env(QQI_DEVICE_ENV),
                     one_shot: None,
                     sustained: None,
+                    fallback: None,
                     error: Some(error.to_string()),
                 };
             }
         };
         let placed = [Workload::OneShot, Workload::Sustained]
             .map(|workload| Self::resolve(requested.value, workload));
-        let [one_shot, sustained] = placed.clone().map(Result::ok);
+        let [one_shot, sustained] = placed
+            .clone()
+            .map(|placed| placed.ok().map(|(device, _)| device));
         Self {
             value: Some(requested.value),
             source: requested.source,
             one_shot,
             sustained,
+            fallback: placed.iter().flatten().find_map(|&(_, fallback)| fallback),
             error: placed.into_iter().find_map(Result::err),
         }
     }
 
+    /// The device for `workload` and the device it falls back to.
     #[cfg(feature = "inference")]
-    fn resolve(requested: QqiDevice, workload: Workload) -> Result<&'static str, String> {
-        crate::model::light_device(requested, workload).map(crate::model::device_name)
+    fn resolve(
+        requested: QqiDevice,
+        workload: Workload,
+    ) -> Result<(&'static str, Option<&'static str>), String> {
+        use crate::model::{device_name, light_device, mlx_fallback};
+        let device = light_device(requested, workload)?;
+        Ok((
+            device_name(device),
+            mlx_fallback(requested, device).map(device_name),
+        ))
     }
 
     #[cfg(not(feature = "inference"))]
-    fn resolve(_requested: QqiDevice, _workload: Workload) -> Result<&'static str, String> {
+    fn resolve(
+        _requested: QqiDevice,
+        _workload: Workload,
+    ) -> Result<(&'static str, Option<&'static str>), String> {
         Err("this cidx has no light model runtime; build it with --features inference".to_owned())
     }
 }
