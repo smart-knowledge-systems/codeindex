@@ -201,7 +201,9 @@ pub(crate) fn persist(
     written_at: i64,
 ) -> Result<IndexReport, Box<dyn Error>> {
     let (model, identity) = model::load(model_dir)?;
-    persist_with(location, &model, &identity, max_tokens, policy, written_at)
+    persist_with(
+        location, &model, &identity, max_tokens, policy, None, written_at,
+    )
 }
 
 pub(crate) fn persist_with(
@@ -210,6 +212,7 @@ pub(crate) fn persist_with(
     identity: &IndexIdentity,
     max_tokens: usize,
     policy: ModelPolicy,
+    expected_generation: Option<i64>,
     written_at: i64,
 ) -> Result<IndexReport, Box<dyn Error>> {
     let key = location.key.as_str();
@@ -222,6 +225,12 @@ pub(crate) fn persist_with(
     let base_generation = storage::read_state(location.target(), key)?
         .and_then(|state| state.snapshot)
         .map_or(0, |snapshot| snapshot.generation);
+    if expected_generation.is_some_and(|expected| expected != base_generation) {
+        return Err(io::Error::other(
+            "the index snapshot changed after setup planned the rebuild. Run cidx setup again",
+        )
+        .into());
+    }
     let root = &location.root;
     let revision = commits::head_pinned(root)?;
     let mut rows = Vec::new();
@@ -686,6 +695,7 @@ mod tests {
             &identity,
             64,
             ModelPolicy::RequireMatch,
+            None,
             1_000,
         )
         .unwrap();
@@ -829,6 +839,7 @@ mod tests {
             &identity,
             64,
             ModelPolicy::RequireMatch,
+            None,
             1_000,
         )
         .unwrap();
@@ -960,6 +971,7 @@ How to use it.
             &identity,
             64,
             ModelPolicy::RequireMatch,
+            None,
             1_000,
         )
         .unwrap();

@@ -259,7 +259,7 @@ struct SetupPlan {
     fetch_model: bool,
     max_tokens: usize,
     update: Option<storage::StoredIdentity>,
-    has_snapshot: bool,
+    snapshot_generation: Option<i64>,
 }
 
 impl Setup {
@@ -304,7 +304,7 @@ impl Setup {
             Some(stored) => index_input::require_token_budget(usize::try_from(stored)?, requested)?,
             None => requested.unwrap_or(FullTokenizer::MAX_TOKENS),
         };
-        let has_snapshot = snapshot.is_some();
+        let snapshot_generation = snapshot.as_ref().map(|snapshot| snapshot.generation);
         let update = snapshot
             .filter(|snapshot| snapshot.lexical && snapshot.vectors)
             .and_then(|snapshot| {
@@ -336,7 +336,7 @@ impl Setup {
             fetch_model,
             max_tokens,
             update,
-            has_snapshot,
+            snapshot_generation,
         })
     }
 
@@ -363,7 +363,7 @@ impl Setup {
         let _ = writeln!(text, "  init ({database})");
         let action = if plan.update.is_some() {
             "update if the model matches, otherwise rebuild the index with the selected model"
-        } else if plan.has_snapshot {
+        } else if plan.snapshot_generation.is_some() {
             "index (rebuild the snapshot with the selected model)"
         } else {
             "index"
@@ -414,7 +414,7 @@ impl Setup {
             )?;
             write_text("Updated the index.\n")?;
         } else {
-            let policy = if plan.has_snapshot {
+            let policy = if plan.snapshot_generation.is_some() {
                 storage::ModelPolicy::Replace
             } else {
                 storage::ModelPolicy::RequireMatch
@@ -425,6 +425,7 @@ impl Setup {
                 &identity,
                 plan.max_tokens,
                 policy,
+                Some(plan.snapshot_generation.unwrap_or_default()),
                 crate::timestamp::now_ms(),
             )?;
             write_text("Built the index.\n")?;
