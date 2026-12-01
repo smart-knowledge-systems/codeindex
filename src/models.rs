@@ -22,7 +22,7 @@ use ureq::{
 
 pub(crate) const DEFAULT_NAME: &str = "embeddinggemma-2";
 pub(crate) const DEFAULT_VERSION: &str = "1";
-const DEFAULT_BASE_URL: &str = "https://cdn.fugl.dev/models";
+pub(crate) const DEFAULT_BASE_URL: &str = "https://cdn.fugl.dev/models";
 const MANIFEST_FILE: &str = "manifest.json";
 const VERIFIED_MARKER: &str = ".verified";
 const MARKER_TEMP_PREFIX: &str = ".verified.tmp-";
@@ -745,31 +745,7 @@ impl Remote {
                 return Err(invalid("CIDX_MODEL_BASE_URL must use UTF-8"));
             }
         };
-        let uri: Uri = base_url
-            .parse()
-            .map_err(|_| invalid("invalid model base URL"))?;
-        let host = uri
-            .host()
-            .filter(|host| !host.is_empty())
-            .ok_or_else(|| invalid("model base URL needs a host"))?;
-        if uri.query().is_some()
-            || base_url.contains('#')
-            || uri.authority().is_some_and(|a| a.as_str().contains('@'))
-        {
-            return Err(invalid(
-                "model base URL must omit credentials, query, and fragment",
-            ));
-        }
-        let https = uri.scheme_str() == Some("https");
-        let loopback = host
-            .trim_matches(['[', ']'])
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
-        if !(https || uri.scheme_str() == Some("http") && loopback) {
-            return Err(invalid(
-                "model base URL requires HTTPS or a loopback HTTP address",
-            ));
-        }
+        let https = validate_base_url(&base_url)?;
         let agent = Agent::config_builder()
             .max_redirects(0)
             .https_only(https)
@@ -802,6 +778,35 @@ impl Remote {
         }
         Ok(response.into_body().into_reader())
     }
+}
+
+pub(crate) fn validate_base_url(base_url: &str) -> io::Result<bool> {
+    let uri: Uri = base_url
+        .parse()
+        .map_err(|_| invalid("invalid model base URL"))?;
+    let host = uri
+        .host()
+        .filter(|host| !host.is_empty())
+        .ok_or_else(|| invalid("model base URL needs a host"))?;
+    if uri.query().is_some()
+        || base_url.contains('#')
+        || uri.authority().is_some_and(|a| a.as_str().contains('@'))
+    {
+        return Err(invalid(
+            "model base URL must omit credentials, query, and fragment",
+        ));
+    }
+    let https = uri.scheme_str() == Some("https");
+    let loopback = host
+        .trim_matches(['[', ']'])
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback());
+    if !(https || uri.scheme_str() == Some("http") && loopback) {
+        return Err(invalid(
+            "model base URL requires HTTPS or a loopback HTTP address",
+        ));
+    }
+    Ok(https)
 }
 
 #[cfg(test)]

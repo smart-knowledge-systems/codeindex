@@ -9,6 +9,7 @@ mod hooks;
 mod index_input;
 mod intent;
 mod lexical;
+mod local_commands;
 mod location;
 #[cfg(feature = "inference")]
 mod mcp;
@@ -38,10 +39,18 @@ use gemlet::FullTokenizer;
 use serde::Serialize;
 
 #[derive(Parser)]
-#[command(version, about = "Search tooling for codebases")]
+#[command(
+    version,
+    about = "Search tooling for codebases",
+    arg_required_else_help = true,
+    args_conflicts_with_subcommands = true
+)]
 struct Cli {
+    /// Print the agent usage guide.
+    #[arg(long)]
+    llm: bool,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -287,10 +296,21 @@ enum Command {
     },
     /// Serve semantic search and graph tools over MCP stdio.
     #[cfg(feature = "inference")]
+    #[command(alias = "serve")]
     Mcp {
         #[command(flatten)]
         scope: SearchArgs,
     },
+    /// Print an MCP stdio configuration snippet for an agent.
+    #[cfg(feature = "inference")]
+    McpConfig(local_commands::McpConfig),
+    /// Report effective settings and their sources without writing an index.
+    #[command(
+        long_about = "Report effective settings and their sources without writing an index. Rust has no persisted tunables. Legacy config writes and scoring keys are unsupported."
+    )]
+    Config(local_commands::Config),
+    /// Check, initialize and index a Git repository.
+    Setup(local_commands::Setup),
     /// List definitions of a symbol and files that consume it across registered repositories.
     Xref {
         symbol: String,
@@ -929,15 +949,16 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
             write_report(&output)
         }
         Command::Init { db, postgres } => {
-            let report = if postgres {
-                let connection = std::env::var("CIDX_DATABASE_URL")
-                    .map_err(|_| io::Error::other("--postgres requires CIDX_DATABASE_URL"))?;
-                storage::init_postgres(&connection)?
+            if postgres {
+                write_report(&initialize(storage::Target::Postgres(
+                    &location::database_url()?,
+                ))?)
             } else {
-                let db = db.unwrap_or_else(|| PathBuf::from(".cidx-rust.db"));
-                storage::init_sqlite(&db)?
-            };
-            write_report(&report)
+                let db = db
+                    .as_deref()
+                    .unwrap_or_else(|| Path::new(location::DEFAULT_SQLITE_NAME));
+                write_report(&initialize(storage::Target::Sqlite(db))?)
+            }
         }
         Command::Index {
             path,
@@ -1133,10 +1154,7 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
             force,
         } => {
             let location = store.locate(&path)?;
-            let spec = hook_spec(&location, &store, model_dir.as_deref())?;
-            hooks::require_default_hooks(&location.root, &spec)?;
-            let paths = hooks::locate(&location.root)?;
-            write_report(&hooks::install(&paths, &spec, force)?)
+            install_hook(&location, &store, model_dir.as_deref(), force)
         }
         Command::UninstallHook { path } => {
             let root = walker::ScanRoot::open(&path)?;
@@ -1203,6 +1221,10 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
         }
         #[cfg(feature = "inference")]
         Command::Mcp { scope } => mcp::serve(scope.into()),
+        #[cfg(feature = "inference")]
+        Command::McpConfig(args) => args.run(),
+        Command::Config(args) => args.run(),
+        Command::Setup(args) => args.run(),
         Command::Xref {
             symbol,
             format,
@@ -1447,6 +1469,13 @@ fn run_model(command: ModelCommand) -> Result<(), Box<dyn Error>> {
     }
 }
 
+fn initialize(target: storage::Target<'_>) -> Result<storage::InitReport, Box<dyn Error>> {
+    match target {
+        storage::Target::Sqlite(path) => storage::init_sqlite(path),
+        storage::Target::Postgres(connection) => storage::init_postgres(connection),
+    }
+}
+
 #[cfg(feature = "inference")]
 fn write_index(
     path: PathBuf,
@@ -1462,10 +1491,25 @@ fn write_index(
         .into());
     }
     let location = location::Location::open(&path, db.as_deref(), postgres)?;
-    let report = index_input::persist(
+    index_at(
         &location,
         tokenizer.model_dir.as_deref(),
         usize::from(tokenizer.max_tokens),
+        replace_model,
+    )
+}
+
+#[cfg(feature = "inference")]
+fn index_at(
+    location: &location::Location,
+    model_dir: Option<&Path>,
+    max_tokens: usize,
+    replace_model: bool,
+) -> Result<(), Box<dyn Error>> {
+    let report = index_input::persist(
+        location,
+        model_dir,
+        max_tokens,
         if replace_model {
             storage::ModelPolicy::Replace
         } else {
@@ -1474,6 +1518,26 @@ fn write_index(
         timestamp::now_ms(),
     )?;
     write_report(&report)
+}
+
+fn install_hook(
+    location: &location::Location,
+    store: &StoreArgs,
+    model_dir: Option<&Path>,
+    force: bool,
+) -> Result<(), Box<dyn Error>> {
+    let (paths, spec) = prepare_hook(location, store, model_dir)?;
+    write_report(&hooks::install(&paths, &spec, force)?)
+}
+
+fn prepare_hook(
+    location: &location::Location,
+    store: &StoreArgs,
+    model_dir: Option<&Path>,
+) -> Result<(hooks::HookPaths, hooks::HookSpec), Box<dyn Error>> {
+    let spec = hook_spec(location, store, model_dir)?;
+    hooks::require_default_hooks(&location.root, &spec)?;
+    Ok((hooks::locate(&location.root)?, spec))
 }
 
 #[cfg(feature = "inference")]
@@ -1697,7 +1761,13 @@ fn hint(_: &(dyn Error + 'static)) -> &'static str {
 }
 
 fn main() -> ExitCode {
-    if let Err(err) = run(Cli::parse().command) {
+    let cli = Cli::parse();
+    let result = if cli.llm {
+        write_text(local_commands::AGENT_GUIDE)
+    } else {
+        run(cli.command.expect("clap requires a command or --llm"))
+    };
+    if let Err(err) = result {
         eprintln!("cidx: {err}{}", hint(err.as_ref()));
         return ExitCode::FAILURE;
     }

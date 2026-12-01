@@ -1,0 +1,845 @@
+use std::env;
+use std::error::Error;
+#[cfg(feature = "inference")]
+use std::io::IsTerminal;
+use std::io::{self, Write};
+#[cfg(feature = "inference")]
+use std::path::Path;
+use std::path::{self, PathBuf};
+
+use clap::Args;
+use serde::Serialize;
+#[cfg(feature = "inference")]
+use serde_json::json;
+
+use crate::{StoreArgs, location, models, storage, walker, write_report};
+#[cfg(feature = "inference")]
+use crate::{index_input, write_text};
+#[cfg(feature = "inference")]
+use gemlet::FullEmbedder;
+use gemlet::FullTokenizer;
+
+pub(crate) const AGENT_GUIDE: &str = include_str!("../llm.txt");
+
+#[derive(Args)]
+struct LocalArgs {
+    /// Repository directory that the index covers.
+    #[arg(default_value = ".")]
+    path: PathBuf,
+    #[command(flatten)]
+    store: StoreArgs,
+    /// Select a model directory instead of discovering one.
+    #[arg(long)]
+    model_dir: Option<PathBuf>,
+}
+
+#[cfg(feature = "inference")]
+impl LocalArgs {
+    fn launch_args(&self) -> io::Result<Vec<String>> {
+        let root = walker::ScanRoot::open(&self.path)?;
+        let mut args = vec![
+            "mcp".to_owned(),
+            "--path".to_owned(),
+            absolute_arg(root.path())?,
+        ];
+        if let Some(db) = &self.store.db {
+            args.extend(["--db".to_owned(), absolute_arg(db)?]);
+        }
+        if self.store.postgres {
+            args.push("--postgres".to_owned());
+        }
+        if let Some(model) = &self.model_dir {
+            args.extend(["--model-dir".to_owned(), absolute_arg(model)?]);
+        }
+        Ok(args)
+    }
+}
+
+#[cfg(feature = "inference")]
+fn absolute_arg(path: &Path) -> io::Result<String> {
+    path::absolute(path)?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| io::Error::other("MCP configuration paths must be valid UTF-8"))
+}
+
+#[cfg(feature = "inference")]
+#[derive(Args)]
+pub(crate) struct McpConfig {
+    #[command(flatten)]
+    local: LocalArgs,
+    /// Name of the server in the agent's MCP settings.
+    #[arg(long, default_value = "codeindex", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    name: String,
+}
+
+#[cfg(feature = "inference")]
+impl McpConfig {
+    pub(crate) fn run(self) -> Result<(), Box<dyn Error>> {
+        let mut server = json!({
+            "command": absolute_arg(&env::current_exe()?)?,
+            "args": self.local.launch_args()?,
+        });
+        if let Some(data_dir) = env::var_os("CIDX_DATA_DIR") {
+            server["env"] = json!({"CIDX_DATA_DIR": absolute_arg(Path::new(&data_dir))?});
+        }
+        if self.local.store.postgres {
+            eprintln!("cidx: set CIDX_DATABASE_URL in the agent's environment for PostgreSQL");
+        }
+        write_report(&json!({"mcpServers": {self.name: server}}))
+    }
+}
+
+#[derive(Args)]
+pub(crate) struct Config {
+    #[command(flatten)]
+    local: LocalArgs,
+    /// Print JSON instead of text.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Serialize)]
+struct Setting<T> {
+    value: T,
+    source: &'static str,
+}
+
+impl<T> Setting<T> {
+    fn new(value: T, source: &'static str) -> Self {
+        Self { value, source }
+    }
+}
+
+#[derive(Serialize)]
+struct ConfigReport {
+    database_backend: Setting<&'static str>,
+    database_path: Option<Setting<String>>,
+    database_url_present: Setting<bool>,
+    default_sqlite_path: Setting<String>,
+    model_dir: Setting<Option<String>>,
+    model_id: Setting<String>,
+    model_base_url: Setting<String>,
+    schema_version: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schema_error: Option<String>,
+}
+
+impl Config {
+    pub(crate) fn run(self) -> Result<(), Box<dyn Error>> {
+        let root = walker::ScanRoot::open(&self.local.path)?;
+        let key = root
+            .path()
+            .to_str()
+            .ok_or_else(|| io::Error::other("the repository root must be valid UTF-8"))?;
+        let default_sqlite_path = root.path().join(location::DEFAULT_SQLITE_NAME);
+
+        // The connection can contain credentials in URI or keyword syntax, so report presence only.
+        let connection = env::var_os("CIDX_DATABASE_URL");
+        let database_url_present = Setting::new(connection.is_some(), "CIDX_DATABASE_URL");
+        let (database_backend, database_path, schema) = if self.local.store.postgres {
+            // A PostgreSQL error can echo the connection string, so it is reported generically.
+            let schema = match connection {
+                Some(url) => url
+                    .into_string()
+                    .map_err(|_| "CIDX_DATABASE_URL must use UTF-8".to_owned())
+                    .and_then(|url| {
+                        read_schema(storage::Target::Postgres(&url), key)
+                            .map_err(|_| "could not read the index schema".to_owned())
+                    }),
+                None => Err("CIDX_DATABASE_URL is not set".to_owned()),
+            };
+            (Setting::new("postgres", "--postgres"), None, schema)
+        } else {
+            let (db, source) = match self.local.store.db {
+                Some(db) => (storage::resolve_sqlite_search_path(&db)?, "--db"),
+                None => (default_sqlite_path.clone(), "default"),
+            };
+            let schema = read_schema(storage::Target::Sqlite(&db), key)
+                .map_err(|error| format!("could not read the index schema: {error}"));
+            (
+                Setting::new("sqlite", source),
+                Some(Setting::new(utf8_path("database_path", &db)?, source)),
+                schema,
+            )
+        };
+        let model_dir = match self.local.model_dir {
+            Some(dir) => Setting::new(
+                Some(utf8_path("model_dir", &path::absolute(dir)?)?),
+                "--model-dir",
+            ),
+            None => match models::CachedModel::find() {
+                Some(cached) => Setting::new(
+                    Some(utf8_path("model_dir", cached.path())?),
+                    if env::var_os("CIDX_DATA_DIR").is_some() {
+                        "CIDX_DATA_DIR"
+                    } else {
+                        "cache default"
+                    },
+                ),
+                None => Setting::new(None, "Ollama or Hugging Face discovery"),
+            },
+        };
+        let model_base_url = match env::var("CIDX_MODEL_BASE_URL") {
+            Ok(url) if models::validate_base_url(&url).is_ok() => {
+                Setting::new(url, "CIDX_MODEL_BASE_URL")
+            }
+            Err(env::VarError::NotPresent) => {
+                Setting::new(models::DEFAULT_BASE_URL.to_owned(), "default")
+            }
+            _ => Setting::new("<invalid URL>".to_owned(), "CIDX_MODEL_BASE_URL"),
+        };
+
+        let (schema_version, schema_error) = match schema {
+            Ok(version) => (version, None),
+            Err(error) => (None, Some(error)),
+        };
+        let report = ConfigReport {
+            database_backend,
+            database_path,
+            database_url_present,
+            default_sqlite_path: Setting::new(
+                utf8_path("default_sqlite_path", &default_sqlite_path)?,
+                "default",
+            ),
+            model_dir,
+            model_id: Setting::new(
+                format!("{}/{}", models::DEFAULT_NAME, models::DEFAULT_VERSION),
+                "default",
+            ),
+            model_base_url,
+            schema_version,
+            schema_error,
+        };
+        if self.json {
+            write_report(&report)
+        } else {
+            report.write_text()
+        }
+    }
+}
+
+fn utf8_path(field: &str, path: &path::Path) -> io::Result<String> {
+    path.to_str().map(str::to_owned).ok_or_else(|| {
+        io::Error::other(format!(
+            "config cannot report {field} {} because it is not valid UTF-8",
+            path.display()
+        ))
+    })
+}
+
+fn read_schema(target: storage::Target<'_>, key: &str) -> Result<Option<i32>, Box<dyn Error>> {
+    Ok(storage::read_state(target, key)?.map(|state| state.schema_version))
+}
+
+impl ConfigReport {
+    fn write_text(&self) -> Result<(), Box<dyn Error>> {
+        let output = io::stdout();
+        let mut output = output.lock();
+        let fields = serde_json::to_value(self)?;
+        for (name, field) in fields
+            .as_object()
+            .expect("ConfigReport serializes as an object")
+        {
+            if let Some(source) = field.get("source").and_then(serde_json::Value::as_str) {
+                let value = &field["value"];
+                if let Some(text) = value.as_str() {
+                    writeln!(output, "{name} = {text} ({source})")?;
+                } else {
+                    writeln!(output, "{name} = {value} ({source})")?;
+                }
+            } else {
+                writeln!(output, "{name} = {field}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Args)]
+pub(crate) struct Setup {
+    #[command(flatten)]
+    local: LocalArgs,
+    /// Approve the plan without prompting.
+    #[arg(long)]
+    yes: bool,
+    /// Print the plan without running any steps.
+    #[arg(long)]
+    dry_run: bool,
+    /// Install a post-commit update hook after indexing.
+    #[arg(long)]
+    install_hook: bool,
+    /// Token budget per chunk. Reuse the recorded budget, or default to 2048 for a new index.
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=FullTokenizer::MAX_TOKENS as i64))]
+    max_tokens: Option<u16>,
+    /// Rebuild a snapshot that a different model wrote, replacing its stored model identity.
+    #[arg(long)]
+    replace_model: bool,
+}
+
+/// The stored snapshot that setup planned against.
+#[cfg(feature = "inference")]
+struct PlannedSnapshot {
+    identity: storage::StoredIdentity,
+    generation: i64,
+    /// The snapshot records a token budget, the current chunker and both search routes, so an
+    /// update can bring it up to date.
+    updatable: bool,
+}
+
+/// How setup writes the index.
+#[cfg(feature = "inference")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum IndexStep {
+    /// No snapshot exists yet.
+    Build,
+    /// Re-embed only the files that changed since the snapshot.
+    Update,
+    /// Rewrite the whole snapshot under this policy.
+    Rebuild(storage::ModelPolicy),
+}
+
+#[cfg(feature = "inference")]
+struct SetupPlan {
+    fetch_model: bool,
+    max_tokens: usize,
+    snapshot: Option<PlannedSnapshot>,
+    /// `None` when the model that decides the step is fetched during setup.
+    step: Option<IndexStep>,
+    model: Option<(FullEmbedder, storage::IndexIdentity)>,
+}
+
+/// Chooses how to bring an existing snapshot up to date with the selected model. A model change
+/// needs `--replace-model`, as it does for `cidx index`.
+#[cfg(feature = "inference")]
+fn index_step(
+    snapshot: &PlannedSnapshot,
+    identity: &storage::IndexIdentity,
+    replace_model: bool,
+) -> io::Result<IndexStep> {
+    let same_model = identity.require_stored(&snapshot.identity).is_ok();
+    match (same_model, snapshot.updatable, replace_model) {
+        (true, true, _) => Ok(IndexStep::Update),
+        (true, false, _) => Ok(IndexStep::Rebuild(storage::ModelPolicy::RequireMatch)),
+        (false, _, true) => Ok(IndexStep::Rebuild(storage::ModelPolicy::Replace)),
+        (false, _, false) => Err(io::Error::other(format!(
+            "the index snapshot needs a rebuild because a different model wrote it, and setup loaded {}. Pass --replace-model to rebuild it with this model, or --model-dir to select the model that built it",
+            identity.source
+        ))),
+    }
+}
+
+impl Setup {
+    pub(crate) fn run(self) -> Result<(), Box<dyn Error>> {
+        #[cfg(not(feature = "inference"))]
+        return Err(crate::embedding_unavailable());
+
+        #[cfg(feature = "inference")]
+        {
+            let location = self.local.store.locate(&self.local.path)?;
+            crate::hooks::git_dir(&location.root)?;
+            if self.install_hook {
+                let (paths, _) = crate::prepare_hook(
+                    &location,
+                    &self.local.store,
+                    self.local.model_dir.as_deref(),
+                )?;
+                crate::hooks::require_replaceable_hook(&paths)?;
+            }
+
+            let plan = self.plan(&location)?;
+            write_text(&self.plan_text(&location, &plan))?;
+            if self.dry_run {
+                return Ok(());
+            }
+            if !self.yes {
+                confirm_on_terminal()?;
+            }
+            self.apply(&location, plan)
+        }
+    }
+
+    #[cfg(feature = "inference")]
+    fn plan(&self, location: &location::Location) -> Result<SetupPlan, Box<dyn Error>> {
+        let snapshot =
+            storage::read_state(location.target(), &location.key)?.and_then(|state| state.snapshot);
+        let coverage = snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.coverage.as_ref());
+        let requested = self.max_tokens.map(usize::from);
+        let max_tokens = match coverage.and_then(|coverage| coverage.max_tokens) {
+            Some(stored) => index_input::require_token_budget(usize::try_from(stored)?, requested)?,
+            None => requested.unwrap_or(FullTokenizer::MAX_TOKENS),
+        };
+        let snapshot = snapshot.map(|snapshot| PlannedSnapshot {
+            updatable: snapshot.lexical
+                && snapshot.vectors
+                && snapshot.coverage.as_ref().is_some_and(|coverage| {
+                    coverage.max_tokens.is_some()
+                        && coverage.chunker_version == Some(crate::chunks::CHUNKER_VERSION)
+                }),
+            identity: snapshot.identity,
+            generation: snapshot.generation,
+        });
+        let cached = self.local.model_dir.is_none() && models::CachedModel::find().is_some();
+        let fetch_model = match crate::describe_model(self.local.model_dir.clone()) {
+            Ok(_) => false,
+            Err(error) if self.local.model_dir.is_some() => {
+                return Err(io::Error::other(format!(
+                    "setup could not use the selected model: {error}"
+                ))
+                .into());
+            }
+            Err(error) if cached => {
+                return Err(io::Error::other(format!(
+                    "setup could not use cached model {}/{}: {error}",
+                    models::DEFAULT_NAME,
+                    models::DEFAULT_VERSION
+                ))
+                .into());
+            }
+            Err(_) => true,
+        };
+        // Only an existing snapshot needs the model's identity before any write.
+        let model = match (&snapshot, fetch_model) {
+            (Some(_), false) => Some(self.load_model()?),
+            _ => None,
+        };
+        let step = match (&snapshot, &model) {
+            (None, _) => Some(IndexStep::Build),
+            (Some(snapshot), Some((_, identity))) => {
+                Some(index_step(snapshot, identity, self.replace_model)?)
+            }
+            (Some(_), None) => None,
+        };
+        Ok(SetupPlan {
+            fetch_model,
+            max_tokens,
+            snapshot,
+            step,
+            model,
+        })
+    }
+
+    #[cfg(feature = "inference")]
+    fn load_model(&self) -> Result<(FullEmbedder, storage::IndexIdentity), Box<dyn Error>> {
+        let model_dir = self.local.model_dir.as_deref();
+        crate::model::load(model_dir).map_err(|error| {
+            if model_dir.is_some() {
+                io::Error::other(format!("setup could not use the selected model: {error}")).into()
+            } else {
+                error
+            }
+        })
+    }
+
+    #[cfg(feature = "inference")]
+    fn plan_text(&self, location: &location::Location, plan: &SetupPlan) -> String {
+        use std::fmt::Write as _;
+
+        let database = match location.target() {
+            storage::Target::Postgres(_) => "PostgreSQL using CIDX_DATABASE_URL".to_owned(),
+            storage::Target::Sqlite(db) => format!("SQLite at {}", db.display()),
+        };
+        let mut text = format!("Set up {}\n", location.root.path().display());
+        if plan.fetch_model {
+            let _ = writeln!(
+                text,
+                "  model fetch {}/{}",
+                models::DEFAULT_NAME,
+                models::DEFAULT_VERSION
+            );
+        }
+        if let Some(model) = &self.local.model_dir {
+            let _ = writeln!(text, "  model directory {}", model.display());
+        }
+        let _ = writeln!(text, "  init ({database})");
+        let action = match plan.step {
+            Some(IndexStep::Build) => "index",
+            Some(IndexStep::Update) => "update",
+            Some(IndexStep::Rebuild(storage::ModelPolicy::RequireMatch)) => {
+                "index (rebuild the snapshot, which an earlier cidx format wrote)"
+            }
+            Some(IndexStep::Rebuild(storage::ModelPolicy::Replace)) => {
+                "index (rebuild the snapshot with the selected model, replacing the model that wrote it)"
+            }
+            None if self.replace_model => {
+                "update if the fetched model wrote the snapshot, otherwise rebuild it with that model"
+            }
+            None => {
+                "update if the fetched model wrote the snapshot, otherwise stop before indexing. Pass --replace-model to rebuild it instead"
+            }
+        };
+        let _ = writeln!(text, "  {action} ({} tokens per chunk)", plan.max_tokens);
+        if self.install_hook {
+            text.push_str("  install-hook\n");
+        }
+        text
+    }
+
+    #[cfg(feature = "inference")]
+    fn apply(&self, location: &location::Location, plan: SetupPlan) -> Result<(), Box<dyn Error>> {
+        if plan.fetch_model {
+            models::Cache::from_env()?.fetch(
+                models::DEFAULT_NAME,
+                models::DEFAULT_VERSION,
+                None,
+                None,
+            )?;
+            write_text("Fetched the default model.\n")?;
+        }
+        let (model, identity) = match plan.model {
+            Some(loaded) => loaded,
+            None => self.load_model()?,
+        };
+        let step = match (plan.step, &plan.snapshot) {
+            (Some(step), _) => step,
+            (None, Some(snapshot)) => index_step(snapshot, &identity, self.replace_model)?,
+            (None, None) => unreachable!("setup chooses Build when no snapshot exists"),
+        };
+        let generation = plan
+            .snapshot
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.generation);
+        self.index_and_install_hook(
+            location,
+            step,
+            generation,
+            plan.max_tokens,
+            &model,
+            &identity,
+        )
+    }
+
+    /// Initializes and writes the index, then installs the hook, so a failed write leaves no
+    /// hook that would update an index that does not exist.
+    #[cfg(feature = "inference")]
+    fn index_and_install_hook(
+        &self,
+        location: &location::Location,
+        step: IndexStep,
+        generation: i64,
+        max_tokens: usize,
+        model: &impl index_input::DocumentModel,
+        identity: &storage::IndexIdentity,
+    ) -> Result<(), Box<dyn Error>> {
+        location.root.ensure_current()?;
+        crate::initialize(location.target())?;
+        write_text(&write_index(
+            location, step, generation, max_tokens, model, identity,
+        )?)?;
+        if self.install_hook {
+            let (paths, spec) =
+                crate::prepare_hook(location, &self.local.store, self.local.model_dir.as_deref())?;
+            crate::hooks::install(&paths, &spec, false)?;
+            write_text("Post-commit hook is ready.\n")?;
+        }
+        Ok(())
+    }
+}
+
+/// Writes the index as `step` directs and returns a line for the user. A rebuild refuses to
+/// run when a write landed after setup read `generation`.
+#[cfg(feature = "inference")]
+fn write_index(
+    location: &location::Location,
+    step: IndexStep,
+    generation: i64,
+    max_tokens: usize,
+    model: &impl index_input::DocumentModel,
+    identity: &storage::IndexIdentity,
+) -> Result<String, Box<dyn Error>> {
+    let policy = match step {
+        IndexStep::Update => {
+            let request = index_input::UpdateRequest {
+                max_tokens: Some(max_tokens),
+                ..Default::default()
+            };
+            let report = index_input::update(
+                location,
+                model,
+                identity,
+                &request,
+                crate::timestamp::now_ms(),
+            )?;
+            return Ok(report.summary());
+        }
+        IndexStep::Build => storage::ModelPolicy::RequireMatch,
+        IndexStep::Rebuild(policy) => policy,
+    };
+    index_input::persist_with(
+        location,
+        model,
+        identity,
+        max_tokens,
+        policy,
+        Some(generation),
+        crate::timestamp::now_ms(),
+    )?;
+    Ok("Built the index.\n".to_owned())
+}
+
+#[cfg(feature = "inference")]
+fn confirm_on_terminal() -> io::Result<()> {
+    let stdin = io::stdin();
+    if !stdin.is_terminal() {
+        return Err(io::Error::other(
+            "setup requires a terminal for confirmation. Pass --yes to continue",
+        ));
+    }
+    confirm(&mut stdin.lock(), &mut io::stderr().lock())
+}
+
+#[cfg(feature = "inference")]
+fn confirm(input: &mut impl io::BufRead, prompt: &mut impl Write) -> io::Result<()> {
+    write!(prompt, "Continue with setup? [y/N] ")?;
+    prompt.flush()?;
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    match answer.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => Ok(()),
+        _ => Err(io::Error::other("setup cancelled")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    #[cfg(feature = "inference")]
+    #[test]
+    fn mcp_config_launch_arguments_parse() {
+        use clap::Parser;
+
+        for store in [["--postgres"].as_slice(), &["--db", "index.db"]] {
+            let cli = crate::Cli::parse_from(
+                ["cidx", "mcp-config", "."]
+                    .into_iter()
+                    .chain(store.iter().copied())
+                    .chain(["--model-dir", "model"]),
+            );
+            let Some(crate::Command::McpConfig(config)) = cli.command else {
+                panic!("expected mcp-config");
+            };
+            let args = config.local.launch_args().unwrap();
+            assert!(args.iter().any(|arg| arg == store[0]), "{args:?}");
+            crate::Cli::command()
+                .try_get_matches_from(
+                    std::iter::once("cidx").chain(args.iter().map(String::as_str)),
+                )
+                .unwrap();
+        }
+    }
+
+    #[cfg(feature = "inference")]
+    fn planned(fingerprint: &str, updatable: bool) -> PlannedSnapshot {
+        let identity = storage::shared_checks::identity(fingerprint);
+        PlannedSnapshot {
+            identity: storage::StoredIdentity {
+                backend: identity.backend,
+                fingerprint: identity.fingerprint,
+                dimensions: i32::try_from(identity.dimensions).unwrap(),
+            },
+            generation: 3,
+            updatable,
+        }
+    }
+
+    #[cfg(feature = "inference")]
+    #[test]
+    fn setup_updates_only_a_current_snapshot_from_the_same_model() {
+        use storage::ModelPolicy::{Replace, RequireMatch};
+
+        let loaded = storage::shared_checks::identity("one");
+        for replace_model in [false, true] {
+            assert_eq!(
+                index_step(&planned("one", true), &loaded, replace_model).unwrap(),
+                IndexStep::Update
+            );
+            assert_eq!(
+                index_step(&planned("one", false), &loaded, replace_model).unwrap(),
+                IndexStep::Rebuild(RequireMatch)
+            );
+        }
+        for updatable in [false, true] {
+            assert_eq!(
+                index_step(&planned("two", updatable), &loaded, true).unwrap(),
+                IndexStep::Rebuild(Replace)
+            );
+            let refusal = index_step(&planned("two", updatable), &loaded, false)
+                .unwrap_err()
+                .to_string();
+            assert!(refusal.contains("needs a rebuild"), "{refusal}");
+            assert!(refusal.contains("Pass --replace-model"), "{refusal}");
+        }
+    }
+
+    #[cfg(feature = "inference")]
+    fn git(repository: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .arg("-C")
+            .arg(repository)
+            .args([
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(feature = "inference")]
+    #[test]
+    fn setup_installs_the_hook_only_after_indexing() {
+        use clap::Parser;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let repository = scratch.path().join("repo");
+        std::fs::create_dir(&repository).unwrap();
+        git(&repository, &["init", "-q", "--template="]);
+        std::fs::create_dir(repository.join(".git/hooks")).unwrap();
+        std::fs::write(repository.join("a.rs"), "fn a() {}\n").unwrap();
+        git(&repository, &["add", "."]);
+        git(&repository, &["commit", "-qm", "initial"]);
+        let db = scratch.path().join("index.db");
+        let cli = crate::Cli::parse_from([
+            "cidx".as_ref(),
+            "setup".as_ref(),
+            repository.as_os_str(),
+            "--db".as_ref(),
+            db.as_os_str(),
+            "--install-hook".as_ref(),
+        ]);
+        let Some(crate::Command::Setup(setup)) = cli.command else {
+            panic!("expected setup");
+        };
+        let location = setup.local.store.locate(&setup.local.path).unwrap();
+        let hook = repository.join(".git/hooks/post-commit");
+        let model = index_input::FixtureModel::word_level();
+        let identity = storage::shared_checks::identity("one");
+        let snapshot = || {
+            storage::read_state(location.target(), &location.key)
+                .unwrap()
+                .and_then(|state| state.snapshot)
+        };
+
+        setup
+            .index_and_install_hook(&location, IndexStep::Build, 1, 64, &model, &identity)
+            .unwrap_err();
+        assert!(snapshot().is_none());
+        assert!(!hook.exists(), "a failed write must not install the hook");
+
+        setup
+            .index_and_install_hook(&location, IndexStep::Build, 0, 64, &model, &identity)
+            .unwrap();
+        assert!(snapshot().is_some());
+        assert!(hook.exists());
+    }
+
+    #[cfg(feature = "inference")]
+    #[test]
+    fn confirm_accepts_only_yes() {
+        for (answer, accepted) in [
+            ("y\n", true),
+            (" YES \r\n", true),
+            ("yes", true),
+            ("n\n", false),
+            ("yep\n", false),
+            ("\n", false),
+            ("", false),
+        ] {
+            let mut prompt = Vec::new();
+            let result = confirm(&mut answer.as_bytes(), &mut prompt);
+            assert_eq!(result.is_ok(), accepted, "{answer:?}");
+            if let Err(error) = result {
+                assert_eq!(error.to_string(), "setup cancelled");
+            }
+            assert_eq!(prompt, b"Continue with setup? [y/N] ");
+        }
+    }
+
+    #[test]
+    fn agent_guide_names_valid_commands() {
+        let words = regex::Regex::new(r#""([^"]*)"|'([^']*)'|([^\s"']+)"#).unwrap();
+        let mut count = 0;
+        for example in AGENT_GUIDE.split('`').skip(1).step_by(2) {
+            if !example.starts_with("cidx ") {
+                continue;
+            }
+            let mut end = 0;
+            let args: Vec<_> = words
+                .captures_iter(example)
+                .map(|capture| {
+                    let span = capture.get(0).unwrap();
+                    assert!(example[end..span.start()].trim().is_empty(), "{example}");
+                    end = span.end();
+                    let word = (1..=3).find_map(|i| capture.get(i)).unwrap().as_str();
+                    if word.starts_with('<') && word.ends_with('>') {
+                        "sample"
+                    } else {
+                        word
+                    }
+                })
+                .collect();
+            assert!(example[end..].trim().is_empty(), "{example}");
+            if !cfg!(feature = "inference")
+                && matches!(args[1], "search" | "mcp" | "serve" | "mcp-config")
+            {
+                continue;
+            }
+            crate::Cli::command()
+                .try_get_matches_from(args)
+                .unwrap_or_else(|error| panic!("invalid guide example {example:?}: {error}"));
+            count += 1;
+        }
+        assert!(count > 0, "the guide must include CLI examples");
+    }
+
+    #[cfg(feature = "inference")]
+    #[test]
+    fn agent_guide_names_registered_mcp_tools_and_parameters() {
+        let tools = crate::mcp::registered_tools();
+        let parameters: std::collections::BTreeSet<&str> = tools
+            .iter()
+            .filter_map(|tool| tool.input_schema.get("properties")?.as_object())
+            .flat_map(|properties| properties.keys().map(String::as_str))
+            .collect();
+        let (_, mcp_section) = AGENT_GUIDE
+            .split_once("\n## MCP\n")
+            .expect("the guide has an MCP section");
+        let identifier = regex::Regex::new("^[a-z][A-Za-z_]*$").unwrap();
+        let named: std::collections::BTreeSet<&str> = mcp_section
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|word| identifier.is_match(word))
+            .collect();
+        for word in &named {
+            assert!(
+                tools.iter().any(|tool| tool.name == *word) || parameters.contains(word),
+                "the guide's MCP section names {word:?}, which is neither a registered tool nor a parameter"
+            );
+        }
+        for tool in &tools {
+            assert!(
+                named.contains(tool.name.as_ref()),
+                "the guide's MCP section omits the {} tool",
+                tool.name
+            );
+        }
+    }
+}

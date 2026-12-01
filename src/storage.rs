@@ -97,7 +97,7 @@ pub(super) struct IndexIdentity {
 
 /// Whether a write may replace a repository's stored model identity.
 #[cfg(any(feature = "inference", test))]
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum ModelPolicy {
     RequireMatch,
     Replace,

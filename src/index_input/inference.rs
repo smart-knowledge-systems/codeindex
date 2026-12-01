@@ -162,14 +162,10 @@ fn update_budget(
                 "the index was chunked by a different cidx version. Run cidx index to rebuild it",
             )
         })?;
-    let stored = usize::try_from(stored)?;
-    match requested {
-        Some(requested) if requested != stored => Err(io::Error::other(format!(
-            "--max-tokens {requested} differs from the {stored} the index was built with. Omit it, or run cidx index --max-tokens {requested} to rebuild"
-        ))
-        .into()),
-        _ => Ok(stored),
-    }
+    Ok(super::require_token_budget(
+        usize::try_from(stored)?,
+        requested,
+    )?)
 }
 
 fn write(
@@ -205,15 +201,18 @@ pub(crate) fn persist(
     written_at: i64,
 ) -> Result<IndexReport, Box<dyn Error>> {
     let (model, identity) = model::load(model_dir)?;
-    persist_with(location, &model, &identity, max_tokens, policy, written_at)
+    persist_with(
+        location, &model, &identity, max_tokens, policy, None, written_at,
+    )
 }
 
-fn persist_with(
+pub(crate) fn persist_with(
     location: &Location,
     model: &impl DocumentModel,
     identity: &IndexIdentity,
     max_tokens: usize,
     policy: ModelPolicy,
+    expected_generation: Option<i64>,
     written_at: i64,
 ) -> Result<IndexReport, Box<dyn Error>> {
     let key = location.key.as_str();
@@ -226,6 +225,12 @@ fn persist_with(
     let base_generation = storage::read_state(location.target(), key)?
         .and_then(|state| state.snapshot)
         .map_or(0, |snapshot| snapshot.generation);
+    if expected_generation.is_some_and(|expected| expected != base_generation) {
+        return Err(io::Error::other(
+            "the index snapshot changed after setup planned the rebuild. Run cidx setup again",
+        )
+        .into());
+    }
     let root = &location.root;
     let revision = commits::head_pinned(root)?;
     let mut rows = Vec::new();
@@ -307,6 +312,26 @@ pub(crate) struct UpdateReport {
     /// outside the named files.
     unprocessed_files: usize,
     revision: Option<String>,
+}
+
+impl UpdateReport {
+    /// One line for people, where `cidx update` prints the JSON report.
+    pub(crate) fn summary(&self) -> String {
+        let mut line = format!(
+            "Updated the index: {} files embedded, {} removed, {} unchanged, {} commit subjects embedded",
+            self.files_embedded.len(),
+            self.files_removed.len(),
+            self.files_unchanged,
+            self.commit_subjects_embedded
+        );
+        if self.unprocessed_files > 0 {
+            line += &format!(
+                ". {} eligible files still differ from the index",
+                self.unprocessed_files
+            );
+        }
+        line + ".\n"
+    }
 }
 
 /// The coverage an update leaves, from the file digests its write stores and removes and the
@@ -599,25 +624,40 @@ pub(crate) fn update(
     Ok(report)
 }
 
+/// Counts tokens with the synthetic tokenizer and gives every input the same vector.
+#[cfg(test)]
+pub(crate) struct FixtureModel(FullTokenizer);
+
+#[cfg(test)]
+impl FixtureModel {
+    pub(crate) fn word_level() -> Self {
+        Self(
+            FullTokenizer::from_file(Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/word-level-tokenizer.json"
+            )))
+            .unwrap(),
+        )
+    }
+}
+
+#[cfg(test)]
+impl DocumentModel for FixtureModel {
+    fn token_count(&self, input: Input<'_>) -> gemlet::Result<usize> {
+        self.0.token_count(input)
+    }
+
+    fn embed(&self, inputs: &[Input<'_>]) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
+        Ok(inputs.iter().map(|_| vec![1.0, 0.0]).collect())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::process::Command;
 
     use super::*;
     use crate::{health, storage::shared_checks};
-
-    /// Counts tokens with the synthetic tokenizer and gives every input the same vector.
-    struct FixtureModel(FullTokenizer);
-
-    impl DocumentModel for FixtureModel {
-        fn token_count(&self, input: Input<'_>) -> gemlet::Result<usize> {
-            self.0.token_count(input)
-        }
-
-        fn embed(&self, inputs: &[Input<'_>]) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
-            Ok(inputs.iter().map(|_| vec![1.0, 0.0]).collect())
-        }
-    }
 
     fn git(repository: &Path, args: &[&str]) -> String {
         let output = Command::new("git")
@@ -677,12 +717,7 @@ mod tests {
         git(&repository, &["commit", "-qm", "initial"]);
         let db = scratch.path().join("index.db");
         let location = Location::open(&repository, Some(&db), false).unwrap();
-        let tokenizer = FullTokenizer::from_file(Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/word-level-tokenizer.json"
-        )))
-        .unwrap();
-        let model = FixtureModel(tokenizer);
+        let model = FixtureModel::word_level();
         let identity = shared_checks::identity("one");
         persist_with(
             &location,
@@ -690,6 +725,7 @@ mod tests {
             &identity,
             64,
             ModelPolicy::RequireMatch,
+            None,
             1_000,
         )
         .unwrap();
@@ -707,6 +743,58 @@ mod tests {
             files: paths.iter().map(|path| (*path).to_owned()).collect(),
             ..UpdateRequest::default()
         }
+    }
+
+    fn generation(location: &Location) -> i64 {
+        storage::read_state(location.target(), &location.key)
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .unwrap()
+            .generation
+    }
+
+    #[test]
+    fn a_rebuild_refuses_a_snapshot_that_moved_after_planning() {
+        let Indexed {
+            scratch: _scratch,
+            location,
+            model,
+            identity,
+            ..
+        } = indexed();
+        let planned = generation(&location);
+        for stale in [0, planned + 1] {
+            let Err(error) = persist_with(
+                &location,
+                &model,
+                &identity,
+                64,
+                ModelPolicy::Replace,
+                Some(stale),
+                2_000,
+            ) else {
+                panic!("a rebuild planned at generation {stale} must not write");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("snapshot changed after setup planned the rebuild"),
+                "{error}"
+            );
+            assert_eq!(generation(&location), planned);
+        }
+        persist_with(
+            &location,
+            &model,
+            &identity,
+            64,
+            ModelPolicy::Replace,
+            Some(planned),
+            2_000,
+        )
+        .unwrap();
+        assert_eq!(generation(&location), planned + 1);
     }
 
     #[test]
@@ -746,9 +834,12 @@ mod tests {
             commit: Some("HEAD".into()),
             ..UpdateRequest::default()
         };
-        let report =
-            serde_json::to_value(update(&location, &model, &identity, &committed, 3_000).unwrap())
-                .unwrap();
+        let report = update(&location, &model, &identity, &committed, 3_000).unwrap();
+        assert_eq!(
+            report.summary(),
+            "Updated the index: 1 files embedded, 1 removed, 1 unchanged, 1 commit subjects embedded.\n"
+        );
+        let report = serde_json::to_value(report).unwrap();
         assert_eq!(report["files_embedded"], serde_json::json!(["c.rs"]));
         assert_eq!(report["files_removed"], serde_json::json!(["b.md"]));
         assert_eq!(report["commit_subjects_embedded"], 1);
@@ -820,12 +911,7 @@ mod tests {
         git(&repository, &["commit", "-qm", "initial"]);
         let db = scratch.path().join("index.db");
         let location = Location::open(&repository, Some(&db), false).unwrap();
-        let tokenizer = FullTokenizer::from_file(Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/word-level-tokenizer.json"
-        )))
-        .unwrap();
-        let model = FixtureModel(tokenizer);
+        let model = FixtureModel::word_level();
         let identity = shared_checks::identity("one");
         persist_with(
             &location,
@@ -833,6 +919,7 @@ mod tests {
             &identity,
             64,
             ModelPolicy::RequireMatch,
+            None,
             1_000,
         )
         .unwrap();
@@ -951,12 +1038,7 @@ How to use it.
         git(&repository, &["commit", "-qm", "initial"]);
         let db = scratch.path().join("index.db");
         let location = Location::open(&repository, Some(&db), false).unwrap();
-        let tokenizer = FullTokenizer::from_file(Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/word-level-tokenizer.json"
-        )))
-        .unwrap();
-        let model = FixtureModel(tokenizer);
+        let model = FixtureModel::word_level();
         let identity = shared_checks::identity("one");
         persist_with(
             &location,
@@ -964,6 +1046,7 @@ How to use it.
             &identity,
             64,
             ModelPolicy::RequireMatch,
+            None,
             1_000,
         )
         .unwrap();
