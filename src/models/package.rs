@@ -258,12 +258,13 @@ fn ollama_blob(blob: &OllamaBlob) -> io::Result<(String, Expected)> {
         .digest
         .strip_prefix("sha256:")
         .filter(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or_else(|| invalid(format!("invalid Ollama blob digest {:?}", blob.digest)))?;
+        .ok_or_else(|| invalid(format!("invalid Ollama blob digest {:?}", blob.digest)))?
+        .to_ascii_lowercase();
     Ok((
         format!("blobs/sha256-{sha256}"),
         Expected {
             size: blob.size,
-            sha256: sha256.to_ascii_lowercase(),
+            sha256,
         },
     ))
 }
@@ -683,6 +684,19 @@ mod tests {
             ["1"],
             "no staging directory remains"
         );
+    }
+
+    #[test]
+    fn ollama_blob_path_uses_the_lowercase_digest() {
+        let digest = sha256(WEIGHTS);
+        let (path, expected) = ollama_blob(&OllamaBlob {
+            media_type: "application/vnd.ollama.image.tensor".into(),
+            digest: format!("sha256:{}", digest.to_ascii_uppercase()),
+            size: WEIGHTS.len() as u64,
+        })
+        .unwrap();
+        assert_eq!(path, format!("blobs/sha256-{digest}"));
+        assert_eq!(expected.sha256, digest);
     }
 
     #[test]
