@@ -336,7 +336,7 @@ fn nested_out(source: &Path, out: &Path) -> io::Result<Option<String>> {
 }
 
 /// `LICENSE`, `LICENCE`, `NOTICE` or `COPYING` in any letter case with an optional
-/// extension, or `LICENSE-*`.
+/// extension, or a `LICENSE-*` or `LICENCE-*` variant.
 fn is_notice(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
     let stem = name.split_once('.').map_or(name.as_str(), |(stem, _)| stem);

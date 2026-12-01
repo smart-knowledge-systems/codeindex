@@ -563,7 +563,7 @@ enum ModelCommand {
     Verify,
     /// Write a local model as <out>/<name>/<version>/ with a manifest that fetch accepts.
     Package {
-        /// `ollama:NAME:TAG` for an Ollama library model, or a directory to package as is.
+        /// `ollama:NAME:TAG` for an Ollama library model, or a directory whose visible files are packaged.
         #[arg(long, value_name = "SOURCE", required_unless_present = "files")]
         from: Option<models::PackageSource>,
         /// Add FILE at PATH inside the package. Repeat for each file.
