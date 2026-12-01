@@ -22,6 +22,7 @@ const STAGING_PREFIX: &str = ".package-";
 const OLLAMA_PREFIX: &str = "ollama:";
 const OLLAMA_REGISTRY: [&str; 3] = ["manifests", "registry.ollama.ai", "library"];
 const OLLAMA_LICENSE_MEDIA_TYPE: &str = "application/vnd.ollama.image.license";
+const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 const NOTICE_STEMS: [&str; 4] = ["licence", "license", "notice", "copying"];
 const NOTICE_VARIANT_PREFIXES: [&str; 2] = ["licence-", "license-"];
 
@@ -543,7 +544,10 @@ fn copy_file(plan: &Plan, file: &PlannedFile, stage: &Path) -> io::Result<ModelF
         digest: Sha256::new(),
         size: 0,
     };
-    io::copy(&mut io::BufReader::new(source), &mut output)?;
+    io::copy(
+        &mut io::BufReader::with_capacity(COPY_BUFFER_BYTES, source),
+        &mut output,
+    )?;
     output.inner.sync_all()?;
     let copied = Expected {
         size: output.size,
