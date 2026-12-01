@@ -342,6 +342,29 @@ fn config_names_a_path_that_is_not_utf8() {
 }
 
 #[test]
+fn config_text_reports_each_model_with_its_details() {
+    let scratch = TempDir::new().unwrap();
+    let root = scratch.path();
+    let unusable = root.join("data-file");
+    fs::write(&unusable, b"").unwrap();
+    let output = cidx(root, &["config", "--model-level", "hybrid"])
+        .env_remove("CIDX_INDEX_MODEL")
+        .env_remove("CIDX_QUERY_MODEL")
+        .env("CIDX_DATA_DIR", &unusable)
+        .output()
+        .unwrap();
+    let text = stdout(&output);
+    for line in [
+        "index_model = embeddinggemma-2/1 (--model-level)\n",
+        "query_model = embeddinggemma-2-qqi/v64k-e8-l6-1 (--model-level)\n",
+        "query_model.installed = false\n",
+    ] {
+        assert!(text.contains(line), "{line:?} in {text}");
+    }
+    assert!(text.contains("\nquery_model.error = "), "{text}");
+}
+
+#[test]
 fn config_keeps_credentials_out_of_json_and_text() {
     let scratch = TempDir::new().unwrap();
     for url in [

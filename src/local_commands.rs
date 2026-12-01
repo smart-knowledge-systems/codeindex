@@ -250,19 +250,31 @@ impl ConfigReport {
             .as_object()
             .expect("ConfigReport serializes as an object")
         {
-            if let Some(source) = field.get("source").and_then(serde_json::Value::as_str) {
-                let value = &field["value"];
-                if let Some(text) = value.as_str() {
-                    writeln!(output, "{name} = {text} ({source})")?;
-                } else {
-                    writeln!(output, "{name} = {value} ({source})")?;
-                }
-            } else {
+            let Some(source) = field.get("source").and_then(serde_json::Value::as_str) else {
                 writeln!(output, "{name} = {field}")?;
+                continue;
+            };
+            writeln!(
+                output,
+                "{name} = {} ({source})",
+                text_value(&field["value"])
+            )?;
+            let details = field.as_object().into_iter().flatten();
+            for (key, detail) in
+                details.filter(|(key, _)| !matches!(key.as_str(), "value" | "source"))
+            {
+                writeln!(output, "{name}.{key} = {}", text_value(detail))?;
             }
         }
         Ok(())
     }
+}
+
+/// A string without JSON quotes, and any other value as JSON.
+fn text_value(value: &serde_json::Value) -> String {
+    value
+        .as_str()
+        .map_or_else(|| value.to_string(), str::to_owned)
 }
 
 #[derive(Args)]
