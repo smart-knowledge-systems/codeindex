@@ -409,7 +409,7 @@ fn setup_previews_and_requires_noninteractive_approval() {
     let plan = stdout(&output);
     assert!(plan.contains("model fetch embeddinggemma-2/1"));
     assert!(plan.contains("init (SQLite at "));
-    assert!(plan.contains("index (2048 tokens per chunk)"));
+    assert!(plan.contains("index (chunk budget decided after the fetch)"));
     assert!(plan.contains("install-hook"));
     no_setup_writes(root);
 
@@ -490,7 +490,9 @@ fn setup_preserves_the_snapshot_token_budget() {
         .output()
         .unwrap();
     assert!(
-        stdout(&output).contains("otherwise rebuild it with that model (512 tokens per chunk)")
+        stdout(&output).contains(
+            "otherwise rebuild it with that model (chunk budget decided after the fetch)"
+        )
     );
     let output = setup(&root, &["--dry-run", "--max-tokens", "1024"])
         .output()
