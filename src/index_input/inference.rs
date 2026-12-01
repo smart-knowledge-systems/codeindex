@@ -715,6 +715,58 @@ mod tests {
         }
     }
 
+    fn generation(location: &Location) -> i64 {
+        storage::read_state(location.target(), &location.key)
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .unwrap()
+            .generation
+    }
+
+    #[test]
+    fn a_rebuild_refuses_a_snapshot_that_moved_after_planning() {
+        let Indexed {
+            scratch: _scratch,
+            location,
+            model,
+            identity,
+            ..
+        } = indexed();
+        let planned = generation(&location);
+        for stale in [0, planned + 1] {
+            let Err(error) = persist_with(
+                &location,
+                &model,
+                &identity,
+                64,
+                ModelPolicy::Replace,
+                Some(stale),
+                2_000,
+            ) else {
+                panic!("a rebuild planned at generation {stale} must not write");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("snapshot changed after setup planned the rebuild"),
+                "{error}"
+            );
+            assert_eq!(generation(&location), planned);
+        }
+        persist_with(
+            &location,
+            &model,
+            &identity,
+            64,
+            ModelPolicy::Replace,
+            Some(planned),
+            2_000,
+        )
+        .unwrap();
+        assert_eq!(generation(&location), planned + 1);
+    }
+
     #[test]
     fn updates_named_files_and_commits_against_a_scratch_repository() {
         let Indexed {
