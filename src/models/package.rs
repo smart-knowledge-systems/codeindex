@@ -22,7 +22,8 @@ const STAGING_PREFIX: &str = ".package-";
 const OLLAMA_PREFIX: &str = "ollama:";
 const OLLAMA_REGISTRY: [&str; 3] = ["manifests", "registry.ollama.ai", "library"];
 const OLLAMA_LICENSE_MEDIA_TYPE: &str = "application/vnd.ollama.image.license";
-const NOTICE_PREFIXES: [&str; 5] = ["licence", "license", "notice", "copying", "terms"];
+const NOTICE_STEMS: [&str; 4] = ["licence", "license", "notice", "copying"];
+const NOTICE_VARIANT_PREFIXES: [&str; 2] = ["licence-", "license-"];
 
 /// Where `cidx model package` reads the model it publishes.
 #[derive(Clone, Debug, PartialEq)]
@@ -83,7 +84,7 @@ pub(crate) struct PackageReport {
     path: PathBuf,
     files: usize,
     bytes: u64,
-    /// Packaged files that carry license or terms text. Empty when the source had none.
+    /// Packaged files that carry license or notice text. Never empty.
     notices: Vec<String>,
     /// Source entries left out: hidden names and an output tree inside the source.
     skipped: Vec<String>,
@@ -330,11 +331,15 @@ fn nested_out(source: &Path, out: &Path) -> io::Result<Option<String>> {
         .map(|components| components.join("/")))
 }
 
+/// `LICENSE`, `LICENCE`, `NOTICE` or `COPYING` in any letter case with an optional
+/// extension, or `LICENSE-*`.
 fn is_notice(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
-    NOTICE_PREFIXES
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
+    let stem = name.split_once('.').map_or(name.as_str(), |(stem, _)| stem);
+    NOTICE_STEMS.contains(&stem)
+        || NOTICE_VARIANT_PREFIXES
+            .iter()
+            .any(|prefix| stem.len() > prefix.len() && stem.starts_with(prefix))
 }
 
 /// Copies the plan into a staging directory and renames it to `<out>/<name>/<version>`.
@@ -343,6 +348,12 @@ fn write_package(plan: &Plan, out: &Path, name: &str, version: &str) -> io::Resu
         return Err(invalid("model source has no files"));
     }
     check_paths(plan.files.iter().map(|file| file.path.as_str()))?;
+    let notices = plan.notices();
+    if notices.is_empty() {
+        return Err(invalid(
+            "the package has no license or notice file; add one with --file LICENSE=<path>",
+        ));
+    }
     fs::create_dir_all(out)?;
     let out = std::path::absolute(out)?;
     let model = open_or_create_dir(&Dir::open_ambient_dir(&out, ambient_authority())?, name)?;
@@ -385,7 +396,7 @@ fn write_package(plan: &Plan, out: &Path, name: &str, version: &str) -> io::Resu
         path,
         files: manifest.files.len(),
         bytes: total,
-        notices: plan.notices(),
+        notices,
         skipped: plan.skipped.clone(),
     })
 }
@@ -609,7 +620,13 @@ mod tests {
     fn ollama_blob_that_differs_from_its_digest_is_refused() {
         let scratch = tempfile::tempdir().unwrap();
         let store = scratch.path().join("store");
-        ollama_store(&store, &[("application/vnd.ollama.image.tensor", WEIGHTS)]);
+        ollama_store(
+            &store,
+            &[
+                ("application/vnd.ollama.image.tensor", WEIGHTS),
+                (OLLAMA_LICENSE_MEDIA_TYPE, LICENSE),
+            ],
+        );
         write(
             &store,
             &format!("blobs/sha256-{}", sha256(WEIGHTS)),
@@ -683,6 +700,7 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let source = scratch.path().join("snapshot");
         write(&source, "tokenizer.json", TOKENIZER);
+        write(&source, "COPYING", LICENSE);
         write(&source, ".git/HEAD", b"ref: refs/heads/main");
         write(&source, ".package-abc/partial", WEIGHTS);
         write(&source, ".verified.tmp-1-2", b"{}");
@@ -718,6 +736,7 @@ mod tests {
         assert_eq!(
             paths,
             [
+                "COPYING",
                 "tokenizer.json",
                 "weights/model.safetensors",
                 ".gitattributes"
@@ -726,6 +745,45 @@ mod tests {
 
         let err = plan_directory(&source, &source).err().unwrap();
         assert!(err.to_string().contains("--out is the --from"), "{err}");
+    }
+
+    #[test]
+    fn notices_are_exact_license_names_with_an_optional_extension() {
+        for path in [
+            "LICENSE",
+            "licence",
+            "docs/NOTICE.md",
+            "COPYING.LESSER",
+            "License.txt",
+            "LICENSE-MIT",
+            "licence-apache.txt",
+        ] {
+            assert!(is_notice(path), "{path}");
+        }
+        for path in [
+            "licensed_weights.bin",
+            "notices",
+            "license-",
+            "terms.md",
+            "copyright",
+            ".license",
+            "LICENSE/model.bin",
+        ] {
+            assert!(!is_notice(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn package_without_a_notice_is_refused_before_writing() {
+        let scratch = tempfile::tempdir().unwrap();
+        let source = scratch.path().join("snapshot");
+        write(&source, "tokenizer.json", TOKENIZER);
+        write(&source, "terms.md", LICENSE);
+        let out = scratch.path().join("out");
+        let err =
+            write_package(&plan_directory(&source, &out).unwrap(), &out, "model", "1").unwrap_err();
+        assert!(err.to_string().contains("--file LICENSE=<path>"), "{err}");
+        assert!(!out.exists());
     }
 
     #[test]
@@ -753,6 +811,7 @@ mod tests {
         ] {
             let source = scratch.path().join(format!("source-{}", path.len()));
             write(&source, path, WEIGHTS);
+            write(&source, "LICENSE", LICENSE);
             let out = scratch.path().join(format!("out-{}", path.len()));
             let err = write_package(&plan_directory(&source, &out).unwrap(), &out, "model", "1")
                 .unwrap_err();
@@ -780,6 +839,7 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let source = scratch.path().join("snapshot");
         write(&source, "tokenizer.json", TOKENIZER);
+        write(&source, "LICENSE", LICENSE);
         let out = scratch.path().join("out");
         fs::create_dir_all(out.join("model/1")).unwrap();
         write_package(&plan_directory(&source, &out).unwrap(), &out, "model", "1").unwrap();
