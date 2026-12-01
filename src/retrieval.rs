@@ -518,8 +518,14 @@ mod infer {
         model_dir: Option<PathBuf>,
     }
 
+    enum QueryModel {
+        Full(FullEmbedder),
+        #[cfg(test)]
+        Fixture(gemlet::FullTokenizer),
+    }
+
     pub(crate) struct SearchSession {
-        model: FullEmbedder,
+        model: QueryModel,
         identity: IndexIdentity,
     }
 
@@ -655,12 +661,30 @@ mod infer {
     impl SearchSession {
         pub(crate) fn open(scope: &ResolvedScope) -> Result<Self, Box<dyn Error>> {
             scope.ensure_current()?;
+            #[cfg(test)]
+            if let Some(path) = scope.model_dir()
+                && path
+                    .file_name()
+                    .is_some_and(|name| name == "word-level-tokenizer.json")
+            {
+                return Ok(Self {
+                    model: QueryModel::Fixture(gemlet::FullTokenizer::from_file(path)?),
+                    identity: super::scoped_tests::model_identity(),
+                });
+            }
             let (model, identity) = model::load(scope.model_dir())?;
-            Ok(Self { model, identity })
+            Ok(Self {
+                model: QueryModel::Full(model),
+                identity,
+            })
         }
 
         pub(crate) fn model(&self) -> &FullEmbedder {
-            &self.model
+            match &self.model {
+                QueryModel::Full(model) => model,
+                #[cfg(test)]
+                QueryModel::Fixture(_) => panic!("search fixture cannot embed documents"),
+            }
         }
 
         pub(crate) fn identity(&self) -> &IndexIdentity {
@@ -749,14 +773,23 @@ mod infer {
             }
             let inputs: Vec<Input<'_>> = queries.iter().map(|query| Input::Query(query)).collect();
             for input in &inputs {
-                if self.model.token_count(*input)? > FullEmbedder::MAX_TOKENS {
+                let count = match &self.model {
+                    QueryModel::Full(model) => model.token_count(*input)?,
+                    #[cfg(test)]
+                    QueryModel::Fixture(tokenizer) => tokenizer.token_count(*input)?,
+                };
+                if count > FullEmbedder::MAX_TOKENS {
                     return Err(SearchFailure::InvalidQuery(
                         "search query exceeds the model's token limit",
                     )
                     .into());
                 }
             }
-            let vectors = model::embed(&self.model, &inputs)?;
+            let vectors = match &self.model {
+                QueryModel::Full(model) => model::embed(model, &inputs)?,
+                #[cfg(test)]
+                QueryModel::Fixture(_) => vec![vec![1.0, 0.0]; inputs.len()],
+            };
             let read = |reader: &mut dyn storage::SnapshotReader| {
                 queries
                     .iter()
@@ -833,3 +866,6 @@ mod infer {
 
 #[cfg(feature = "inference")]
 pub(crate) use infer::*;
+
+#[cfg(all(test, feature = "inference"))]
+mod scoped_tests;

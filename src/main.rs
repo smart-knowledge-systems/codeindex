@@ -904,8 +904,8 @@ struct ChunkOutput<'a> {
     report: chunks::ChunkReport,
 }
 
-fn run() -> Result<(), Box<dyn Error>> {
-    match Cli::parse().command {
+fn run(command: Command) -> Result<(), Box<dyn Error>> {
+    match command {
         Command::Chunks { path, tokenizer } => {
             if source::SourceKind::for_path(&path).is_none() {
                 return Err(io::Error::other(
@@ -1686,7 +1686,7 @@ fn hint(_: &(dyn Error + 'static)) -> &'static str {
 }
 
 fn main() -> ExitCode {
-    if let Err(err) = run() {
+    if let Err(err) = run(Cli::parse().command) {
         eprintln!("cidx: {err}{}", hint(err.as_ref()));
         return ExitCode::FAILURE;
     }
