@@ -528,6 +528,14 @@ fn prune_requires_force_to_delete_another_hosts_snapshot() {
         [gone],
     )
     .unwrap();
+    let db_path = fixture.db.to_str().unwrap();
+    let skipped = cidx(&["prune", gone, "--db", db_path]);
+    assert!(skipped.status.success());
+    assert!(String::from_utf8_lossy(&skipped.stdout).contains("owned by host other-host"));
+    let skipped = json(&cidx(&["prune", gone, "--db", db_path, "--json"]));
+    assert_eq!(skipped["skipped_other_host"], "other-host");
+    assert_eq!(skipped["roots"], serde_json::json!([]));
+
     let prune = |extra: &[&str]| {
         let mut args = vec!["--all-roots", "--include-other-hosts", "--json"];
         args.extend_from_slice(extra);

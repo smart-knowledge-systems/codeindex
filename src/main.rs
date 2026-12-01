@@ -1595,6 +1595,11 @@ fn root_presence(root: &str) -> storage::RootPresence {
 }
 
 fn prune_text(report: &storage::PruneReport) -> String {
+    if let Some(host) = &report.skipped_other_host {
+        return format!(
+            "Skipped the selected root because it is owned by host {host}. Use --include-other-hosts to examine it.\n"
+        );
+    }
     let skipped = if report.skipped_unregistered == 0 {
         String::new()
     } else {

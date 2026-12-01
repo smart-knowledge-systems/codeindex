@@ -34,6 +34,8 @@ pub(crate) struct PruneReport {
     pub(crate) dry_run: bool,
     pub(crate) all_roots: bool,
     pub(crate) skipped_unregistered: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) skipped_other_host: Option<String>,
     /// Indexed roots whose directory no longer exists.
     pub(crate) roots: Vec<String>,
     /// Indexed roots kept because their parent directory is missing too.
@@ -72,18 +74,27 @@ fn classify(
     (dead, unreachable)
 }
 
+struct SelectedRoots {
+    roots: Vec<String>,
+    skipped_unregistered: usize,
+    skipped_other_host: Option<String>,
+}
+
 fn select_roots(
     scope: PruneScope<'_>,
     candidates: Vec<(String, Option<String>)>,
-) -> io::Result<(Vec<String>, usize)> {
+) -> io::Result<SelectedRoots> {
     let mut local_host = None;
-    let mut selected = Vec::new();
-    let mut skipped = 0;
+    let mut selected = SelectedRoots {
+        roots: Vec::new(),
+        skipped_unregistered: 0,
+        skipped_other_host: None,
+    };
     for (root, owner) in candidates {
         let include = match owner {
             None if scope.root.is_some() || scope.include_unregistered => true,
             None => {
-                skipped += 1;
+                selected.skipped_unregistered += 1;
                 false
             }
             Some(_) if scope.include_other_hosts => true,
@@ -91,14 +102,19 @@ fn select_roots(
                 if local_host.is_none() {
                     local_host = Some((scope.host)()?);
                 }
-                local_host.as_deref() == Some(owner.as_str())
+                let owned_locally = local_host.as_deref() == Some(owner.as_str());
+                if !owned_locally && scope.root.is_some() {
+                    selected.skipped_other_host =
+                        Some(super::registry::host_prefix(&owner).to_owned());
+                }
+                owned_locally
             }
         };
         if include {
-            selected.push(root);
+            selected.roots.push(root);
         }
     }
-    Ok((selected, skipped))
+    Ok(selected)
 }
 
 /// Removes the scoped roots whose directory is missing, then the scoped rows that no stored
@@ -161,7 +177,11 @@ fn prune_sqlite(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?
         .collect::<Result<_, _>>()?;
-    let (scoped, skipped_unregistered) = select_roots(scope, candidates)?;
+    let SelectedRoots {
+        roots: scoped,
+        skipped_unregistered,
+        skipped_other_host,
+    } = select_roots(scope, candidates)?;
     {
         let mut insert = transaction.prepare("INSERT INTO temp.scope_roots (root) VALUES (?1)")?;
         for root in &scoped {
@@ -243,6 +263,7 @@ fn prune_sqlite(
         dry_run,
         all_roots: all,
         skipped_unregistered,
+        skipped_other_host,
         roots: dead,
         unreachable,
         embeddings: embeddings as u64,
@@ -300,7 +321,11 @@ fn prune_postgres(
         .iter()
         .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
         .collect::<Result<_, postgres::Error>>()?;
-    let (scoped, skipped_unregistered) = select_roots(scope, candidates)?;
+    let SelectedRoots {
+        roots: scoped,
+        skipped_unregistered,
+        skipped_other_host,
+    } = select_roots(scope, candidates)?;
     if scope.include_other_hosts {
         // Index writes lock the registration before the snapshot.
         transaction.query(
@@ -364,6 +389,7 @@ fn prune_postgres(
         dry_run,
         all_roots: all,
         skipped_unregistered,
+        skipped_other_host,
         roots: dead,
         unreachable,
         embeddings,
