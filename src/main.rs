@@ -1600,7 +1600,7 @@ fn prune_text(report: &storage::PruneReport) -> String {
             "Skipped the selected root because it is owned by host {host}. Use --include-other-hosts to examine it.\n"
         );
     }
-    let skipped = if report.skipped_unregistered == 0 {
+    let mut skipped = if report.skipped_unregistered == 0 {
         String::new()
     } else {
         format!(
@@ -1608,6 +1608,17 @@ fn prune_text(report: &storage::PruneReport) -> String {
             report.skipped_unregistered
         )
     };
+    if report.skipped_other_hosts > 0 {
+        let noun = if report.skipped_other_hosts == 1 {
+            "root"
+        } else {
+            "roots"
+        };
+        skipped.push_str(&format!(
+            "Skipped {} {noun} owned by another host. Use --include-other-hosts to examine them.\n",
+            report.skipped_other_hosts
+        ));
+    }
     if report.is_clean() {
         if skipped.is_empty() {
             return "Nothing to prune.\n".to_owned();

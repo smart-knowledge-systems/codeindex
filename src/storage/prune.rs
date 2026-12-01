@@ -34,6 +34,7 @@ pub(crate) struct PruneReport {
     pub(crate) dry_run: bool,
     pub(crate) all_roots: bool,
     pub(crate) skipped_unregistered: usize,
+    pub(crate) skipped_other_hosts: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) skipped_other_host: Option<String>,
     /// Indexed roots whose directory no longer exists.
@@ -77,6 +78,7 @@ fn classify(
 struct SelectedRoots {
     roots: Vec<String>,
     skipped_unregistered: usize,
+    skipped_other_hosts: usize,
     local_host: Option<String>,
     skipped_other_host: Option<String>,
 }
@@ -88,6 +90,7 @@ fn select_roots(
     let mut selected = SelectedRoots {
         roots: Vec::new(),
         skipped_unregistered: 0,
+        skipped_other_hosts: 0,
         local_host: None,
         skipped_other_host: None,
     };
@@ -107,6 +110,7 @@ fn select_roots(
                 {
                     true
                 } else {
+                    selected.skipped_other_hosts += 1;
                     if scope.root.is_some() {
                         selected.skipped_other_host =
                             Some(super::registry::host_prefix(&owner).to_owned());
@@ -186,6 +190,7 @@ fn prune_sqlite(
         roots: scoped,
         local_host,
         skipped_unregistered,
+        skipped_other_hosts,
         skipped_other_host,
     } = select_roots(scope, candidates)?;
     {
@@ -272,6 +277,7 @@ fn prune_sqlite(
         dry_run,
         all_roots: all,
         skipped_unregistered,
+        skipped_other_hosts,
         skipped_other_host,
         roots: dead,
         unreachable,
@@ -334,6 +340,7 @@ fn prune_postgres(
         roots: scoped,
         local_host,
         skipped_unregistered,
+        skipped_other_hosts,
         skipped_other_host,
     } = select_roots(scope, candidates)?;
     if scope.include_other_hosts {
@@ -401,6 +408,7 @@ fn prune_postgres(
         dry_run,
         all_roots: all,
         skipped_unregistered,
+        skipped_other_hosts,
         skipped_other_host,
         roots: dead,
         unreachable,

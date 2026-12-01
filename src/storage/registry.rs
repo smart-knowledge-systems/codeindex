@@ -714,6 +714,7 @@ pub(super) mod tests {
         )
         .unwrap();
         assert_eq!(preview.roots, [root]);
+        assert_eq!(preview.skipped_other_hosts, 1);
         remove(target, &local.name, &host, Removal::Unregister, false).unwrap();
         assert!(named(target, &local.name).is_err());
         let snapshot = |root| read_state(target, root).unwrap().unwrap().snapshot;

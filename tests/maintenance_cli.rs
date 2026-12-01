@@ -536,6 +536,13 @@ fn prune_requires_force_to_delete_another_hosts_snapshot() {
     assert_eq!(skipped["skipped_other_host"], "other-host");
     assert_eq!(skipped["roots"], serde_json::json!([]));
 
+    let skipped = json(&fixture.run("prune", &["--all-roots", "--json"]));
+    assert_eq!(skipped["skipped_other_hosts"], 1);
+    let skipped = fixture.run("prune", &["--all-roots"]);
+    assert!(
+        String::from_utf8_lossy(&skipped.stdout).contains("Skipped 1 root owned by another host")
+    );
+
     let root = fixture.repository.to_str().unwrap();
     let add = cidx(&["repo", "add", root, "--db", db_path, "--name", "local"]);
     assert!(
