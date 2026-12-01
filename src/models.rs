@@ -644,6 +644,25 @@ fn read_marker(root: &Dir) -> io::Result<Manifest> {
 /// matching file whose time had changed.
 fn verify_dir(root: &Dir, mode: Check) -> io::Result<Option<Manifest>> {
     let mut manifest = read_marker(root)?;
+    let mut refreshed = verify_entries(root, &manifest, mode)?;
+    if refreshed.is_empty() {
+        return Ok(None);
+    }
+    for file in &mut manifest.files {
+        if let Some(modified) = refreshed.remove(&file.path) {
+            file.modified_ns = Some(modified);
+        }
+    }
+    Ok(Some(manifest))
+}
+
+/// Checks that `root` holds exactly the files `manifest` lists, apart from the marker, and
+/// returns the new modification times of files a recorded check hashed.
+fn verify_entries(
+    root: &Dir,
+    manifest: &Manifest,
+    mode: Check,
+) -> io::Result<BTreeMap<String, u64>> {
     let mut refreshed = BTreeMap::new();
     let mut files: BTreeMap<_, _> = manifest
         .files
@@ -685,15 +704,7 @@ fn verify_dir(root: &Dir, mode: Check) -> io::Result<Option<Manifest>> {
             path.display()
         )));
     }
-    if refreshed.is_empty() {
-        return Ok(None);
-    }
-    for file in &mut manifest.files {
-        if let Some(modified) = refreshed.remove(&file.path) {
-            file.modified_ns = Some(modified);
-        }
-    }
-    Ok(Some(manifest))
+    Ok(refreshed)
 }
 
 /// An interrupted marker rewrite can leave `.verified.tmp-<pid>-<nanos>`. The exact digit

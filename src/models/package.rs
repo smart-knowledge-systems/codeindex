@@ -13,9 +13,9 @@ use sha2::{Digest, Sha256};
 use tempfile::Builder;
 
 use super::{
-    MANIFEST_FILE, MAX_MANIFEST_BYTES, Manifest, ModelFile, check_paths, invalid,
-    open_optional_dir, open_or_create_dir, open_regular, sync_dir, sync_dir_handle, valid_id,
-    valid_path_component,
+    Check, DEFAULT_MAX_MODEL_BYTES, MANIFEST_FILE, MAX_MANIFEST_BYTES, Manifest, ModelFile,
+    check_paths, invalid, open_optional_dir, open_or_create_dir, open_regular, sync_dir,
+    sync_dir_handle, valid_id, valid_path_component, verify_entries,
 };
 
 const STAGING_PREFIX: &str = ".package-";
@@ -369,12 +369,23 @@ fn write_package(plan: &Plan, out: &Path, name: &str, version: &str) -> io::Resu
         .iter()
         .map(|file| copy_file(plan, file, stage.path()))
         .collect::<io::Result<Vec<_>>>()?;
-    let manifest = Manifest { files };
-    let bytes = serde_json::to_vec_pretty(&manifest)?;
+    let (bytes, total) = fetchable(&Manifest { files })?;
     let manifest = Manifest::parse(&bytes, MAX_MANIFEST_BYTES)?;
-    let total = manifest
-        .total_bytes()
-        .ok_or_else(|| invalid("model files exceed the largest representable size"))?;
+    let stage_name = stage
+        .path()
+        .file_name()
+        .expect("staging directory has a name");
+    // Fetch writes only the listed files, so the tree is checked before the manifest joins it.
+    verify_entries(
+        &model.open_dir_nofollow(stage_name)?,
+        &manifest,
+        Check::Full,
+    )
+    .map_err(|err| {
+        invalid(format!(
+            "the staged package fails fetch verification: {err}"
+        ))
+    })?;
     let mut manifest_file = fs::File::create_new(stage.path().join(MANIFEST_FILE))?;
     manifest_file.write_all(&bytes)?;
     manifest_file.sync_all()?;
@@ -383,10 +394,6 @@ fn write_package(plan: &Plan, out: &Path, name: &str, version: &str) -> io::Resu
     }
     sync_dir(stage.path())?;
 
-    let stage_name = stage
-        .path()
-        .file_name()
-        .expect("staging directory has a name");
     // rename(2) replaces only an empty directory, so a concurrent package cannot be overwritten.
     model.rename(stage_name, &model, version)?;
     sync_dir_handle(&model)?;
@@ -399,6 +406,27 @@ fn write_package(plan: &Plan, out: &Path, name: &str, version: &str) -> io::Resu
         notices,
         skipped: plan.skipped.clone(),
     })
+}
+
+/// Serializes the manifest and returns it with its total size when fetch would accept both
+/// under its default limits.
+fn fetchable(manifest: &Manifest) -> io::Result<(Vec<u8>, u64)> {
+    let bytes = serde_json::to_vec_pretty(manifest)?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(invalid(format!(
+            "the package manifest would be {} bytes, over the {MAX_MANIFEST_BYTES} bytes fetch accepts",
+            bytes.len()
+        )));
+    }
+    let total = manifest
+        .total_bytes()
+        .filter(|total| *total <= DEFAULT_MAX_MODEL_BYTES)
+        .ok_or_else(|| {
+            invalid(format!(
+                "the package files exceed {DEFAULT_MAX_MODEL_BYTES} bytes, the most fetch accepts by default"
+            ))
+        })?;
+    Ok((bytes, total))
 }
 
 fn refuse_nonempty(model: &Dir, version: &str, path: &Path) -> io::Result<()> {
@@ -784,6 +812,53 @@ mod tests {
             write_package(&plan_directory(&source, &out).unwrap(), &out, "model", "1").unwrap_err();
         assert!(err.to_string().contains("--file LICENSE=<path>"), "{err}");
         assert!(!out.exists());
+    }
+
+    #[test]
+    fn manifest_over_fetch_limits_is_refused() {
+        let file = |path: String, size| ModelFile {
+            path,
+            size,
+            sha256: "0".repeat(64),
+            modified_ns: None,
+        };
+        let large = Manifest {
+            files: vec![
+                file("weights-1".into(), DEFAULT_MAX_MODEL_BYTES),
+                file("weights-2".into(), 1),
+            ],
+        };
+        let err = fetchable(&large).unwrap_err();
+        assert!(err.to_string().contains("exceed"), "{err}");
+
+        let long = Manifest {
+            files: (0..10_000)
+                .map(|index| file(format!("{index:0>100}"), 1))
+                .collect(),
+        };
+        let err = fetchable(&long).unwrap_err();
+        assert!(err.to_string().contains("manifest would be"), "{err}");
+    }
+
+    #[test]
+    fn added_marker_temp_is_refused_by_fetch_verification() {
+        let scratch = tempfile::tempdir().unwrap();
+        write(scratch.path(), "LICENSE", LICENSE);
+        let added: Vec<PackageFile> = [
+            format!("LICENSE={}", scratch.path().join("LICENSE").display()),
+            format!(
+                ".verified.tmp-1-2={}",
+                scratch.path().join("LICENSE").display()
+            ),
+        ]
+        .iter()
+        .map(|spec| spec.parse().unwrap())
+        .collect();
+        let out = scratch.path().join("out");
+        let err =
+            write_package(&Plan::default().with_files(&added), &out, "model", "1").unwrap_err();
+        assert!(err.to_string().contains("fetch verification"), "{err}");
+        assert!(entries(&out.join("model")).is_empty());
     }
 
     #[test]
