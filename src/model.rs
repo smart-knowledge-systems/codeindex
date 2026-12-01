@@ -1,7 +1,9 @@
 use std::{
+    any::Any,
     error::Error,
     io,
     num::NonZeroUsize,
+    panic::{self, AssertUnwindSafe},
     path::Path,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     thread,
@@ -113,9 +115,9 @@ fn worker_count() -> usize {
 }
 
 /// Runs `run` on every item across up to `workers` threads, each taking the next unclaimed item,
-/// and returns the results in item order. After a failure no new item starts, and the first
-/// failure in item order is returned.
-fn in_parallel<T: Sync, R: Send, E: Send>(
+/// and returns the results in item order. A panic in `run` counts as that item's failure. After a
+/// failure no new item starts, and the first failure in item order is returned.
+fn in_parallel<T: Sync, R: Send, E: Send + From<String>>(
     items: &[T],
     workers: usize,
     run: impl Fn(&T) -> Result<R, E> + Sync,
@@ -127,7 +129,9 @@ fn in_parallel<T: Sync, R: Send, E: Send>(
         while !failed.load(Ordering::Relaxed) {
             let index = next.fetch_add(1, Ordering::Relaxed);
             let Some(item) = items.get(index) else { break };
-            let result = run(item);
+            // A panic fails the whole call, so no state it leaves behind reaches a result.
+            let result = panic::catch_unwind(AssertUnwindSafe(|| run(item)))
+                .unwrap_or_else(|payload| Err(worker_panic(payload.as_ref())));
             failed.fetch_or(result.is_err(), Ordering::Relaxed);
             done.push((index, result));
         }
@@ -140,9 +144,9 @@ fn in_parallel<T: Sync, R: Send, E: Send>(
         handles
             .into_iter()
             .flat_map(|handle| {
-                handle
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                handle.join().unwrap_or_else(|payload| {
+                    vec![(items.len(), Err(worker_panic(payload.as_ref())))]
+                })
             })
             .collect()
     });
@@ -150,6 +154,15 @@ fn in_parallel<T: Sync, R: Send, E: Send>(
     // first failure form an unbroken prefix.
     done.sort_unstable_by_key(|(index, _)| *index);
     done.into_iter().map(|(_, result)| result).collect()
+}
+
+fn worker_panic<E: From<String>>(payload: &(dyn Any + Send)) -> E {
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("no message");
+    E::from(format!("an embedding worker panicked: {message}"))
 }
 
 /// Loads the model that writes the index. `model_dir` replaces its package with a full model
@@ -378,6 +391,32 @@ mod tests {
             in_parallel(none, 8, |texts| embed_texts(texts)),
             Ok(Vec::new())
         );
+    }
+
+    #[test]
+    fn a_panicking_batch_fails_the_call_with_its_message_and_starts_no_new_batch() {
+        let batches = batches(&[1; 12]);
+        for workers in [1, 4, 12] {
+            let started = AtomicUsize::new(0);
+            let panicking = |texts: &Vec<String>| {
+                started.fetch_add(1, Ordering::Relaxed);
+                match texts[0].as_str() {
+                    "input 3" => panic!("fixture panic on {}", texts[0]),
+                    "input 9" => Err(texts[0].clone()),
+                    _ => embed_texts(texts),
+                }
+            };
+            assert_eq!(
+                in_parallel(&batches, workers, panicking),
+                Err("an embedding worker panicked: fixture panic on input 3".to_owned()),
+                "{workers} workers"
+            );
+            // Concurrent workers may finish later batches while the panic unwinds, so only a
+            // single worker's count is exact.
+            if workers == 1 {
+                assert_eq!(started.into_inner(), 3);
+            }
+        }
     }
 
     #[test]
