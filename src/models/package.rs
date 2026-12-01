@@ -196,7 +196,7 @@ fn ollama_store() -> io::Result<PathBuf> {
 }
 
 fn plan_ollama(store: &Path, model: &str, tag: &str) -> io::Result<Plan> {
-    let root = Dir::open_ambient_dir(store, ambient_authority())?;
+    let root = open_source_dir(store, "Ollama store (set OLLAMA_MODELS to choose another)")?;
     let not_found = |err: io::Error| {
         io::Error::new(
             err.kind(),
@@ -274,8 +274,8 @@ fn ollama_blob(blob: &OllamaBlob) -> io::Result<(String, Expected)> {
 /// entries, such as `.git` or an interrupted run's `.package-*`, are skipped at any depth, and
 /// so is `out` when it already exists inside the source.
 fn plan_directory(path: &Path, out: &Path) -> io::Result<Plan> {
+    let root = open_source_dir(path, "model source")?;
     let nested_out = nested_out(path, out)?;
-    let root = Dir::open_ambient_dir(path, ambient_authority())?;
     let mut files = Vec::new();
     let mut skipped = Vec::new();
     let mut pending = vec![(String::new(), root.try_clone()?)];
@@ -312,6 +312,15 @@ fn plan_directory(path: &Path, out: &Path) -> io::Result<Plan> {
         files: root_files(files),
         skipped,
         ..Plan::default()
+    })
+}
+
+fn open_source_dir(path: &Path, what: &str) -> io::Result<Dir> {
+    Dir::open_ambient_dir(path, ambient_authority()).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("could not open {what} {}: {err}", path.display()),
+        )
     })
 }
 
@@ -764,6 +773,20 @@ mod tests {
         ollama_store(&store, &[(OLLAMA_LICENSE_MEDIA_TYPE, LICENSE)]);
         let manifest = store.join("manifests/registry.ollama.ai/library/fixture/tag");
         let manifest_bytes = fs::read(&manifest).unwrap();
+
+        let missing = scratch.path().join("no-store");
+        let err = plan_ollama(&missing, "fixture", "tag").err().unwrap();
+        assert!(
+            err.to_string().contains("Ollama store") && err.to_string().contains("no-store"),
+            "{err}"
+        );
+        let err = plan_directory(&missing, &scratch.path().join("out"))
+            .err()
+            .unwrap();
+        assert!(
+            err.to_string().contains("model source") && err.to_string().contains("no-store"),
+            "{err}"
+        );
 
         for (model, tag, diagnostic) in [
             ("absent", "tag", "not found"),
