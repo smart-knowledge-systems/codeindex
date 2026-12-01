@@ -762,6 +762,29 @@ mod tests {
     }
 
     #[test]
+    fn added_paths_that_fetch_would_reject_are_refused_before_writing() {
+        let scratch = tempfile::tempdir().unwrap();
+        let source = scratch.path().join("snapshot");
+        write(&source, "LICENSE", LICENSE);
+        let out = scratch.path().join("out");
+        for (path, diagnostic) in [
+            ("../x", "invalid manifest path"),
+            ("/x", "invalid manifest path"),
+            ("a//b", "invalid manifest path"),
+            ("license", "differ only in letter case"),
+            ("LICENSE/x", "has a file as its parent"),
+        ] {
+            let added = [format!("{path}={}", source.join("LICENSE").display())
+                .parse::<PackageFile>()
+                .unwrap()];
+            let plan = plan_directory(&source, &out).unwrap().with_files(&added);
+            let err = write_package(&plan, &out, "model", "1").unwrap_err();
+            assert!(err.to_string().contains(diagnostic), "{path}: {err}");
+            assert!(!out.exists(), "{path}");
+        }
+    }
+
+    #[test]
     fn directory_package_copies_nested_and_added_files_and_reports_notices() {
         let scratch = tempfile::tempdir().unwrap();
         let source = scratch.path().join("snapshot");
