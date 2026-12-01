@@ -1,6 +1,6 @@
 //! Which installed model packages write the index and embed queries.
 
-use std::{env, fmt, io, str::FromStr};
+use std::{env, fmt, io, path::Path, str::FromStr};
 
 use clap::Args;
 use serde::{Serialize, Serializer};
@@ -13,6 +13,7 @@ const QUERY_FLAG: &str = "--query-model";
 const LEVEL_ENV: &str = "CIDX_MODEL_LEVEL";
 const INDEX_ENV: &str = "CIDX_INDEX_MODEL";
 const QUERY_ENV: &str = "CIDX_QUERY_MODEL";
+const MODEL_DIR_FLAG: &str = "--model-dir";
 
 /// The light model the hybrid and light presets select.
 const LIGHT_NAME: &str = "embeddinggemma-2-qqi";
@@ -126,6 +127,8 @@ pub(crate) enum Origin {
     Env(&'static str),
     /// The query model copies the index model that this flag or variable chose.
     FollowsIndex(&'static str),
+    /// `--model-dir` supplies the full model from a directory.
+    ModelDir,
     Default,
 }
 
@@ -141,6 +144,7 @@ impl Serialize for Origin {
         match self {
             Self::Flag(name) | Self::Env(name) => serializer.serialize_str(name),
             Self::FollowsIndex(name) => serializer.collect_str(&format_args!("follows {name}")),
+            Self::ModelDir => serializer.serialize_str(MODEL_DIR_FLAG),
             Self::Default => serializer.serialize_str("default"),
         }
     }
@@ -156,15 +160,15 @@ pub(crate) struct Setting<T> {
 #[derive(Args, Clone, Debug, Default)]
 pub(crate) struct ModelFlags {
     /// Preset index and query models: full, hybrid or light. Overrides CIDX_MODEL_LEVEL.
-    #[arg(long, value_name = "LEVEL")]
+    #[arg(long, value_name = "LEVEL", conflicts_with = "model_dir")]
     pub(crate) model_level: Option<ModelLevel>,
     /// Installed model NAME/VERSION that writes the index. Overrides CIDX_INDEX_MODEL and the
     /// level.
-    #[arg(long, value_name = "NAME/VERSION")]
+    #[arg(long, value_name = "NAME/VERSION", conflicts_with = "model_dir")]
     pub(crate) index_model: Option<ModelRef>,
     /// Installed model NAME/VERSION that embeds queries. Overrides CIDX_QUERY_MODEL and the
     /// level.
-    #[arg(long, value_name = "NAME/VERSION")]
+    #[arg(long, value_name = "NAME/VERSION", conflicts_with = "model_dir")]
     pub(crate) query_model: Option<ModelRef>,
 }
 
@@ -180,12 +184,44 @@ pub(crate) struct ModelSettings {
 impl ModelSettings {
     /// Resolves flags over environment variables, and within each, an explicit model over the
     /// level's preset. A query model that nothing chose follows an explicitly chosen index model,
-    /// so switching the index model alone keeps search working.
-    pub(crate) fn resolve(flags: &ModelFlags) -> io::Result<Self> {
+    /// so switching the index model alone keeps search working. Every command that takes these
+    /// flags also takes `--model-dir`, which replaces both models with the full model in that
+    /// directory; clap refuses the flags beside it, and this refuses a variable that selects a
+    /// different model.
+    pub(crate) fn resolve(flags: &ModelFlags, model_dir: Option<&Path>) -> io::Result<Self> {
         Self::resolve_with(flags, |name| match env::var(name) {
             Ok(value) => Ok(Some(value)),
             Err(env::VarError::NotPresent) => Ok(None),
             Err(env::VarError::NotUnicode(_)) => Err(invalid(format!("{name} must use UTF-8"))),
+        })?
+        .with_model_dir(model_dir.is_some())
+    }
+
+    fn with_model_dir(self, model_dir: bool) -> io::Result<Self> {
+        if !model_dir {
+            return Ok(self);
+        }
+        if let Some(setting) = [&self.index_model, &self.query_model]
+            .into_iter()
+            .find(|setting| !setting.value.is_default())
+        {
+            let source = match setting.source {
+                Origin::Flag(name) | Origin::Env(name) | Origin::FollowsIndex(name) => name,
+                Origin::ModelDir | Origin::Default => "the default",
+            };
+            return Err(invalid(format!(
+                "{MODEL_DIR_FLAG} loads the full model from a directory, so it cannot be combined with {source}, which selects {}. Unset {source} or drop {MODEL_DIR_FLAG}",
+                setting.value
+            )));
+        }
+        let from_dir = Setting {
+            value: ModelRef::full(),
+            source: Origin::ModelDir,
+        };
+        Ok(Self {
+            level: ModelLevel::Full.name(),
+            index_model: from_dir.clone(),
+            query_model: from_dir,
         })
     }
 
@@ -193,29 +229,18 @@ impl ModelSettings {
         flags: &ModelFlags,
         var: impl Fn(&'static str) -> io::Result<Option<String>>,
     ) -> io::Result<Self> {
-        let parsed = |name: &'static str| -> io::Result<Option<Setting<String>>> {
-            Ok(var(name)?
-                .filter(|value| !value.is_empty())
-                .map(|value| Setting {
-                    value,
-                    source: Origin::Env(name),
-                }))
-        };
-        fn parse<T: FromStr<Err = String>>(
-            setting: Option<Setting<String>>,
+        fn env<T: FromStr<Err = String>>(
+            var: &impl Fn(&'static str) -> io::Result<Option<String>>,
+            name: &'static str,
         ) -> io::Result<Option<Setting<T>>> {
-            setting
-                .map(|setting| {
-                    let name = match setting.source {
-                        Origin::Env(name) | Origin::Flag(name) | Origin::FollowsIndex(name) => name,
-                        Origin::Default => "default",
-                    };
-                    setting
-                        .value
+            var(name)?
+                .filter(|value| !value.is_empty())
+                .map(|value| {
+                    value
                         .parse()
                         .map(|value| Setting {
                             value,
-                            source: setting.source,
+                            source: Origin::Env(name),
                         })
                         .map_err(|err| invalid(format!("{name}: {err}")))
                 })
@@ -231,9 +256,9 @@ impl ModelSettings {
             value,
             source: Origin::Flag(LEVEL_FLAG),
         });
-        let level_env = parse::<ModelLevel>(parsed(LEVEL_ENV)?)?;
-        let index_env = parse::<ModelRef>(parsed(INDEX_ENV)?)?;
-        let query_env = parse::<ModelRef>(parsed(QUERY_ENV)?)?;
+        let level_env = env::<ModelLevel>(&var, LEVEL_ENV)?;
+        let index_env = env::<ModelRef>(&var, INDEX_ENV)?;
+        let query_env = env::<ModelRef>(&var, QUERY_ENV)?;
         let preset = |level: &Option<Setting<ModelLevel>>, pick: fn(ModelLevel) -> ModelRef| {
             level.as_ref().map(|level| Setting {
                 value: pick(level.value),
@@ -258,7 +283,9 @@ impl ModelSettings {
                     value: index_model.value.clone(),
                     source: Origin::FollowsIndex(name),
                 },
-                Origin::FollowsIndex(_) | Origin::Default => default(ModelLevel::query),
+                Origin::FollowsIndex(_) | Origin::ModelDir | Origin::Default => {
+                    default(ModelLevel::query)
+                }
             });
         let level = ModelLevel::ALL
             .into_iter()
@@ -306,11 +333,13 @@ pub(crate) struct ConfiguredModel {
 }
 
 impl ConfiguredModel {
-    pub(crate) fn new(setting: Setting<ModelRef>) -> Self {
-        Self {
-            installed: models::CachedModel::describe(&setting.value),
-            setting,
-        }
+    /// Describes the cached package, or with `--model-dir`, the directory that replaces it.
+    pub(crate) fn new(setting: Setting<ModelRef>, model_dir: Option<&Path>) -> Self {
+        let installed = match model_dir {
+            Some(dir) => models::InstalledModel::directory(dir),
+            None => models::CachedModel::describe(&setting.value),
+        };
+        Self { setting, installed }
     }
 }
 
@@ -471,6 +500,41 @@ mod tests {
                 expected,
                 "{flags:?} {env:?}"
             );
+        }
+    }
+
+    #[test]
+    fn model_dir_replaces_both_models_and_refuses_a_variable_that_selects_another() {
+        for env in [&[][..], &[(LEVEL_ENV, "full")], &[(INDEX_ENV, FULL)]] {
+            let settings = resolve(&ModelFlags::default(), env)
+                .unwrap()
+                .with_model_dir(true)
+                .unwrap();
+            assert_eq!(
+                pair(&settings),
+                (
+                    FULL.to_owned(),
+                    Origin::ModelDir,
+                    FULL.to_owned(),
+                    Origin::ModelDir,
+                    "full"
+                ),
+                "{env:?}"
+            );
+            assert!(settings.launch_args().is_empty());
+        }
+        for (name, value) in [
+            (LEVEL_ENV, "hybrid"),
+            (LEVEL_ENV, "light"),
+            (INDEX_ENV, "other/1"),
+            (QUERY_ENV, LIGHT),
+        ] {
+            let err = resolve(&ModelFlags::default(), &[(name, value)])
+                .unwrap()
+                .with_model_dir(true)
+                .unwrap_err();
+            assert!(err.to_string().contains(name), "{err}");
+            assert!(err.to_string().contains(MODEL_DIR_FLAG), "{err}");
         }
     }
 

@@ -34,8 +34,12 @@ struct LocalArgs {
     models: ModelFlags,
 }
 
-#[cfg(feature = "inference")]
 impl LocalArgs {
+    fn models(&self) -> io::Result<ModelSettings> {
+        ModelSettings::resolve(&self.models, self.model_dir.as_deref())
+    }
+
+    #[cfg(feature = "inference")]
     fn launch_args(&self) -> io::Result<Vec<String>> {
         let root = walker::ScanRoot::open(&self.path)?;
         let mut args = vec![
@@ -52,7 +56,7 @@ impl LocalArgs {
         if let Some(model) = &self.model_dir {
             args.extend(["--model-dir".to_owned(), absolute_arg(model)?]);
         }
-        args.extend(ModelSettings::resolve(&self.models)?.launch_args());
+        args.extend(self.models()?.launch_args());
         Ok(args)
     }
 }
@@ -132,7 +136,7 @@ struct ConfigReport {
 
 impl Config {
     pub(crate) fn run(self) -> Result<(), Box<dyn Error>> {
-        let models = ModelSettings::resolve(&self.local.models)?;
+        let models = self.local.models()?;
         let root = walker::ScanRoot::open(&self.local.path)?;
         let key = root
             .path()
@@ -169,7 +173,7 @@ impl Config {
                 schema,
             )
         };
-        let model_dir = match self.local.model_dir {
+        let model_dir = match &self.local.model_dir {
             Some(dir) => Setting::new(
                 Some(utf8_path("model_dir", &path::absolute(dir)?)?),
                 "--model-dir",
@@ -210,8 +214,8 @@ impl Config {
             ),
             model_dir,
             model_level: models.level,
-            index_model: ConfiguredModel::new(models.index_model),
-            query_model: ConfiguredModel::new(models.query_model),
+            index_model: ConfiguredModel::new(models.index_model, self.local.model_dir.as_deref()),
+            query_model: ConfiguredModel::new(models.query_model, self.local.model_dir.as_deref()),
             model_base_url,
             schema_version,
             schema_error,
@@ -353,7 +357,7 @@ impl Setup {
                     &location,
                     &self.local.store,
                     self.local.model_dir.as_deref(),
-                    &ModelSettings::resolve(&self.local.models)?,
+                    &self.local.models()?,
                 )?;
                 crate::hooks::require_replaceable_hook(&paths)?;
             }
@@ -377,7 +381,7 @@ impl Setup {
         let coverage = snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.coverage.as_ref());
-        let models = ModelSettings::resolve(&self.local.models)?;
+        let models = self.local.models()?;
         let index = &models.index_model.value;
         let installed_index = match &self.local.model_dir {
             Some(_) => None,
@@ -458,7 +462,7 @@ impl Setup {
     #[cfg(feature = "inference")]
     fn load_model(&self) -> Result<(Embedder, storage::IndexIdentity), Box<dyn Error>> {
         let model_dir = self.local.model_dir.as_deref();
-        let models = ModelSettings::resolve(&self.local.models)?;
+        let models = self.local.models()?;
         crate::model::load_index(&models, model_dir).map_err(|error| {
             if model_dir.is_some() {
                 io::Error::other(format!("setup could not use the selected model: {error}")).into()
@@ -560,7 +564,7 @@ impl Setup {
                 location,
                 &self.local.store,
                 self.local.model_dir.as_deref(),
-                &ModelSettings::resolve(&self.local.models)?,
+                &self.local.models()?,
             )?;
             crate::hooks::install(&paths, &spec, false)?;
             write_text("Post-commit hook is ready.\n")?;

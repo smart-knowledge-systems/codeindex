@@ -374,6 +374,20 @@ pub(crate) struct InstalledModel {
     error: Option<String>,
 }
 
+impl InstalledModel {
+    /// Reports a `--model-dir` directory, which holds a full model outside the cache.
+    pub(crate) fn directory(dir: &Path) -> Self {
+        let path = std::path::absolute(dir).unwrap_or_else(|_| dir.to_owned());
+        let installed = path.is_dir();
+        Self {
+            installed,
+            error: (!installed).then(|| "the model directory is not a directory".to_owned()),
+            path: Some(path),
+            metadata: ModelMetadata::default(),
+        }
+    }
+}
+
 impl CachedModel {
     /// Finds the default model, and on an unusable data directory warns and finds none.
     pub(crate) fn find() -> Option<Self> {

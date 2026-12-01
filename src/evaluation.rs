@@ -448,12 +448,14 @@ fn search(dataset: &Dataset, args: EvalArgs, limit: u32) -> Result<Run, Box<dyn 
         validate_query(&query.query)?;
     }
     let cold_start = Instant::now();
+    let models =
+        crate::model_settings::ModelSettings::resolve(&args.models, args.model_dir.as_deref())?;
     let scope = SearchScope {
         path: args.path.unwrap_or_else(|| PathBuf::from(".")),
         db: args.db,
         postgres: args.postgres,
         model_dir: args.model_dir,
-        models: crate::model_settings::ModelSettings::resolve(&args.models)?,
+        models,
     }
     .resolve()?;
     let session = SearchSession::open(&scope)?;

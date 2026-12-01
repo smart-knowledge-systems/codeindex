@@ -917,7 +917,7 @@ impl TryFrom<SearchArgs> for retrieval::SearchScope {
 
     fn try_from(args: SearchArgs) -> io::Result<Self> {
         Ok(Self {
-            models: ModelSettings::resolve(&args.models)?,
+            models: ModelSettings::resolve(&args.models, args.model_dir.as_deref())?,
             path: args.path,
             db: args.db,
             postgres: args.postgres,
@@ -1024,7 +1024,7 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
                 let tokenizer = tokenizer.load()?;
                 return write_report(&index_input::preview(&path, &tokenizer, max_tokens)?);
             }
-            let models = ModelSettings::resolve(&models)?;
+            let models = ModelSettings::resolve(&models, tokenizer.model_dir.as_deref())?;
             let path = repository_path(path, repo.as_deref(), db.as_deref(), postgres)?;
             write_index(path, db, postgres, replace_model, tokenizer, &models)
         }
@@ -1039,7 +1039,7 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
             models,
             max_tokens,
         } => {
-            let models = ModelSettings::resolve(&models)?;
+            let models = ModelSettings::resolve(&models, model_dir.as_deref())?;
             let path = repository_path(path, repo.as_deref(), store.db.as_deref(), store.postgres)?;
             let location = store.locate(&path)?;
             let request = index_input::UpdateRequest {
@@ -1110,7 +1110,7 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
             models,
             json,
         } => {
-            let models = ModelSettings::resolve(&models)?;
+            let models = ModelSettings::resolve(&models, model_dir.as_deref())?;
             let location = store.locate(&path)?;
             let status = health::status(&location)?;
             let model = if skip_model {
@@ -1139,7 +1139,7 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
             models,
             json,
         } => {
-            let models = ModelSettings::resolve(&models)?;
+            let models = ModelSettings::resolve(&models, model_dir.as_deref())?;
             let location = store.locate(&path)?;
             let report = health::doctor(&location, describe_models(&models, model_dir));
             if json {
@@ -1211,7 +1211,7 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
             models,
             force,
         } => {
-            let models = ModelSettings::resolve(&models)?;
+            let models = ModelSettings::resolve(&models, model_dir.as_deref())?;
             let location = store.locate(&path)?;
             install_hook(&location, &store, model_dir.as_deref(), &models, force)
         }
