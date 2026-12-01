@@ -1,0 +1,104 @@
+{
+  "corpus": {
+    "repo": "https://github.com/smart-knowledge-systems/codeindex.git",
+    "revision": "0732641983aad6ee98d2b364e823ac2a86e4a6df"
+  },
+  "checkout_revision": null,
+  "index": {
+    "indexed_files": 238,
+    "eligible_files": null,
+    "unindexed_eligible_files": []
+  },
+  "overall": {
+    "queries": 88,
+    "at_k": {
+      "1": {
+        "hit": 0.39772727272727254,
+        "recall": 0.3147727272727271
+      },
+      "5": {
+        "hit": 0.6477272727272724,
+        "recall": 0.5289772727272725
+      },
+      "10": {
+        "hit": 0.7045454545454541,
+        "recall": 0.6070075757575754
+      }
+    },
+    "mrr_at_10": 0.5120400432900433,
+    "coverage": {
+      "status": "partial",
+      "labeled_files": 62,
+      "indexed_labeled_files": 61,
+      "missing_files": [
+        ".claude/skills/codeindex/SKILL.md"
+      ]
+    },
+    "latency": {
+      "cold_ms": 354.294,
+      "warm_samples": 87,
+      "warm_median_ms": 314.149,
+      "warm_p95_ms": 381.221
+    }
+  },
+  "nl": {
+    "queries": 78,
+    "at_k": {
+      "1": {
+        "hit": 0.32051282051282065,
+        "recall": 0.22692307692307698
+      },
+      "5": {
+        "hit": 0.6025641025641024,
+        "recall": 0.4685897435897437
+      },
+      "10": {
+        "hit": 0.6666666666666663,
+        "recall": 0.5566239316239316
+      }
+    },
+    "mrr_at_10": 0.4494810744810745,
+    "coverage": {
+      "status": "partial",
+      "labeled_files": 62,
+      "indexed_labeled_files": 61,
+      "missing_files": [
+        ".claude/skills/codeindex/SKILL.md"
+      ]
+    },
+    "latency": {
+      "cold_ms": 354.294,
+      "warm_samples": 77,
+      "warm_median_ms": 318.729,
+      "warm_p95_ms": 391.106
+    }
+  },
+  "ident": {
+    "queries": 10,
+    "at_k": {
+      "1": {
+        "hit": 0.9999999999999999,
+        "recall": 0.9999999999999999
+      },
+      "5": {
+        "hit": 0.9999999999999999,
+        "recall": 0.9999999999999999
+      },
+      "10": {
+        "hit": 0.9999999999999999,
+        "recall": 0.9999999999999999
+      }
+    },
+    "mrr_at_10": 1.0,
+    "coverage": {
+      "status": "complete",
+      "labeled_files": 10
+    },
+    "latency": {
+      "cold_ms": null,
+      "warm_samples": 10,
+      "warm_median_ms": 93.834,
+      "warm_p95_ms": 105.624
+    }
+  }
+}

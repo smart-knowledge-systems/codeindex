@@ -1,0 +1,96 @@
+{
+  "corpus": {
+    "repo": "https://github.com/smart-knowledge-systems/codeindex.git",
+    "revision": "0732641983aad6ee98d2b364e823ac2a86e4a6df"
+  },
+  "checkout_revision": "0732641983aad6ee98d2b364e823ac2a86e4a6df",
+  "index": {
+    "indexed_files": 192,
+    "eligible_files": 192,
+    "unindexed_eligible_files": []
+  },
+  "overall": {
+    "queries": 88,
+    "at_k": {
+      "1": {
+        "hit": 0.5681818181818179,
+        "recall": 0.4464015151515149
+      },
+      "5": {
+        "hit": 0.8409090909090904,
+        "recall": 0.7666666666666662
+      },
+      "10": {
+        "hit": 0.9545454545454539,
+        "recall": 0.9109848484848481
+      }
+    },
+    "mrr_at_10": 0.7095283189033189,
+    "coverage": {
+      "status": "complete",
+      "labeled_files": 62
+    },
+    "latency": {
+      "cold_ms": 1325.1736250000001,
+      "warm_samples": 87,
+      "warm_median_ms": 146.810417,
+      "warm_p95_ms": 166.705208
+    }
+  },
+  "nl": {
+    "queries": 78,
+    "at_k": {
+      "1": {
+        "hit": 0.512820512820513,
+        "recall": 0.3754273504273505
+      },
+      "5": {
+        "hit": 0.8205128205128196,
+        "recall": 0.7367521367521361
+      },
+      "10": {
+        "hit": 0.9487179487179473,
+        "recall": 0.8995726495726484
+      }
+    },
+    "mrr_at_10": 0.6722883597883598,
+    "coverage": {
+      "status": "complete",
+      "labeled_files": 62
+    },
+    "latency": {
+      "cold_ms": 1325.1736250000001,
+      "warm_samples": 77,
+      "warm_median_ms": 147.045333,
+      "warm_p95_ms": 167.574792
+    }
+  },
+  "ident": {
+    "queries": 10,
+    "at_k": {
+      "1": {
+        "hit": 0.9999999999999999,
+        "recall": 0.9999999999999999
+      },
+      "5": {
+        "hit": 0.9999999999999999,
+        "recall": 0.9999999999999999
+      },
+      "10": {
+        "hit": 0.9999999999999999,
+        "recall": 0.9999999999999999
+      }
+    },
+    "mrr_at_10": 1.0,
+    "coverage": {
+      "status": "complete",
+      "labeled_files": 10
+    },
+    "latency": {
+      "cold_ms": null,
+      "warm_samples": 10,
+      "warm_median_ms": 139.6004165,
+      "warm_p95_ms": 162.190875
+    }
+  }
+}
