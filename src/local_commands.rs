@@ -613,21 +613,24 @@ mod tests {
     fn mcp_config_launch_arguments_parse() {
         use clap::Parser;
 
-        let cli = crate::Cli::parse_from([
-            "cidx",
-            "mcp-config",
-            ".",
-            "--postgres",
-            "--model-dir",
-            "model",
-        ]);
-        let Some(crate::Command::McpConfig(config)) = cli.command else {
-            panic!("expected mcp-config");
-        };
-        let args = config.local.launch_args().unwrap();
-        crate::Cli::command()
-            .try_get_matches_from(std::iter::once("cidx").chain(args.iter().map(String::as_str)))
-            .unwrap();
+        for store in [["--postgres"].as_slice(), &["--db", "index.db"]] {
+            let cli = crate::Cli::parse_from(
+                ["cidx", "mcp-config", "."]
+                    .into_iter()
+                    .chain(store.iter().copied())
+                    .chain(["--model-dir", "model"]),
+            );
+            let Some(crate::Command::McpConfig(config)) = cli.command else {
+                panic!("expected mcp-config");
+            };
+            let args = config.local.launch_args().unwrap();
+            assert!(args.iter().any(|arg| arg == store[0]), "{args:?}");
+            crate::Cli::command()
+                .try_get_matches_from(
+                    std::iter::once("cidx").chain(args.iter().map(String::as_str)),
+                )
+                .unwrap();
+        }
     }
 
     #[cfg(feature = "inference")]
