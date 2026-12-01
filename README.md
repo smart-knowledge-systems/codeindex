@@ -243,13 +243,16 @@ cargo run --locked -- eval --dataset eval/codeindex-0732641.json --results ranke
 
 ## Not ported from the TypeScript CLI
 
-- SSE transport and token auth.
+- `auth`, `token` and `telemetry` are out of scope for the local CLI.
 - `config` writes and scoring keys.
 - `dedup`.
 - `status --cost`.
+- `status --quality`.
+- `reindex --budget/--workers`.
+- `setup --scan/--single/--store/--skip-doctor`.
+- `serve --transport/--port` for SSE.
 - `resolve` and `cache`.
 - `--read-only`.
-- Cloud commands are planned for the next sprint.
 
 ## Development
 
