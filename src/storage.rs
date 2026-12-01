@@ -387,6 +387,17 @@ impl IndexIdentity {
         Ok(())
     }
 
+    /// Fails unless a search with this query model would accept the vectors `index` writes.
+    #[cfg(feature = "inference")]
+    pub(crate) fn require_query_index(&self, index: &Self) -> Result<(), Box<dyn Error>> {
+        let written = index.validate(&[])?;
+        self.require_queryable(
+            (&index.backend, &index.fingerprint, written),
+            self.validate(&[])?,
+        )?;
+        Ok(())
+    }
+
     fn require_match(
         &self,
         stored: (&str, &str, i32),

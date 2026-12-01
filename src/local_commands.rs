@@ -587,6 +587,11 @@ impl Setup {
             Some(loaded) => loaded,
             None => self.load_model()?,
         };
+        let models = self.local.models()?;
+        if models.is_split() {
+            let (_, query) = crate::model::load_query(&models, self.local.model_dir.as_deref())?;
+            query.require_query_index(&identity)?;
+        }
         let step = match (plan.step, &plan.snapshot) {
             (Some(step), _) => step,
             (None, Some(snapshot)) => index_step(snapshot, &identity, self.replace_model)?,

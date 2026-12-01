@@ -434,6 +434,25 @@ fn mcp_checks_a_split_pair_and_reindexes_with_the_separate_index_model() {
 }
 
 #[test]
+fn setup_refuses_a_query_model_that_cannot_search_the_index_before_writing() {
+    let fixture = Fixture::new();
+    let refused = failed(&fixture.cidx(
+        "setup",
+        &["--yes", "--index-model", FULL, "--query-model", OTHER],
+    ));
+    assert!(
+        refused.contains(&format!("query model {OTHER} cannot search this index")),
+        "{refused}"
+    );
+    assert!(!fixture.db.exists());
+    succeeded_text(&fixture.cidx(
+        "setup",
+        &["--yes", "--index-model", FULL, "--query-model", LIGHT],
+    ));
+    assert_eq!(fixture.snapshot()["fingerprint"], fixture.fingerprint(FULL));
+}
+
+#[test]
 fn the_light_budget_holds_through_index_update_and_setup_replacement() {
     let fixture = Fixture::new();
     let refused = failed(&fixture.cidx("index", &["--index-model", LIGHT, "--max-tokens", "1024"]));
