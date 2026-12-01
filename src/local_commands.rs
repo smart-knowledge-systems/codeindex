@@ -127,7 +127,7 @@ struct ConfigReport {
     /// Deprecated: the index model's value and source, for scripts written before the split.
     model_id: crate::model_settings::Setting<crate::model_settings::ModelRef>,
     /// The preset the index and query models match, or `custom`.
-    model_level: &'static str,
+    model_level: crate::model_settings::Setting<&'static str>,
     index_model: ConfiguredModel,
     query_model: ConfiguredModel,
     model_base_url: Setting<String>,

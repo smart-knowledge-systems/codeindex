@@ -129,6 +129,8 @@ pub(crate) enum Origin {
     FollowsIndex(&'static str),
     /// `--model-dir` supplies the full model from a directory.
     ModelDir,
+    /// The level is the preset that models from different sources happen to match.
+    Models,
     Default,
 }
 
@@ -145,6 +147,7 @@ impl fmt::Display for Origin {
             Self::Flag(name) | Self::Env(name) => f.write_str(name),
             Self::FollowsIndex(name) => write!(f, "follows {name}"),
             Self::ModelDir => f.write_str(MODEL_DIR_FLAG),
+            Self::Models => f.write_str("index and query models"),
             Self::Default => f.write_str("default"),
         }
     }
@@ -185,7 +188,7 @@ pub(crate) struct ModelFlags {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct ModelSettings {
     /// The preset the two models match, or `custom`.
-    pub(crate) level: &'static str,
+    pub(crate) level: Setting<&'static str>,
     pub(crate) index_model: Setting<ModelRef>,
     pub(crate) query_model: Setting<ModelRef>,
 }
@@ -216,7 +219,7 @@ impl ModelSettings {
         {
             let source = match setting.source {
                 Origin::Flag(name) | Origin::Env(name) | Origin::FollowsIndex(name) => name,
-                Origin::ModelDir | Origin::Default => "the default",
+                Origin::ModelDir | Origin::Models | Origin::Default => "the default",
             };
             return Err(invalid(format!(
                 "{MODEL_DIR_FLAG} loads the full model from a directory, so it cannot be combined with {source}, which selects {}. Unset {source} or drop {MODEL_DIR_FLAG}",
@@ -228,7 +231,10 @@ impl ModelSettings {
             source: Origin::ModelDir,
         };
         Ok(Self {
-            level: ModelLevel::Full.name(),
+            level: Setting {
+                value: ModelLevel::Full.name(),
+                source: Origin::ModelDir,
+            },
             index_model: from_dir.clone(),
             query_model: from_dir,
         })
@@ -292,14 +298,23 @@ impl ModelSettings {
                     value: index_model.value.clone(),
                     source: Origin::FollowsIndex(name),
                 },
-                Origin::FollowsIndex(_) | Origin::ModelDir | Origin::Default => {
+                Origin::FollowsIndex(_) | Origin::ModelDir | Origin::Models | Origin::Default => {
                     default(ModelLevel::query)
                 }
             });
-        let level = ModelLevel::ALL
-            .into_iter()
-            .find(|level| level.index() == index_model.value && level.query() == query_model.value)
-            .map_or("custom", ModelLevel::name);
+        let level = Setting {
+            value: ModelLevel::ALL
+                .into_iter()
+                .find(|level| {
+                    level.index() == index_model.value && level.query() == query_model.value
+                })
+                .map_or("custom", ModelLevel::name),
+            source: if index_model.source == query_model.source {
+                index_model.source
+            } else {
+                Origin::Models
+            },
+        };
         Ok(Self {
             level,
             index_model,
@@ -386,7 +401,7 @@ mod tests {
             settings.index_model.source,
             settings.query_model.value.to_string(),
             settings.query_model.source,
-            settings.level,
+            settings.level.value,
         )
     }
 

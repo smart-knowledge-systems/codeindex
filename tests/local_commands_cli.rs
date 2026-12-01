@@ -291,7 +291,10 @@ fn config_reports_sources_and_reads_schema_without_creating_an_index() {
         report["model_dir"]["value"],
         root.join("model").to_str().unwrap()
     );
-    assert_eq!(report["model_level"], "full");
+    assert_eq!(
+        report["model_level"],
+        serde_json::json!({"value": "full", "source": "--model-dir"})
+    );
     assert_eq!(
         report["model_id"],
         serde_json::json!({"value": "embeddinggemma-2/1", "source": "--model-dir"})
@@ -359,6 +362,7 @@ fn config_text_reports_each_model_with_its_details() {
         .unwrap();
     let text = stdout(&output);
     for line in [
+        "model_level = hybrid (--model-level)\n",
         "index_model = embeddinggemma-2/1 (--model-level)\n",
         "query_model = embeddinggemma-2-qqi/v64k-e8-l6-1 (--model-level)\n",
         "query_model.installed = false\n",

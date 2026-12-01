@@ -707,7 +707,8 @@ fn package_records_light_model_metadata_that_fetch_keeps_and_config_reports() {
         report(&output)
     };
     let hybrid = config(&[], &[("CIDX_MODEL_LEVEL", "hybrid")]);
-    assert_eq!(hybrid["model_level"], "hybrid");
+    assert_eq!(hybrid["model_level"]["value"], "hybrid");
+    assert_eq!(hybrid["model_level"]["source"], "CIDX_MODEL_LEVEL");
     assert_eq!(
         hybrid["index_model"],
         json!({"value": VERSION, "source": "CIDX_MODEL_LEVEL", "installed": false})
@@ -728,7 +729,8 @@ fn package_records_light_model_metadata_that_fetch_keeps_and_config_reports() {
         &["--model-level", "full", "--query-model", "other/1"],
         &[("CIDX_MODEL_LEVEL", "light")],
     );
-    assert_eq!(flagged["model_level"], "custom");
+    assert_eq!(flagged["model_level"]["value"], "custom");
+    assert_eq!(flagged["model_level"]["source"], "index and query models");
     assert_eq!(flagged["index_model"]["source"], "--model-level");
     assert_eq!(flagged["query_model"]["value"], "other/1");
     assert_eq!(flagged["query_model"]["source"], "--query-model");
@@ -738,7 +740,7 @@ fn package_records_light_model_metadata_that_fetch_keeps_and_config_reports() {
         &[],
         &[("CIDX_INDEX_MODEL", "embeddinggemma-2-qqi/v64k-e8-l6-1")],
     );
-    assert_eq!(index_only["model_level"], "light");
+    assert_eq!(index_only["model_level"]["value"], "light");
     assert_eq!(
         index_only["query_model"]["value"],
         "embeddinggemma-2-qqi/v64k-e8-l6-1"
