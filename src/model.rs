@@ -70,9 +70,7 @@ impl Embedder {
             Engine::Full(model) => model.embed(inputs, OPTIONS)?,
             Engine::Qqi(model) => model.embed(inputs, OPTIONS)?,
             #[cfg(test)]
-            Engine::Fixture(_) => {
-                return Ok(inputs.iter().map(|_| vec![1.0, 0.0]).collect());
-            }
+            Engine::Fixture(_) => return Ok(fixture_vectors(inputs)),
         };
         Ok(vectors(inputs.len(), result)?)
     }
@@ -82,29 +80,56 @@ impl Embedder {
         Self { load, ..self }
     }
 
-    /// Embeds each batch as one model call and returns every input's vector in input order. QQI
-    /// embeds each input on its own, so its batches run on [`embed_threads`] threads without
-    /// changing a vector; the other engines run them one after another.
+    /// Embeds each batch as one model call and returns every input's vector in input order. An
+    /// engine that embeds each input on its own runs its batches on [`embed_threads`] threads
+    /// without changing a vector; the full model runs them one after another.
     pub(crate) fn embed_batches(
         &self,
         batches: &[Vec<Input<'_>>],
     ) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
         let threads = embed_threads(self.load)?.value.get();
-        let embedded = match &self.engine {
-            Engine::Qqi(model) => in_parallel(batches, threads, |inputs| {
-                Ok::<_, Box<dyn Error + Send + Sync>>(vectors(
-                    inputs.len(),
-                    model.embed(inputs, OPTIONS)?,
-                )?)
-            })
-            .map_err(|error| -> Box<dyn Error> { error })?,
-            _ => batches
+        let embedded = match self.independent() {
+            Some(engine) => in_parallel(batches, threads, |inputs| engine.embed(inputs))
+                .map_err(|error| -> Box<dyn Error> { error })?,
+            None => batches
                 .iter()
                 .map(|inputs| self.embed(inputs))
                 .collect::<Result<_, _>>()?,
         };
         Ok(embedded.into_iter().flatten().collect())
     }
+
+    fn independent(&self) -> Option<Independent<'_>> {
+        match &self.engine {
+            Engine::Full(_) => None,
+            Engine::Qqi(model) => Some(Independent::Qqi(model)),
+            #[cfg(test)]
+            Engine::Fixture(_) => Some(Independent::Fixture),
+        }
+    }
+}
+
+/// An engine whose vector for an input cannot depend on what shares its batch or thread.
+#[derive(Clone, Copy)]
+enum Independent<'a> {
+    Qqi(&'a gemlet::Qqi),
+    #[cfg(test)]
+    Fixture,
+}
+
+impl Independent<'_> {
+    fn embed(self, inputs: &[Input<'_>]) -> Result<Vec<Vec<f32>>, Box<dyn Error + Send + Sync>> {
+        match self {
+            Self::Qqi(model) => Ok(vectors(inputs.len(), model.embed(inputs, OPTIONS)?)?),
+            #[cfg(test)]
+            Self::Fixture => Ok(fixture_vectors(inputs)),
+        }
+    }
+}
+
+#[cfg(test)]
+fn fixture_vectors(inputs: &[Input<'_>]) -> Vec<Vec<f32>> {
+    inputs.iter().map(|_| vec![1.0, 0.0]).collect()
 }
 
 fn vectors(inputs: usize, result: Embeddings) -> io::Result<Vec<Vec<f32>>> {

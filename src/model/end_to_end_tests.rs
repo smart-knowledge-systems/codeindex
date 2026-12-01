@@ -103,7 +103,12 @@ impl Fixture {
             .env(CHILD_ARGS, serde_json::to_string(args).unwrap())
             .env("CIDX_DATA_DIR", &self.data)
             .env_remove("CIDX_DATABASE_URL");
-        for name in ["CIDX_MODEL_LEVEL", "CIDX_INDEX_MODEL", "CIDX_QUERY_MODEL"] {
+        for name in [
+            "CIDX_MODEL_LEVEL",
+            "CIDX_INDEX_MODEL",
+            "CIDX_QUERY_MODEL",
+            "CIDX_EMBED_THREADS",
+        ] {
             child.env_remove(name);
         }
         child
@@ -111,6 +116,10 @@ impl Fixture {
 
     /// Runs a command on the scratch repository and index.
     fn cidx(&self, command: &str, args: &[&str]) -> Output {
+        self.cidx_command(command, args).output().unwrap()
+    }
+
+    fn cidx_command(&self, command: &str, args: &[&str]) -> Command {
         let repository = self.repository.to_str().unwrap();
         let db = self.db.to_str().unwrap();
         let mut full = vec![command];
@@ -122,7 +131,7 @@ impl Fixture {
             full.extend(args);
         }
         full.extend(["--db", db]);
-        self.command(&full).output().unwrap()
+        self.command(&full)
     }
 
     fn location(&self) -> Location {
@@ -254,6 +263,33 @@ fn mcp_calls(fixture: &Fixture, flags: &[&str], calls: &[Value]) -> Vec<Value> {
 
 fn tool_text(result: &Value) -> &str {
     result["content"][0]["text"].as_str().unwrap()
+}
+
+#[test]
+fn an_invalid_thread_count_fails_the_post_commit_update_before_it_writes() {
+    let fixture = Fixture::new();
+    let threads = |count: &str, command: &str, args: &[&str]| {
+        fixture
+            .cidx_command(command, args)
+            .env("CIDX_EMBED_THREADS", count)
+            .output()
+            .unwrap()
+    };
+    succeeded(&threads("2", "index", &["--index-model", FULL]));
+    let before = fixture.snapshot();
+    std::fs::write(fixture.repository.join("a.rs"), "fn changed() {}\n").unwrap();
+    git(&fixture.repository, &["commit", "-qam", "change"]);
+    let hook_update = ["--commit", "HEAD", "--index-model", FULL];
+
+    let refused = failed(&threads("0", "update", &hook_update));
+    assert!(
+        refused.contains("CIDX_EMBED_THREADS: expected a whole number of threads from 1"),
+        "{refused}"
+    );
+    assert_eq!(fixture.snapshot(), before);
+    let updated = succeeded(&fixture.cidx("update", &hook_update));
+    assert_eq!(updated["files_embedded"], json!(["a.rs"]), "{updated}");
+    assert_ne!(fixture.snapshot(), before);
 }
 
 #[test]
