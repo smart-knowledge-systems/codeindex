@@ -354,6 +354,7 @@ fn write_package(plan: &Plan, out: &Path, name: &str, version: &str) -> io::Resu
             "the package has no license or notice file; add one with --file LICENSE=<path>",
         ));
     }
+    fetchable(&planned_manifest(plan)?)?;
     fs::create_dir_all(out)?;
     let out = std::path::absolute(out)?;
     let model = open_or_create_dir(&Dir::open_ambient_dir(&out, ambient_authority())?, name)?;
@@ -408,6 +409,24 @@ fn write_package(plan: &Plan, out: &Path, name: &str, version: &str) -> io::Resu
     })
 }
 
+/// The manifest the plan would produce, from each source's current size and a placeholder
+/// digest of the same length.
+fn planned_manifest(plan: &Plan) -> io::Result<Manifest> {
+    let files = plan
+        .files
+        .iter()
+        .map(|file| {
+            Ok(ModelFile {
+                path: file.path.clone(),
+                size: open_source(plan, file)?.metadata()?.len(),
+                sha256: "0".repeat(64),
+                modified_ns: None,
+            })
+        })
+        .collect::<io::Result<_>>()?;
+    Ok(Manifest { files })
+}
+
 /// Serializes the manifest and returns it with its total size when fetch would accept both
 /// under its default limits.
 fn fetchable(manifest: &Manifest) -> io::Result<(Vec<u8>, u64)> {
@@ -443,7 +462,8 @@ fn refuse_nonempty(model: &Dir, version: &str, path: &Path) -> io::Result<()> {
 }
 
 fn open_source(plan: &Plan, file: &PlannedFile) -> io::Result<cap_std::fs::File> {
-    match &file.origin {
+    let path = file.path.as_str();
+    let opened = match &file.origin {
         Origin::Root => open_regular(
             plan.root.as_ref().expect("root files come with a root"),
             Path::new(&file.path),
@@ -461,13 +481,13 @@ fn open_source(plan: &Plan, file: &PlannedFile) -> io::Result<cap_std::fs::File>
                 Path::new(name),
             )
         }
-    }
+    };
+    opened.map_err(|err| io::Error::new(err.kind(), format!("could not open {path}: {err}")))
 }
 
 fn copy_file(plan: &Plan, file: &PlannedFile, stage: &Path) -> io::Result<ModelFile> {
     let path = file.path.as_str();
-    let source = open_source(plan, file)
-        .map_err(|err| io::Error::new(err.kind(), format!("could not open {path}: {err}")))?;
+    let source = open_source(plan, file)?;
     let destination = stage.join(path);
     fs::create_dir_all(destination.parent().expect("file path has a parent"))?;
     let mut output = HashingWriter {
@@ -838,6 +858,27 @@ mod tests {
         };
         let err = fetchable(&long).unwrap_err();
         assert!(err.to_string().contains("manifest would be"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn package_over_the_size_limit_is_refused_before_copying() {
+        let scratch = tempfile::tempdir().unwrap();
+        let source = scratch.path().join("snapshot");
+        write(&source, "LICENSE", LICENSE);
+        write(&source, "weights.bin", b"");
+        // Sparse, so the oversized source takes no disk space.
+        fs::File::options()
+            .write(true)
+            .open(source.join("weights.bin"))
+            .unwrap()
+            .set_len(DEFAULT_MAX_MODEL_BYTES + 1)
+            .unwrap();
+        let out = scratch.path().join("out");
+        let err =
+            write_package(&plan_directory(&source, &out).unwrap(), &out, "model", "1").unwrap_err();
+        assert!(err.to_string().contains("exceed"), "{err}");
+        assert!(!out.exists());
     }
 
     #[test]
