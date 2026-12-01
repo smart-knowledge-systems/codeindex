@@ -408,6 +408,23 @@ fn mcp_checks_a_split_pair_and_reindexes_with_the_separate_index_model() {
     let after = fixture.snapshot();
     assert_eq!(after["fingerprint"], fixture.fingerprint(FULL));
     assert_ne!(after["generation"], before["generation"]);
+
+    std::fs::remove_dir_all(fixture.data.join("models/test-full")).unwrap();
+    let [query_only] = &mcp_calls(&fixture, &compatible, &[check])[..] else {
+        unreachable!("one call");
+    };
+    let output = fixture.cidx("check", &[&["--json"][..], &compatible].concat());
+    let cli: Value = serde_json::from_slice(
+        &output.stdout[output.stdout.iter().position(|b| *b == b'{').unwrap()..],
+    )
+    .unwrap();
+    for policy in [mcp_model_policy(query_only), model_policy(&cli)] {
+        assert_eq!(policy["outcome"], "fail", "{policy}");
+        assert_eq!(policy["severity"], "warning", "{policy}");
+        let message = policy["message"].as_str().unwrap();
+        assert!(message.contains("can search the index"), "{message}");
+        assert!(message.contains(FULL), "{message}");
+    }
 }
 
 #[test]

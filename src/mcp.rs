@@ -692,20 +692,20 @@ impl Models {
         scope: &ResolvedScope,
         stored: &storage::StoredIdentity,
     ) -> health::ModelCheck {
-        let split = scope.models().is_split();
-        if let Err(error) = self.index(scope) {
-            return health::ModelCheck::Unavailable(error);
-        }
-        if split && let Err(error) = self.session(scope) {
-            return health::ModelCheck::Unavailable(error);
-        }
-        let query = self.query.as_ref().map(SearchSession::identity);
-        let index = self.index.as_ref().map(|(_, identity)| identity);
-        let (index, query) = match (index, query) {
-            (Some(index), query) => (index, query),
-            (None, Some(shared)) => (shared, None),
-            (None, None) => unreachable!("the index model was loaded"),
-        };
+        let index_loaded = self.index(scope).map(|_| ());
+        let query_loaded = scope
+            .models()
+            .is_split()
+            .then(|| self.session(scope).map(|_| ()));
+        let session = self.query.as_ref().map(SearchSession::identity);
+        let index = index_loaded.map(|()| {
+            self.index.as_ref().map_or_else(
+                || session.expect("the shared model was loaded"),
+                |(_, identity)| identity,
+            )
+        });
+        let query = query_loaded
+            .map(|loaded| loaded.map(|()| session.expect("the query model was loaded")));
         health::ModelCheck::compare(stored, index, query, |error| {
             search_diagnostic(error, "the loaded model differs from the index")
         })

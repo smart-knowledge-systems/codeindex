@@ -1678,23 +1678,23 @@ fn model_check(
     let Some(stored) = &status.model else {
         return health::ModelCheck::Skipped("no stored model to compare");
     };
-    let unavailable =
-        |error| health::ModelCheck::Unavailable(format!("could not load the {error}"));
-    let index = match model::load_index(models, model_dir) {
-        Ok((_, identity)) => identity,
-        Err(error) => return unavailable(format!("embedding model: {error}")),
+    let identity = |loaded: Result<(model::Embedder, _), Box<dyn Error>>, role| {
+        loaded
+            .map(|(_, identity)| identity)
+            .map_err(|error| format!("could not load the {role}: {error}"))
     };
-    let query = match models
+    let index = identity(model::load_index(models, model_dir), "embedding model");
+    let query = models
         .is_split()
-        .then(|| model::load_query(models, model_dir))
-        .transpose()
-    {
-        Ok(query) => query.map(|(_, identity)| identity),
-        Err(error) => return unavailable(format!("query model: {error}")),
-    };
-    health::ModelCheck::compare(stored, &index, query.as_ref(), |error| {
-        format!("{error}{}", hint(error))
-    })
+        .then(|| identity(model::load_query(models, model_dir), "query model"));
+    health::ModelCheck::compare(
+        stored,
+        index.as_ref().map_err(Clone::clone),
+        query
+            .as_ref()
+            .map(|query| query.as_ref().map_err(Clone::clone)),
+        |error| format!("{error}{}", hint(error)),
+    )
 }
 
 #[cfg(not(feature = "inference"))]
