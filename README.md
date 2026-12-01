@@ -39,13 +39,21 @@ Serve files relative to the manifest, using an Ollama store or Hugging Face snap
 
 `package` writes `<out>/<name>/<version>/manifest.json` and the files it lists, with the same defaults for `--name` and `--version` as `fetch`. `--from ollama:NAME:TAG` reads a library model from the Ollama store in `OLLAMA_MODELS` or `~/.ollama/models` and keeps the store layout, its manifest under `manifests/registry.ollama.ai/library/` and every blob it lists under `blobs/`. Each blob must match the digest and size the Ollama manifest records. `--from DIR` packages every file below the directory at the same relative path. It skips every entry whose name begins with a period at any depth, such as `.git`, `.DS_Store` or an interrupted run's `.package-*` directory, and skips `--out` when it already exists inside the source. It refuses an `--out` that is the source directory itself. `--file PATH=FILE` adds one file at `PATH`, such as a license or modification notice the source lacks, or places a file where its loader expects it, and can be repeated or used without `--from`. Packaging opens source files without following symlinks and refuses a symlink or special file inside a source directory, so copy a Hugging Face cache snapshot, whose files are symlinks, with resolved links first. It checks every path against the fetch rules above before copying. It copies into a staging directory beside the version's final name and records each file's size and SHA-256 as it copies. The manifest must fit the 1 MiB limit and its files the default 32 GiB total that fetch applies without `--max-bytes`, checked from the source sizes before anything is copied and again after copying. Before the manifest is written, it runs fetch's verification over the staged tree, hashing every listed file again and refusing an unlisted entry or a missing file. It then renames the staged version into place. It refuses a version directory that already holds files and leaves the cidx cache alone. `--file` can still add a file whose name begins with a period. Packaging refuses to start unless at least one packaged file carries license or notice text, either from the source or from `--file`. A file counts when its name is `LICENSE`, `LICENCE`, `NOTICE` or `COPYING` in any letter case with an optional extension, such as `LICENSE.txt` or `NOTICE.md`, or begins with `LICENSE-` or `LICENCE-`, or when the Ollama manifest gives it the license media type. Add the terms with `--file LICENSE=<path>` when the source lacks them. The JSON report gives the file count, total bytes, `skipped`, the source entries left out with a trailing `/` on directories, and `notices`, the packaged files counted as license or notice text.
 
-This packages the default model from Ollama with its license and notice, and checks the result through a loopback server before upload.
+This packages the default model from Ollama with its license and notice, and checks the result through a loopback server before upload. The subshell waits for the server to answer and stops it on exit.
 
 ```sh
 cidx model package --from ollama:embeddinggemma-2:270m-bf16-text \
   --file LICENSE=Apache-2.0.txt --file NOTICE.md=NOTICE.md --out publish
-python3 -m http.server --bind 127.0.0.1 8000 --directory publish &
-CIDX_DATA_DIR=$(mktemp -d) sh -c 'cidx model fetch --base-url http://127.0.0.1:8000 && cidx model verify'
+(
+  python3 -m http.server --bind 127.0.0.1 8000 --directory publish >/dev/null 2>&1 &
+  server=$!
+  trap 'kill "$server"' EXIT
+  for _ in $(seq 50); do
+    curl -fs -o /dev/null http://127.0.0.1:8000/embeddinggemma-2/1/manifest.json && break
+    sleep 0.1
+  done
+  CIDX_DATA_DIR=$(mktemp -d) sh -c 'cidx model fetch --base-url http://127.0.0.1:8000 && cidx model verify'
+)
 ```
 
 To publish, upload the contents of `<out>` unchanged so that `<base>/<name>/<version>/manifest.json` and each listed file resolve over HTTPS without redirects, and leave out any `.package-*` directory an interrupted run left behind. Treat a published version as immutable and package a changed model under a new version, because caches that already fetched a version never fetch it again. The default base URL works only once `cdn.fugl.dev` resolves and serves the files. Whether a model may be redistributed is the publisher's decision under the model's terms.
