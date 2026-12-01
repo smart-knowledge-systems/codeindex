@@ -5,7 +5,9 @@ use std::{
     path::Path,
 };
 
-use gemlet::{FullEmbedder, FullTokenizer, Input};
+#[cfg(test)]
+use gemlet::FullTokenizer;
+use gemlet::Input;
 use serde::Serialize;
 
 use crate::{
@@ -13,7 +15,8 @@ use crate::{
     freshness::{self, Candidates, LiveTree},
     graph::Reference,
     location::Location,
-    model::{self, BATCH_SIZE, embed},
+    model::{self, BATCH_SIZE, Embedder},
+    model_settings::ModelSettings,
     retrieval::SearchFailure,
     source::sha256_hex,
     storage::{self, Coverage, FileState, IndexIdentity, IndexedEmbedding, ModelPolicy, WriteSet},
@@ -34,20 +37,40 @@ pub(crate) struct IndexReport {
     dimensions: usize,
 }
 
-/// The document model an index write uses: the full embedder, or a deterministic stand-in in
+/// The document model an index write uses: a loaded embedder, or a deterministic stand-in in
 /// tests.
 pub(crate) trait DocumentModel {
     fn token_count(&self, input: Input<'_>) -> gemlet::Result<usize>;
+    /// The longest input the model embeds, prompt and special tokens included.
+    fn max_tokens(&self) -> usize;
     fn embed(&self, inputs: &[Input<'_>]) -> Result<Vec<Vec<f32>>, Box<dyn Error>>;
 }
 
-impl DocumentModel for FullEmbedder {
+impl DocumentModel for Embedder {
     fn token_count(&self, input: Input<'_>) -> gemlet::Result<usize> {
-        FullEmbedder::token_count(self, input)
+        Embedder::token_count(self, input)
+    }
+
+    fn max_tokens(&self) -> usize {
+        Embedder::max_tokens(self)
     }
 
     fn embed(&self, inputs: &[Input<'_>]) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
-        embed(self, inputs)
+        Embedder::embed(self, inputs)
+    }
+}
+
+/// The chunk budget for a full index: the requested one, or else the model's limit.
+pub(crate) fn index_budget(requested: Option<usize>, limit: usize) -> io::Result<usize> {
+    match requested {
+        None => Ok(limit),
+        Some(budget) if budget <= limit => Ok(budget),
+        Some(budget) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "a chunk budget of {budget} tokens exceeds the index model's limit of {limit} tokens"
+            ),
+        )),
     }
 }
 
@@ -106,7 +129,7 @@ fn embed_commits(
             && model.token_count(Input::Document {
                 text: &subject,
                 title: None,
-            })? <= FullTokenizer::MAX_TOKENS
+            })? <= model.max_tokens()
         {
             subjects.push((hash, subject, committed_at));
         }
@@ -195,12 +218,14 @@ fn write(
 /// Replaces the root's whole snapshot.
 pub(crate) fn persist(
     location: &Location,
+    models: &ModelSettings,
     model_dir: Option<&Path>,
-    max_tokens: usize,
+    max_tokens: Option<usize>,
     policy: ModelPolicy,
     written_at: i64,
 ) -> Result<IndexReport, Box<dyn Error>> {
-    let (model, identity) = model::load(model_dir)?;
+    let (model, identity) = model::load_index(models, model_dir)?;
+    let max_tokens = index_budget(max_tokens, model.max_tokens())?;
     persist_with(
         location, &model, &identity, max_tokens, policy, None, written_at,
     )
@@ -471,7 +496,10 @@ pub(crate) fn update(
         return Err(SearchFailure::ReindexRequired.into());
     }
     let stored_coverage = state.coverage.ok_or(SearchFailure::CoverageRequired)?;
-    let max_tokens = update_budget(&stored_coverage, request.max_tokens)?;
+    let max_tokens = super::require_within_limit(
+        update_budget(&stored_coverage, request.max_tokens)?,
+        model.max_tokens(),
+    )?;
     let Requested {
         mut candidates,
         commit_too_large,
@@ -647,6 +675,10 @@ impl DocumentModel for FixtureModel {
         self.0.token_count(input)
     }
 
+    fn max_tokens(&self) -> usize {
+        FullTokenizer::MAX_TOKENS
+    }
+
     fn embed(&self, inputs: &[Input<'_>]) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
         Ok(inputs.iter().map(|_| vec![1.0, 0.0]).collect())
     }
@@ -658,6 +690,15 @@ mod tests {
 
     use super::*;
     use crate::{health, storage::shared_checks};
+
+    #[test]
+    fn full_index_budget_defaults_to_the_model_limit_and_refuses_more() {
+        assert_eq!(index_budget(None, 512).unwrap(), 512);
+        assert_eq!(index_budget(Some(256), 512).unwrap(), 256);
+        assert_eq!(index_budget(Some(512), 512).unwrap(), 512);
+        let err = index_budget(Some(2048), 512).unwrap_err();
+        assert!(err.to_string().contains("limit of 512 tokens"), "{err}");
+    }
 
     fn git(repository: &Path, args: &[&str]) -> String {
         let output = Command::new("git")
@@ -1295,6 +1336,61 @@ fn gamma() {}
         );
         assert_eq!(status.revision_matches_head, Some(true));
         assert!(check(&location, Some(0)).passed);
+    }
+
+    /// The fixture model with a smaller token limit.
+    struct Limited<'a>(&'a FixtureModel, usize);
+
+    impl DocumentModel for Limited<'_> {
+        fn token_count(&self, input: Input<'_>) -> gemlet::Result<usize> {
+            self.0.token_count(input)
+        }
+
+        fn max_tokens(&self) -> usize {
+            self.1
+        }
+
+        fn embed(&self, inputs: &[Input<'_>]) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
+            self.0.embed(inputs)
+        }
+    }
+
+    #[test]
+    fn update_refuses_a_recorded_budget_above_the_model_limit() {
+        let indexed = indexed();
+        let generation = || {
+            storage::read_state(indexed.location.target(), &indexed.location.key)
+                .unwrap()
+                .and_then(|state| state.snapshot)
+                .unwrap()
+                .generation
+        };
+        let before = generation();
+        std::fs::write(indexed.repository.join("a.rs"), "fn changed() {}\n").unwrap();
+        let Err(refused) = update(
+            &indexed.location,
+            &Limited(&indexed.model, 32),
+            &indexed.identity,
+            &UpdateRequest::default(),
+            2_000,
+        ) else {
+            panic!("an update above the model limit must fail");
+        };
+        assert!(
+            refused
+                .to_string()
+                .contains("more than the index model's limit of 32 tokens"),
+            "{refused}"
+        );
+        assert_eq!(generation(), before);
+        update(
+            &indexed.location,
+            &Limited(&indexed.model, 64),
+            &indexed.identity,
+            &UpdateRequest::default(),
+            2_000,
+        )
+        .unwrap();
     }
 
     #[test]

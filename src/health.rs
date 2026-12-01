@@ -469,7 +469,45 @@ pub(crate) enum ModelCheck {
     Mismatched(String),
     /// The model could not be loaded.
     Unavailable(String),
+    /// The index model could not be loaded, but a separate query model can search the index.
+    QueryOnly(String),
     Skipped(&'static str),
+}
+
+#[cfg(feature = "inference")]
+impl ModelCheck {
+    /// Requires the index model to match the stored identity, and a separate query model to be
+    /// one that can search it. When only a separate query model loads, reports whether it can
+    /// search the index, so a host that only searches still learns that.
+    pub(crate) fn compare(
+        stored: &StoredIdentity,
+        index: Result<&storage::IndexIdentity, String>,
+        query: Option<Result<&storage::IndexIdentity, String>>,
+        describe: impl Fn(&(dyn Error + 'static)) -> String,
+    ) -> Self {
+        let mismatched = |error: Box<dyn Error>| Self::Mismatched(describe(error.as_ref()));
+        match (index, query) {
+            (Ok(index), query) => {
+                let query = match query.transpose() {
+                    Ok(query) => query,
+                    Err(error) => return Self::Unavailable(error),
+                };
+                index
+                    .require_stored(stored)
+                    .and_then(|()| query.map_or(Ok(()), |query| query.require_query_stored(stored)))
+                    .map_or_else(mismatched, |()| Self::Matched)
+            }
+            (Err(unavailable), Some(Ok(query))) => query.require_query_stored(stored).map_or_else(
+                mismatched,
+                |()| {
+                    Self::QueryOnly(format!(
+                        "the query model can search the index, but this host cannot update it: {unavailable}"
+                    ))
+                },
+            ),
+            (Err(error), _) => Self::Unavailable(error),
+        }
+    }
 }
 
 pub(crate) struct CheckOptions {
@@ -600,6 +638,9 @@ pub(crate) fn evaluate(
         ),
         ModelCheck::Mismatched(message) | ModelCheck::Unavailable(message) => {
             result("model", Severity::Error, Outcome::Fail, message.clone())
+        }
+        ModelCheck::QueryOnly(message) => {
+            result("model", Severity::Warning, Outcome::Fail, message.clone())
         }
         ModelCheck::Skipped(reason) => result(
             "model",
@@ -1133,6 +1174,18 @@ mod tests {
         assert!(!evaluate(&status, &mismatch, &tolerant, 0).passed);
         let unavailable = ModelCheck::Unavailable("no weights".into());
         assert!(!evaluate(&status, &unavailable, &tolerant, 0).passed);
+        let query_only = evaluate(
+            &status,
+            &ModelCheck::QueryOnly("no index model".into()),
+            &tolerant,
+            0,
+        );
+        assert!(query_only.passed);
+        assert!(
+            query_only.text().contains("[warn] model: no index model"),
+            "{}",
+            query_only.text()
+        );
 
         let partial = snapshot(&[("a.rs", "fn a() {}")], &rules, 2);
         let status = assess("/r", "sqlite", Some(&partial), None, &tree);

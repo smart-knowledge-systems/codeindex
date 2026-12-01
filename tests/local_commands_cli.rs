@@ -148,6 +148,168 @@ fn mcp_config_requires_inference() {
 }
 
 #[test]
+fn model_dir_refuses_model_flags_and_variables_that_select_another_model() {
+    let scratch = TempDir::new().unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    fs::create_dir(root.join("model")).unwrap();
+    let run = |args: &[&str], env: &[(&str, &str)]| {
+        let mut command = cidx(&root, args);
+        command.stdin(Stdio::null());
+        for name in ["CIDX_MODEL_LEVEL", "CIDX_INDEX_MODEL", "CIDX_QUERY_MODEL"] {
+            command.env_remove(name);
+        }
+        command.envs(env.iter().copied()).output().unwrap()
+    };
+    git(&root, &["init", "--quiet", "--template="]);
+    let corpus = root.join("corpus");
+    fs::create_dir(&corpus).unwrap();
+    git(&corpus, &["init", "--quiet", "--template="]);
+    git(
+        &corpus,
+        &[
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ],
+    );
+    let head = isolated_command("git", &corpus)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    fs::write(
+        root.join("dataset.json"),
+        serde_json::json!({
+            "corpus": {"repo": "fixture", "revision": stdout(&head).trim()},
+            "queries": [{"id": "q", "query": "parse", "kind": "nl", "expected_files": ["a.rs"], "rationale": "fixture"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut commands = vec![
+        &["config", "--json"][..],
+        &["index", "."],
+        &["check", "."],
+        &["doctor", "."],
+        &["install-hook", "."],
+    ];
+    if cfg!(feature = "inference") {
+        commands.extend([
+            &["update", "."][..],
+            &["setup", ".", "--dry-run"],
+            &["eval", "--dataset", "dataset.json", "--path", "corpus"],
+            &["search", "q"],
+            &["batch-search", "q"],
+            &["search-changed", "q", "--changed-since", "7d"],
+            &["mcp"],
+            &["mcp-config", "."],
+        ]);
+    }
+    for command in commands {
+        for flag in [
+            &["--model-level", "light"][..],
+            &["--index-model", "other/1"],
+            &["--query-model", "other/1"],
+        ] {
+            let args: Vec<&str> = command
+                .iter()
+                .chain(flag)
+                .chain(&["--model-dir", "model"])
+                .copied()
+                .collect();
+            let output = run(&args, &[]);
+            assert!(!output.status.success(), "{args:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("cannot be used with"), "{args:?}: {stderr}");
+        }
+        for (name, value) in [
+            ("CIDX_MODEL_LEVEL", "hybrid"),
+            ("CIDX_INDEX_MODEL", "other/1"),
+            ("CIDX_QUERY_MODEL", "other/1"),
+        ] {
+            let args: Vec<&str> = command
+                .iter()
+                .chain(&["--model-dir", "model"])
+                .copied()
+                .collect();
+            let output = run(&args, &[(name, value)]);
+            assert!(!output.status.success(), "{args:?} {name}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains(&format!("--model-dir loads the full model from a directory, so it cannot be combined with {name}")),
+                "{args:?} {name}: {stderr}"
+            );
+        }
+    }
+    let report = json(&run(
+        &["config", "--json", "--model-dir", "model"],
+        &[("CIDX_MODEL_LEVEL", "full")],
+    ));
+    assert_eq!(report["index_model"]["source"], "--model-dir");
+    assert_eq!(report["index_model"]["installed"], true);
+    assert_eq!(
+        report["query_model"]["path"],
+        root.join("model").to_str().unwrap()
+    );
+}
+
+#[test]
+fn options_that_load_no_model_refuse_the_model_flags() {
+    let scratch = TempDir::new().unwrap();
+    let root = scratch.path();
+    for args in [
+        &["index", ".", "--dry-run", "--model-level", "light"][..],
+        &["check", ".", "--skip-model", "--index-model", "other/1"],
+        &[
+            "eval",
+            "--results",
+            "ranked.json",
+            "--query-model",
+            "other/1",
+        ],
+    ] {
+        let output = cidx(root, args).output().unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("cannot be used with"), "{args:?}: {stderr}");
+    }
+    let output = cidx(root, &["index", ".", "--dry-run"])
+        .env_remove("CIDX_MODEL_LEVEL")
+        .env_remove("CIDX_QUERY_MODEL")
+        .env("CIDX_INDEX_MODEL", "other/1")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "cannot preview index model other/1 from CIDX_INDEX_MODEL. Run it with CIDX_INDEX_MODEL unset"
+        ),
+        "{stderr}"
+    );
+    let skipped = cidx(root, &["check", ".", "--skip-model", "--json"])
+        .env("CIDX_INDEX_MODEL", "not a model")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&skipped.stderr);
+    assert!(!stderr.contains("CIDX_INDEX_MODEL"), "{stderr}");
+    let report: Value = serde_json::from_slice(&skipped.stdout).unwrap();
+    let model = report["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|result| result["policy"] == "model")
+        .cloned()
+        .unwrap();
+    assert_eq!(model["outcome"], "skip", "{model}");
+}
+
+#[test]
 fn config_reports_sources_and_reads_schema_without_creating_an_index() {
     let scratch = TempDir::new().unwrap();
     let root = scratch.path().canonicalize().unwrap();
@@ -197,7 +359,20 @@ fn config_reports_sources_and_reads_schema_without_creating_an_index() {
         report["model_dir"]["value"],
         root.join("model").to_str().unwrap()
     );
-    assert_eq!(report["model_id"]["value"], "embeddinggemma-2/1");
+    assert_eq!(
+        report["model_level"],
+        serde_json::json!({"value": "full", "source": "--model-dir"})
+    );
+    assert_eq!(
+        report["model_id"],
+        serde_json::json!({"value": "embeddinggemma-2/1", "source": "--model-dir"})
+    );
+    for model in ["index_model", "query_model"] {
+        assert_eq!(report[model]["value"], "embeddinggemma-2/1");
+        assert_eq!(report[model]["source"], "--model-dir");
+        assert_eq!(report[model]["installed"], false);
+        assert_eq!(report[model]["path"], root.join("model").to_str().unwrap());
+    }
     assert_eq!(report["model_base_url"]["source"], "CIDX_MODEL_BASE_URL");
     assert_eq!(
         report["model_base_url"]["value"],
@@ -239,6 +414,30 @@ fn config_names_a_path_that_is_not_utf8() {
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(error.contains("config cannot report model_dir"), "{error}");
     assert!(error.contains("not valid UTF-8"), "{error}");
+}
+
+#[test]
+fn config_text_reports_each_model_with_its_details() {
+    let scratch = TempDir::new().unwrap();
+    let root = scratch.path();
+    let unusable = root.join("data-file");
+    fs::write(&unusable, b"").unwrap();
+    let output = cidx(root, &["config", "--model-level", "hybrid"])
+        .env_remove("CIDX_INDEX_MODEL")
+        .env_remove("CIDX_QUERY_MODEL")
+        .env("CIDX_DATA_DIR", &unusable)
+        .output()
+        .unwrap();
+    let text = stdout(&output);
+    for line in [
+        "model_level = hybrid (--model-level)\n",
+        "index_model = embeddinggemma-2/1 (--model-level)\n",
+        "query_model = embeddinggemma-2-qqi/v64k-e8-l6-1 (--model-level)\n",
+        "query_model.installed = false\n",
+    ] {
+        assert!(text.contains(line), "{line:?} in {text}");
+    }
+    assert!(text.contains("\nquery_model.error = "), "{text}");
 }
 
 #[test]
@@ -299,7 +498,6 @@ fn setup_checks_the_embedding_build_before_prompting() {
     assert!(output.stdout.is_empty());
 }
 
-#[cfg(feature = "inference")]
 fn git(root: &Path, args: &[&str]) {
     let output = isolated_command("git", root).args(args).output().unwrap();
     stdout(&output);
@@ -343,9 +541,21 @@ fn setup_previews_and_requires_noninteractive_approval() {
     let plan = stdout(&output);
     assert!(plan.contains("model fetch embeddinggemma-2/1"));
     assert!(plan.contains("init (SQLite at "));
-    assert!(plan.contains("index (2048 tokens per chunk)"));
+    assert!(plan.contains("index (chunk budget decided after the fetch)"));
     assert!(plan.contains("install-hook"));
     no_setup_writes(root);
+
+    let unusable = root.join("data-file");
+    fs::write(&unusable, b"").unwrap();
+    let output = setup(root, &["--dry-run"])
+        .env("CIDX_DATA_DIR", &unusable)
+        .output()
+        .unwrap();
+    assert!(stdout(&output).contains("model fetch embeddinggemma-2/1"));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("warning: skipping the cidx model cache"),
+        "{output:?}"
+    );
 
     let output = setup(root, &["--install-hook"]).output().unwrap();
     assert!(!output.status.success());
@@ -424,7 +634,9 @@ fn setup_preserves_the_snapshot_token_budget() {
         .output()
         .unwrap();
     assert!(
-        stdout(&output).contains("otherwise rebuild it with that model (512 tokens per chunk)")
+        stdout(&output).contains(
+            "otherwise rebuild it with that model (chunk budget decided after the fetch)"
+        )
     );
     let output = setup(&root, &["--dry-run", "--max-tokens", "1024"])
         .output()

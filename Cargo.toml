@@ -7,7 +7,7 @@ license-file = "LICENSE"
 publish = false
 
 [features]
-inference = ["gemlet/full", "dep:rmcp", "dep:sqlite-vec", "dep:tokio"]
+inference = ["gemlet/full", "gemlet/qqi", "dep:rmcp", "dep:sqlite-vec", "dep:tokio"]
 mlx = ["inference", "gemlet/mlx"]
 
 [dependencies]

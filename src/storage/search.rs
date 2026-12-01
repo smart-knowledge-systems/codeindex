@@ -280,7 +280,7 @@ fn require_snapshot(
     lexical: bool,
 ) -> Result<(), Box<dyn Error>> {
     let dimensions = identity.validate(&[])?;
-    identity.require_match(stored, dimensions)?;
+    identity.require_queryable(stored, dimensions)?;
     if !lexical {
         return Err(SearchFailure::ReindexRequired.into());
     }
@@ -810,6 +810,7 @@ mod tests {
             fingerprint: fingerprint.into(),
             dimensions: 2,
             source: "fixture".into(),
+            pairing: None,
         }
     }
 
@@ -1175,6 +1176,66 @@ mod tests {
         })
     }
 
+    /// Which query models a search accepts against a snapshot that `identity("one")` wrote.
+    fn check_query_pairing(
+        search: impl Fn(&IndexIdentity) -> Result<SearchReport, Box<dyn Error>>,
+    ) {
+        use crate::{models::CompatibleModel, storage::QueryPairing};
+
+        let declares = |fingerprints: &[&str]| {
+            fingerprints
+                .iter()
+                .map(|fingerprint| CompatibleModel {
+                    model: format!("index model {fingerprint}"),
+                    fingerprint: (*fingerprint).into(),
+                })
+                .collect()
+        };
+        let query_model = |fingerprint: &str, dimensions, compatible| IndexIdentity {
+            backend: "qqi/cpu/fixture".into(),
+            fingerprint: fingerprint.into(),
+            dimensions,
+            source: "fixture query model".into(),
+            pairing: Some(QueryPairing {
+                model: "light/1".into(),
+                index_model: "full/1".into(),
+                compatible,
+            }),
+        };
+        assert!(search(&query_model("light", 2, declares(&["other", "one"]))).is_ok());
+        assert!(
+            search(&IndexIdentity {
+                pairing: query_model("one", 2, Vec::new()).pairing,
+                ..identity("one")
+            })
+            .is_ok(),
+            "a query model that is the stored model needs no declaration"
+        );
+        match failure(search(&query_model("light", 2, declares(&["other"])))) {
+            SearchFailure::QueryModelIncompatible {
+                query,
+                index,
+                configured_index,
+                compatible,
+            } => {
+                assert_eq!(query, "light/1");
+                assert_eq!(index, "model one on fixture with 2 dimensions");
+                assert_eq!(configured_index, "full/1");
+                assert_eq!(compatible, "index model other (other)");
+            }
+            other => panic!("unexpected failure: {other}"),
+        }
+        assert!(matches!(
+            failure(search(&query_model("light", 3, declares(&["one"])))),
+            SearchFailure::QueryModelIncompatible { .. }
+        ));
+        let mismatch = failure(search(&identity("two")));
+        assert!(
+            matches!(&mismatch, SearchFailure::ModelMismatch { stored, .. } if stored.contains("model one")),
+            "{mismatch}"
+        );
+    }
+
     fn failure<T>(result: Result<T, Box<dyn Error>>) -> SearchFailure {
         let error = result.err().expect("search should fail");
         match error.downcast::<SearchFailure>() {
@@ -1205,6 +1266,7 @@ mod tests {
             || Ok(()),
         )
         .unwrap();
+        check_query_pairing(|query_model| sqlite_search(&path, query_model, "rank", &options));
         let other = chunk("src/zzz.rs", 0, (1, 1), Some("rank"), "rank", [1.0, 0.0]);
         write_sqlite(
             &path,
@@ -1270,7 +1332,7 @@ mod tests {
         let replacement = identity("two");
         assert!(matches!(
             failure(sqlite_search(&path, &replacement, "rank", &options)),
-            SearchFailure::ModelMismatch(_)
+            SearchFailure::ModelMismatch { .. }
         ));
         write_sqlite(
             &path,
@@ -1288,7 +1350,7 @@ mod tests {
         });
         assert!(matches!(
             failure(sqlite_search(&path, &model, "rank", &options)),
-            SearchFailure::ModelMismatch(_)
+            SearchFailure::ModelMismatch { .. }
         ));
     }
 
@@ -1488,6 +1550,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sorted(indexed_files().unwrap()), INDEXED_FILES);
+        check_query_pairing(|query_model| {
+            let options = SearchOptions::default();
+            let filter = options.validate()?;
+            read_postgres(&connection, ROOT, query_model, |reader| {
+                run_query(reader, "rank", &QUERY, &options, &filter)
+            })
+        });
         check_ranking(search);
         write_postgres(
             &connection,
@@ -1542,7 +1611,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             failure(search("rank", &SearchOptions::default())),
-            SearchFailure::ModelMismatch(_)
+            SearchFailure::ModelMismatch { .. }
         ));
         check_ranking(|query, options| {
             let filter = options.validate()?;

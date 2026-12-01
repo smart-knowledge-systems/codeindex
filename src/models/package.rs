@@ -13,9 +13,9 @@ use sha2::{Digest, Sha256};
 use tempfile::Builder;
 
 use super::{
-    Check, DEFAULT_MAX_MODEL_BYTES, MANIFEST_FILE, MAX_MANIFEST_BYTES, Manifest, ModelFile,
-    check_paths, invalid, open_optional_dir, open_regular, sync_dir, sync_dir_handle, valid_id,
-    valid_path_component, verify_entries,
+    Check, DEFAULT_MAX_MODEL_BYTES, MANIFEST_FILE, MAX_MANIFEST_BYTES, Manifest, ModelBackend,
+    ModelFile, ModelMetadata, check_paths, invalid, open_optional_dir, open_regular, sync_dir,
+    sync_dir_handle, valid_id, valid_path_component, verify_entries,
 };
 
 const STAGING_PREFIX: &str = ".package-";
@@ -25,6 +25,8 @@ const OLLAMA_LICENSE_MEDIA_TYPE: &str = "application/vnd.ollama.image.license";
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 const NOTICE_STEMS: [&str; 4] = ["licence", "license", "notice", "copying"];
 const NOTICE_VARIANT_PREFIXES: [&str; 2] = ["licence-", "license-"];
+/// The files gemlet's `Qqi::load` reads from a package directory.
+const QQI_LAYOUT: [&str; 2] = ["models/v64k-e8-l6.cemb", "vocab-65536/tokenizer.bin"];
 
 /// Where `cidx model package` reads the model it publishes.
 #[derive(Clone, Debug, PartialEq)]
@@ -100,6 +102,8 @@ struct Plan {
     /// Files the source marks as license text even though their names do not say so.
     notices: Vec<String>,
     skipped: Vec<String>,
+    /// The optional manifest fields the package declares.
+    metadata: ModelMetadata,
 }
 
 struct PlannedFile {
@@ -173,16 +177,31 @@ pub(crate) fn package(
     out: &Path,
     name: &str,
     version: &str,
+    metadata: ModelMetadata,
 ) -> io::Result<PackageReport> {
     if !valid_id(name) || !valid_id(version) {
         return Err(invalid("invalid model name or version"));
     }
+    metadata.check()?;
     let plan = match source {
         Some(PackageSource::Ollama { model, tag }) => plan_ollama(&ollama_store()?, model, tag)?,
         Some(PackageSource::Directory(path)) => plan_directory(path, out)?,
         None => Plan::default(),
     };
-    write_package(&plan.with_files(files), out, name, version)
+    let plan = Plan {
+        metadata,
+        ..plan.with_files(files)
+    };
+    if plan.metadata.backend == Some(ModelBackend::Qqi)
+        && let Some(missing) = QQI_LAYOUT
+            .into_iter()
+            .find(|path| !plan.files.iter().any(|file| file.path == *path))
+    {
+        return Err(invalid(format!(
+            "a qqi package needs {missing}, which the QQI runtime loads; add it with --file {missing}=<path>"
+        )));
+    }
+    write_package(&plan, out, name, version)
 }
 
 /// Mirrors gemlet's discovery so the packaged store is the one gemlet loads.
@@ -417,7 +436,10 @@ fn publish(
         .iter()
         .map(|file| copy_file(plan, file, stage.path()))
         .collect::<io::Result<Vec<_>>>()?;
-    let (bytes, total) = fetchable(&Manifest { files })?;
+    let (bytes, total) = fetchable(&Manifest {
+        metadata: plan.metadata.clone(),
+        files,
+    })?;
     let manifest = Manifest::parse(&bytes, MAX_MANIFEST_BYTES)?;
     let stage_name = stage
         .path()
@@ -463,7 +485,10 @@ fn planned_manifest(plan: &Plan) -> io::Result<Manifest> {
             })
         })
         .collect::<io::Result<_>>()?;
-    Ok(Manifest { files })
+    Ok(Manifest {
+        metadata: plan.metadata.clone(),
+        files,
+    })
 }
 
 /// Serializes the manifest and returns it with its total size when fetch would accept both
@@ -1002,6 +1027,7 @@ mod tests {
             modified_ns: None,
         };
         let large = Manifest {
+            metadata: ModelMetadata::default(),
             files: vec![
                 file("weights-1".into(), DEFAULT_MAX_MODEL_BYTES),
                 file("weights-2".into(), 1),
@@ -1011,6 +1037,7 @@ mod tests {
         assert!(err.to_string().contains("exceed"), "{err}");
 
         let long = Manifest {
+            metadata: ModelMetadata::default(),
             files: (0..10_000)
                 .map(|index| file(format!("{index:0>100}"), 1))
                 .collect(),

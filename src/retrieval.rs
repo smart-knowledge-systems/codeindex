@@ -78,8 +78,18 @@ pub(crate) struct BatchEntry {
 pub(crate) enum SearchFailure {
     MissingSnapshot,
     VectorsRedacted,
-    /// Carries a description of the loaded model's source.
-    ModelMismatch(String),
+    /// Names the loaded model's source and the stored model.
+    ModelMismatch {
+        loaded: String,
+        stored: String,
+    },
+    /// A query model that neither is the index model nor declares it.
+    QueryModelIncompatible {
+        query: String,
+        index: String,
+        configured_index: String,
+        compatible: String,
+    },
     IndexUnavailable,
     ReindexRequired,
     /// The snapshot was written before cidx recorded file state and coverage.
@@ -98,10 +108,21 @@ impl std::fmt::Display for SearchFailure {
         f.write_str(match self {
             Self::VectorsRedacted => "embeddings were redacted from this snapshot. Run cidx index to make it searchable",
             Self::MissingSnapshot => "no snapshot for the selected directory. Run cidx index first",
-            Self::ModelMismatch(source) => {
+            Self::ModelMismatch { loaded, stored } => {
                 return write!(
                     f,
-                    "the repository uses a different embedding model or dimensions than {source}"
+                    "the repository uses a different embedding model or dimensions than {loaded}: the index holds {stored}"
+                );
+            }
+            Self::QueryModelIncompatible {
+                query,
+                index,
+                configured_index,
+                compatible,
+            } => {
+                return write!(
+                    f,
+                    "query model {query} cannot search this index, which holds vectors from {index}. {query} declares compatibility with {compatible}, and the configured index model is {configured_index}"
                 );
             }
             Self::IndexUnavailable => {
@@ -492,11 +513,12 @@ mod infer {
         path::{Path, PathBuf},
     };
 
-    use gemlet::{FullEmbedder, Input};
+    use gemlet::Input;
 
     use crate::{
         location::Location,
-        model,
+        model::{self, Embedder},
+        model_settings::ModelSettings,
         retrieval_scope::{Scope, SearchRoot},
         storage::{self, IndexIdentity},
     };
@@ -511,17 +533,19 @@ mod infer {
         pub(crate) db: Option<PathBuf>,
         pub(crate) postgres: bool,
         pub(crate) model_dir: Option<PathBuf>,
+        pub(crate) models: ModelSettings,
     }
 
     pub(crate) struct ResolvedScope {
         location: Location,
         model_dir: Option<PathBuf>,
+        models: ModelSettings,
     }
 
     enum QueryModel {
-        Full(FullEmbedder),
+        Loaded(Embedder),
         #[cfg(test)]
-        Fixture(gemlet::FullTokenizer),
+        Fixture(Box<gemlet::FullTokenizer>),
     }
 
     pub(crate) struct SearchSession {
@@ -534,6 +558,7 @@ mod infer {
             Ok(ResolvedScope {
                 location: Location::open(&self.path, self.db.as_deref(), self.postgres)?,
                 model_dir: self.model_dir,
+                models: self.models,
             })
         }
     }
@@ -541,6 +566,15 @@ mod infer {
     impl ResolvedScope {
         fn model_dir(&self) -> Option<&Path> {
             self.model_dir.as_deref()
+        }
+
+        /// Loads the model that writes this index, for updates.
+        pub(crate) fn load_index_model(&self) -> Result<(Embedder, IndexIdentity), Box<dyn Error>> {
+            model::load_index(&self.models, self.model_dir())
+        }
+
+        pub(crate) fn models(&self) -> &ModelSettings {
+            &self.models
         }
 
         pub(crate) fn location(&self) -> &Location {
@@ -668,20 +702,21 @@ mod infer {
                     .is_some_and(|name| name == "word-level-tokenizer.json")
             {
                 return Ok(Self {
-                    model: QueryModel::Fixture(gemlet::FullTokenizer::from_file(path)?),
+                    model: QueryModel::Fixture(Box::new(gemlet::FullTokenizer::from_file(path)?)),
                     identity: super::scoped_tests::model_identity(),
                 });
             }
-            let (model, identity) = model::load(scope.model_dir())?;
+            let (model, identity) = model::load_query(&scope.models, scope.model_dir())?;
             Ok(Self {
-                model: QueryModel::Full(model),
+                model: QueryModel::Loaded(model),
                 identity,
             })
         }
 
-        pub(crate) fn model(&self) -> &FullEmbedder {
+        /// The query model, which also writes the index unless the settings split them.
+        pub(crate) fn model(&self) -> &Embedder {
             match &self.model {
-                QueryModel::Full(model) => model,
+                QueryModel::Loaded(model) => model,
                 #[cfg(test)]
                 QueryModel::Fixture(_) => panic!("search fixture cannot embed documents"),
             }
@@ -773,12 +808,15 @@ mod infer {
             }
             let inputs: Vec<Input<'_>> = queries.iter().map(|query| Input::Query(query)).collect();
             for input in &inputs {
-                let count = match &self.model {
-                    QueryModel::Full(model) => model.token_count(*input)?,
+                let (count, limit) = match &self.model {
+                    QueryModel::Loaded(model) => (model.token_count(*input)?, model.max_tokens()),
                     #[cfg(test)]
-                    QueryModel::Fixture(tokenizer) => tokenizer.token_count(*input)?,
+                    QueryModel::Fixture(tokenizer) => (
+                        tokenizer.token_count(*input)?,
+                        gemlet::FullTokenizer::MAX_TOKENS,
+                    ),
                 };
-                if count > FullEmbedder::MAX_TOKENS {
+                if count > limit {
                     return Err(SearchFailure::InvalidQuery(
                         "search query exceeds the model's token limit",
                     )
@@ -786,7 +824,7 @@ mod infer {
                 }
             }
             let vectors = match &self.model {
-                QueryModel::Full(model) => model::embed(model, &inputs)?,
+                QueryModel::Loaded(model) => model.embed(&inputs)?,
                 #[cfg(test)]
                 QueryModel::Fixture(_) => vec![vec![1.0, 0.0]; inputs.len()],
             };

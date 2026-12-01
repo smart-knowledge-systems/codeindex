@@ -23,7 +23,7 @@ pub(crate) struct EvalArgs {
     #[arg(long, value_delimiter = ',', default_value = "1,5,10", value_parser = clap::value_parser!(u32).range(1..))]
     k: Vec<u32>,
     /// Score rankings from a JSON file without loading a model or opening a database.
-    #[arg(long, conflicts_with_all = ["path", "db", "postgres", "model_dir"])]
+    #[arg(long, conflicts_with_all = ["path", "db", "postgres", "model_dir", "model_level", "index_model", "query_model"])]
     results: Option<PathBuf>,
     /// Root used when indexing (default: current directory).
     #[arg(long)]
@@ -37,6 +37,8 @@ pub(crate) struct EvalArgs {
     /// Locate the matching model in an Ollama store or Hugging Face snapshot.
     #[arg(long)]
     model_dir: Option<PathBuf>,
+    #[command(flatten)]
+    models: crate::model_settings::ModelFlags,
     /// Exit successfully even when coverage is partial or unknown.
     #[arg(long)]
     allow_partial: bool,
@@ -446,11 +448,14 @@ fn search(dataset: &Dataset, args: EvalArgs, limit: u32) -> Result<Run, Box<dyn 
         validate_query(&query.query)?;
     }
     let cold_start = Instant::now();
+    let models =
+        crate::model_settings::ModelSettings::resolve(&args.models, args.model_dir.as_deref())?;
     let scope = SearchScope {
         path: args.path.unwrap_or_else(|| PathBuf::from(".")),
         db: args.db,
         postgres: args.postgres,
         model_dir: args.model_dir,
+        models,
     }
     .resolve()?;
     let session = SearchSession::open(&scope)?;

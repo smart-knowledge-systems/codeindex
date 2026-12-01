@@ -607,3 +607,177 @@ fn package_from_a_directory_skips_hidden_entries_and_requires_a_notice() {
     assert!(out.join("embeddinggemma-2/2/manifest.json").is_file());
     assert!(!out.join("embeddinggemma-2/2/.git").exists());
 }
+
+#[test]
+fn package_records_light_model_metadata_that_fetch_keeps_and_config_reports() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = scratch.path().join("qqi");
+    fs::create_dir_all(source.join("models")).unwrap();
+    fs::create_dir_all(source.join("vocab-65536")).unwrap();
+    fs::write(source.join("models/v64k-e8-l6.cemb"), WEIGHTS).unwrap();
+    fs::write(
+        source.join("vocab-65536/tokenizer.bin"),
+        b"synthetic tokenizer",
+    )
+    .unwrap();
+    fs::write(source.join("LICENSE"), b"Synthetic license text.").unwrap();
+    let out = scratch.path().join("publish");
+    let data = tempfile::tempdir().unwrap();
+    let fingerprint = "0123456789abcdef".repeat(4);
+    let compatible = format!("google/embeddinggemma-2@914f7f8={fingerprint}");
+    let package = |extra: &[&str]| {
+        cidx(&data)
+            .args(["model", "package", "--from"])
+            .arg(&source)
+            .arg("--out")
+            .arg(&out)
+            .args([
+                "--name",
+                "embeddinggemma-2-qqi",
+                "--version",
+                "v64k-e8-l6-1",
+            ])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let refused = package(&["--query-compatible-with", "google/embeddinggemma-2=abc"]);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("64 lowercase hexadecimal"),
+        "{refused:?}"
+    );
+    let qqi = [
+        "--backend",
+        "qqi",
+        "--max-tokens",
+        "512",
+        "--query-compatible-with",
+        &compatible,
+    ];
+    let tokenizer = source.join("vocab-65536/tokenizer.bin");
+    let aside = scratch.path().join("tokenizer.bin");
+    fs::rename(&tokenizer, &aside).unwrap();
+    let incomplete = package(&qqi);
+    assert!(!incomplete.status.success());
+    assert!(
+        String::from_utf8_lossy(&incomplete.stderr)
+            .contains("a qqi package needs vocab-65536/tokenizer.bin"),
+        "{incomplete:?}"
+    );
+    assert!(!out.exists());
+    fs::rename(&aside, &tokenizer).unwrap();
+    let output = package(&qqi);
+    assert!(output.status.success(), "{output:?}");
+    let version = out.join("embeddinggemma-2-qqi/v64k-e8-l6-1");
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(version.join("manifest.json")).unwrap()).unwrap();
+    let metadata = json!({
+        "backend": "qqi",
+        "max_tokens": 512,
+        "query_compatible_with": [{
+            "model": "google/embeddinggemma-2@914f7f8",
+            "fingerprint": fingerprint,
+        }],
+    });
+    for (field, value) in metadata.as_object().unwrap() {
+        assert_eq!(&manifest[field], value, "{manifest}");
+    }
+
+    // The fixture server answers below the default model's path, so nest the package there.
+    let server = Server::serve_dir(&out);
+    let fetched = cidx(&data)
+        .args([
+            "model",
+            "fetch",
+            "--name",
+            "embeddinggemma-2-qqi",
+            "--version",
+            "v64k-e8-l6-1",
+            "--base-url",
+            &format!("{}/{VERSION}", server.base_url()),
+        ])
+        .output()
+        .unwrap();
+    assert!(fetched.status.success(), "{fetched:?}");
+    drop(server);
+    let verify = model(&data, "verify");
+    assert!(verify.status.success(), "{verify:?}");
+
+    let config = |flags: &[&str], env: &[(&str, &str)]| {
+        let mut command = cidx(&data);
+        for name in ["CIDX_MODEL_LEVEL", "CIDX_INDEX_MODEL", "CIDX_QUERY_MODEL"] {
+            command.env_remove(name);
+        }
+        let output = command
+            .args(["config", "--json"])
+            .arg(scratch.path())
+            .args(flags)
+            .envs(env.iter().copied())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        report(&output)
+    };
+    let hybrid = config(&[], &[("CIDX_MODEL_LEVEL", "hybrid")]);
+    assert_eq!(hybrid["model_level"]["value"], "hybrid");
+    assert_eq!(hybrid["model_level"]["source"], "CIDX_MODEL_LEVEL");
+    assert_eq!(
+        hybrid["index_model"],
+        json!({"value": VERSION, "source": "CIDX_MODEL_LEVEL", "installed": false})
+    );
+    let query = &hybrid["query_model"];
+    assert_eq!(query["value"], "embeddinggemma-2-qqi/v64k-e8-l6-1");
+    assert_eq!(query["source"], "CIDX_MODEL_LEVEL");
+    assert_eq!(query["installed"], true);
+    assert_eq!(
+        Path::new(query["path"].as_str().unwrap()),
+        data.path().join("models/embeddinggemma-2-qqi/v64k-e8-l6-1")
+    );
+    for (field, value) in metadata.as_object().unwrap() {
+        assert_eq!(&query[field], value, "{query}");
+    }
+
+    let flagged = config(
+        &["--model-level", "full", "--query-model", "other/1"],
+        &[("CIDX_MODEL_LEVEL", "light")],
+    );
+    assert_eq!(flagged["model_level"]["value"], "custom");
+    assert_eq!(flagged["model_level"]["source"], "index and query models");
+    assert_eq!(flagged["index_model"]["source"], "--model-level");
+    assert_eq!(flagged["query_model"]["value"], "other/1");
+    assert_eq!(flagged["query_model"]["source"], "--query-model");
+    assert_eq!(config(&[], &[])["index_model"]["source"], "default");
+
+    let index_only = config(
+        &[],
+        &[("CIDX_INDEX_MODEL", "embeddinggemma-2-qqi/v64k-e8-l6-1")],
+    );
+    assert_eq!(index_only["model_level"]["value"], "light");
+    assert_eq!(
+        index_only["model_dir"],
+        json!({"value": null, "source": "unused: neither configured model is the default"})
+    );
+    assert_eq!(
+        index_only["query_model"]["value"],
+        "embeddinggemma-2-qqi/v64k-e8-l6-1"
+    );
+    assert_eq!(
+        index_only["query_model"]["source"],
+        "follows CIDX_INDEX_MODEL"
+    );
+    assert_eq!(
+        index_only["model_id"],
+        json!({"value": "embeddinggemma-2-qqi/v64k-e8-l6-1", "source": "CIDX_INDEX_MODEL"})
+    );
+
+    let index_flag = config(
+        &["--index-model", "embeddinggemma-2-qqi/v64k-e8-l6-1"],
+        &[("CIDX_MODEL_LEVEL", "full"), ("CIDX_QUERY_MODEL", VERSION)],
+    );
+    assert_eq!(
+        index_flag["query_model"]["value"],
+        "embeddinggemma-2-qqi/v64k-e8-l6-1"
+    );
+    assert_eq!(index_flag["query_model"]["source"], "follows --index-model");
+}

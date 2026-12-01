@@ -22,6 +22,8 @@ use ureq::{
 
 mod package;
 
+use crate::model_settings::ModelRef;
+
 pub(crate) use package::{PackageFile, PackageSource, package};
 
 pub(crate) const DEFAULT_NAME: &str = "embeddinggemma-2";
@@ -39,7 +41,121 @@ const DEFAULT_MAX_MODEL_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Deserialize, Serialize)]
 struct Manifest {
+    #[serde(flatten)]
+    metadata: ModelMetadata,
     files: Vec<ModelFile>,
+}
+
+/// Optional facts a package declares about its model. Manifests written before these fields
+/// existed describe the full model.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub(crate) struct ModelMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) backend: Option<ModelBackend>,
+    /// The longest input the model embeds, prompt and special tokens included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_tokens: Option<u32>,
+    /// Index models whose stored vectors this model's query vectors can search.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) query_compatible_with: Vec<CompatibleModel>,
+}
+
+/// The gemlet runtime that loads a package.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ModelBackend {
+    /// The full EmbeddingGemma 2 model, on MLX or Candle.
+    #[default]
+    Full,
+    /// A quantized light model that runs on the CPU.
+    Qqi,
+}
+
+/// An index model named for people, identified by the fingerprint an index records for it.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub(crate) struct CompatibleModel {
+    pub(crate) model: String,
+    pub(crate) fingerprint: String,
+}
+
+impl std::str::FromStr for CompatibleModel {
+    type Err = String;
+
+    fn from_str(spec: &str) -> Result<Self, Self::Err> {
+        let compatible = spec
+            .rsplit_once('=')
+            .map(|(model, fingerprint)| Self {
+                model: model.to_owned(),
+                fingerprint: fingerprint.to_owned(),
+            })
+            .ok_or_else(|| format!("expected MODEL=FINGERPRINT, got {spec:?}"))?;
+        compatible.check().map_err(|err| err.to_string())?;
+        Ok(compatible)
+    }
+}
+
+/// The first characters of a fingerprint, enough to tell models apart in a message.
+#[cfg(any(feature = "inference", test))]
+pub(crate) fn short_fingerprint(fingerprint: &str) -> &str {
+    fingerprint.get(..12).unwrap_or(fingerprint)
+}
+
+impl CompatibleModel {
+    const MAX_NAME_BYTES: usize = 256;
+
+    /// Names each declared model for diagnostics.
+    #[cfg(any(feature = "inference", test))]
+    pub(crate) fn describe_all(models: &[Self]) -> String {
+        if models.is_empty() {
+            return "no index models".to_owned();
+        }
+        models
+            .iter()
+            .map(|model| {
+                format!(
+                    "{} ({})",
+                    model.model,
+                    short_fingerprint(&model.fingerprint)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if self.model.is_empty()
+            || self.model.len() > Self::MAX_NAME_BYTES
+            || self.model.chars().any(char::is_control)
+        {
+            return Err(invalid(format!(
+                "compatible model names must be 1 to {} bytes without control characters",
+                Self::MAX_NAME_BYTES
+            )));
+        }
+        if self.fingerprint.len() != 64
+            || !self
+                .fingerprint
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(invalid(format!(
+                "the fingerprint of compatible model {} must be 64 lowercase hexadecimal digits",
+                self.model
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl ModelMetadata {
+    fn check(&self) -> io::Result<()> {
+        if self.max_tokens == Some(0) {
+            return Err(invalid("model max_tokens must be positive"));
+        }
+        self.query_compatible_with
+            .iter()
+            .try_for_each(CompatibleModel::check)
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -215,19 +331,19 @@ impl Cache {
         Ok(reports)
     }
 
-    fn open_default(&self) -> io::Result<Option<(PathBuf, Dir)>> {
+    fn open_version(&self, model: &ModelRef) -> io::Result<Option<(PathBuf, Dir)>> {
         let Some(models) = self.open_models()? else {
             return Ok(None);
         };
-        let Some(model) = open_optional_dir(&models, DEFAULT_NAME)? else {
+        let Some(versions) = open_optional_dir(&models, &model.name)? else {
             return Ok(None);
         };
         let path = self
             .data_dir
             .join("models")
-            .join(DEFAULT_NAME)
-            .join(DEFAULT_VERSION);
-        Ok(open_optional_dir(&model, DEFAULT_VERSION)?.map(|version| (path, version)))
+            .join(&model.name)
+            .join(&model.version);
+        Ok(open_optional_dir(&versions, &model.version)?.map(|version| (path, version)))
     }
 
     fn open_models(&self) -> io::Result<Option<Dir>> {
@@ -239,15 +355,104 @@ impl Cache {
     }
 }
 
-/// The default model in the cidx cache, located but not yet verified.
+/// A model version in the cidx cache, located but not yet verified.
 pub(crate) struct CachedModel {
+    model: ModelRef,
     path: PathBuf,
     dir: Dir,
 }
 
+/// What `cidx config` reports about a configured model without hashing its files.
+#[derive(Serialize)]
+pub(crate) struct InstalledModel {
+    installed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<PathBuf>,
+    #[serde(flatten)]
+    metadata: ModelMetadata,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+impl InstalledModel {
+    /// Reports a `--model-dir` directory, which holds a full model outside the cache.
+    pub(crate) fn directory(dir: &Path) -> Self {
+        let path = std::path::absolute(dir).unwrap_or_else(|_| dir.to_owned());
+        let installed = path.is_dir();
+        Self {
+            installed,
+            error: (!installed).then(|| "the model directory is not a directory".to_owned()),
+            path: Some(path),
+            metadata: ModelMetadata::default(),
+        }
+    }
+}
+
 impl CachedModel {
+    /// Finds the default model, and on an unusable data directory warns and finds none.
     pub(crate) fn find() -> Option<Self> {
-        locate_default().map(|(path, dir)| Self { path, dir })
+        locate_default().map(|(path, dir)| Self {
+            model: ModelRef::full(),
+            path,
+            dir,
+        })
+    }
+
+    /// Finds a configured model. The default model warns and finds none on an unusable cache,
+    /// so discovery can still supply it; any other model fails, since only the cache has it.
+    #[cfg(feature = "inference")]
+    pub(crate) fn locate(model: &ModelRef) -> io::Result<Option<Self>> {
+        if model.is_default() {
+            Ok(Self::find())
+        } else {
+            Self::open(model)
+        }
+    }
+
+    /// Finds an installed version, failing when the cache cannot be read.
+    pub(crate) fn open(model: &ModelRef) -> io::Result<Option<Self>> {
+        Ok(Cache::from_env()?
+            .open_version(model)?
+            .map(|(path, dir)| Self {
+                model: model.clone(),
+                path,
+                dir,
+            }))
+    }
+
+    /// Reports a configured model from its verified marker.
+    pub(crate) fn describe(model: &ModelRef) -> InstalledModel {
+        let found = Self::open(model).and_then(|cached| match cached {
+            Some(cached) => Ok(Some((read_marker(&cached.dir)?.metadata, cached.path))),
+            None => Ok(None),
+        });
+        match found {
+            Ok(Some((metadata, path))) => InstalledModel {
+                installed: true,
+                path: Some(path),
+                metadata,
+                error: None,
+            },
+            Ok(None) => InstalledModel {
+                installed: false,
+                path: None,
+                metadata: ModelMetadata::default(),
+                error: None,
+            },
+            Err(err) => InstalledModel {
+                installed: false,
+                path: None,
+                metadata: ModelMetadata::default(),
+                error: Some(err.to_string()),
+            },
+        }
+    }
+
+    /// The metadata its verified marker carries from the fetched manifest.
+    pub(crate) fn metadata(&self) -> Result<ModelMetadata, CacheFailure> {
+        read_marker(&self.dir)
+            .map(|manifest| manifest.metadata)
+            .map_err(|err| self.failure(err))
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -287,15 +492,65 @@ impl CachedModel {
 
     fn failure(&self, cause: io::Error) -> CacheFailure {
         CacheFailure {
+            model: self.model.clone(),
             path: self.path.clone(),
             cause,
         }
     }
 }
 
+/// The file whose presence makes a cached package load as the test fixture model.
+#[cfg(all(test, feature = "inference"))]
+pub(crate) const FIXTURE_TOKENIZER: &str = "word-level-tokenizer.json";
+
+/// Installs a verified package that holds only the synthetic tokenizer, so tests load the
+/// fixture model with real manifest metadata.
+#[cfg(all(test, feature = "inference"))]
+pub(crate) fn install_fixture(data_dir: &Path, model: &ModelRef, metadata: ModelMetadata) {
+    let version = data_dir
+        .join("models")
+        .join(&model.name)
+        .join(&model.version);
+    fs::create_dir_all(&version).unwrap();
+    let bytes: &[u8] = include_bytes!("../tests/fixtures/word-level-tokenizer.json");
+    let path = version.join(FIXTURE_TOKENIZER);
+    fs::write(&path, bytes).unwrap();
+    let manifest = Manifest {
+        metadata,
+        files: vec![ModelFile {
+            path: FIXTURE_TOKENIZER.to_owned(),
+            size: bytes.len() as u64,
+            sha256: format!("{:x}", Sha256::digest(bytes)),
+            modified_ns: modified_ns(fs::metadata(&path).unwrap().modified()),
+        }],
+    };
+    fs::write(
+        version.join(VERIFIED_MARKER),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+}
+
+/// A configured model that the cache does not hold. The message names no local path.
+#[derive(Debug)]
+pub(crate) struct NotInstalled(pub(crate) ModelRef);
+
+impl std::fmt::Display for NotInstalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "model {} is not installed. Run cidx model fetch --name {} --version {}",
+            self.0, self.0.name, self.0.version
+        )
+    }
+}
+
+impl std::error::Error for NotInstalled {}
+
 /// The default cached model failed verification, so loading stops instead of falling back.
 #[derive(Debug)]
 pub(crate) struct CacheFailure {
+    model: ModelRef,
     path: PathBuf,
     cause: io::Error,
 }
@@ -305,8 +560,8 @@ impl CacheFailure {
     #[cfg(feature = "inference")]
     pub(crate) fn without_path(&self) -> String {
         format!(
-            "cached model {DEFAULT_NAME}/{DEFAULT_VERSION} failed verification: {}. Run cidx model status to find the version directory, remove it, and run cidx model fetch",
-            self.cause
+            "cached model {} failed verification: {}. Run cidx model status to find the version directory, remove it, and run cidx model fetch",
+            self.model, self.cause
         )
     }
 }
@@ -315,7 +570,8 @@ impl std::fmt::Display for CacheFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "cached model {DEFAULT_NAME}/{DEFAULT_VERSION} failed verification: {}. Remove {} and run cidx model fetch",
+            "cached model {} failed verification: {}. Remove {} and run cidx model fetch",
+            self.model,
             self.cause,
             self.path.display()
         )
@@ -330,7 +586,7 @@ impl std::error::Error for CacheFailure {
 
 /// An unusable data directory means there is no cache to trust, so discovery proceeds.
 fn locate_default() -> Option<(PathBuf, Dir)> {
-    match Cache::from_env().and_then(|cache| cache.open_default()) {
+    match Cache::from_env().and_then(|cache| cache.open_version(&ModelRef::full())) {
         Ok(found) => found,
         Err(err) => {
             eprintln!(
@@ -413,7 +669,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
         && id
             .bytes()
@@ -523,6 +779,7 @@ impl Manifest {
             return Err(invalid("model manifest has no files"));
         }
         check_paths(manifest.files.iter().map(|file| file.path.as_str()))?;
+        manifest.metadata.check()?;
         if let Some(file) = manifest.files.iter().find(|file| {
             file.sha256.len() != 64 || !file.sha256.bytes().all(|b| b.is_ascii_hexdigit())
         }) {
@@ -842,6 +1099,7 @@ mod tests {
 
     fn record(root: &Path, files: &[(&str, &[u8])]) -> Dir {
         let manifest = Manifest {
+            metadata: ModelMetadata::default(),
             files: files
                 .iter()
                 .map(|(path, bytes)| {
@@ -917,6 +1175,59 @@ mod tests {
             assert!(err.to_string().contains("letter case"), "{paths:?}: {err}");
         }
         Manifest::parse(&manifest(&["a/x", "a/y"]), MAX_MANIFEST_BYTES).unwrap();
+    }
+
+    #[test]
+    fn manifest_metadata_is_optional_validated_and_kept_in_the_marker() {
+        let file = r#"{"path":"a.bin","size":0,"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}"#;
+        let parse = |fields: &str| {
+            Manifest::parse(
+                format!(r#"{{{fields}"files":[{file}]}}"#).as_bytes(),
+                MAX_MANIFEST_BYTES,
+            )
+        };
+        assert_eq!(parse("").unwrap().metadata, ModelMetadata::default());
+        let fingerprint = "0123456789abcdef".repeat(4);
+        let light = parse(&format!(
+            r#""backend":"qqi","max_tokens":512,"query_compatible_with":[{{"model":"google/embeddinggemma-2@914f7f8","fingerprint":"{fingerprint}"}}],"published_by":"a later cidx","#
+        ))
+        .unwrap();
+        assert_eq!(
+            light.metadata,
+            ModelMetadata {
+                backend: Some(ModelBackend::Qqi),
+                max_tokens: Some(512),
+                query_compatible_with: vec![CompatibleModel {
+                    model: "google/embeddinggemma-2@914f7f8".into(),
+                    fingerprint: fingerprint.clone(),
+                }],
+            }
+        );
+        let marker = Manifest::parse(&serde_json::to_vec(&light).unwrap(), MAX_MARKER_BYTES);
+        assert_eq!(marker.unwrap().metadata, light.metadata);
+        let compatible = |model: &str, fingerprint: &str| {
+            format!(
+                r#""query_compatible_with":[{{"model":"{model}","fingerprint":"{fingerprint}"}}],"#
+            )
+        };
+        for invalid in [
+            r#""backend":"tpu","#.to_owned(),
+            r#""max_tokens":0,"#.to_owned(),
+            compatible("full", &fingerprint.to_ascii_uppercase()),
+            compatible("full", &fingerprint[1..]),
+            compatible("", &fingerprint),
+            compatible("full\n", &fingerprint),
+        ] {
+            assert!(parse(&invalid).is_err(), "{invalid}");
+        }
+        assert!("full".parse::<CompatibleModel>().is_err());
+        assert_eq!(
+            format!("google/embeddinggemma-2@914f7f8={fingerprint}")
+                .parse::<CompatibleModel>()
+                .unwrap()
+                .model,
+            "google/embeddinggemma-2@914f7f8"
+        );
     }
 
     #[test]
