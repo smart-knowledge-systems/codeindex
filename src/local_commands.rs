@@ -524,4 +524,38 @@ mod tests {
         }
         assert!(count > 0, "the guide must include CLI examples");
     }
+
+    #[cfg(feature = "inference")]
+    #[test]
+    fn agent_guide_names_registered_mcp_tools_and_parameters() {
+        let tools = crate::mcp::registered_tools();
+        let parameters: std::collections::BTreeSet<&str> = tools
+            .iter()
+            .filter_map(|tool| tool.input_schema.get("properties")?.as_object())
+            .flat_map(|properties| properties.keys().map(String::as_str))
+            .collect();
+        let (_, mcp_section) = AGENT_GUIDE
+            .split_once("\n## MCP\n")
+            .expect("the guide has an MCP section");
+        let identifier = regex::Regex::new("^[a-z][A-Za-z_]*$").unwrap();
+        let named: std::collections::BTreeSet<&str> = mcp_section
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|word| identifier.is_match(word))
+            .collect();
+        for word in &named {
+            assert!(
+                tools.iter().any(|tool| tool.name == *word) || parameters.contains(word),
+                "the guide's MCP section names {word:?}, which is neither a registered tool nor a parameter"
+            );
+        }
+        for tool in &tools {
+            assert!(
+                named.contains(tool.name.as_ref()),
+                "the guide's MCP section omits the {} tool",
+                tool.name
+            );
+        }
+    }
 }
