@@ -604,25 +604,40 @@ pub(crate) fn update(
     Ok(report)
 }
 
+/// Counts tokens with the synthetic tokenizer and gives every input the same vector.
+#[cfg(test)]
+pub(crate) struct FixtureModel(FullTokenizer);
+
+#[cfg(test)]
+impl FixtureModel {
+    pub(crate) fn word_level() -> Self {
+        Self(
+            FullTokenizer::from_file(Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/word-level-tokenizer.json"
+            )))
+            .unwrap(),
+        )
+    }
+}
+
+#[cfg(test)]
+impl DocumentModel for FixtureModel {
+    fn token_count(&self, input: Input<'_>) -> gemlet::Result<usize> {
+        self.0.token_count(input)
+    }
+
+    fn embed(&self, inputs: &[Input<'_>]) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
+        Ok(inputs.iter().map(|_| vec![1.0, 0.0]).collect())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::process::Command;
 
     use super::*;
     use crate::{health, storage::shared_checks};
-
-    /// Counts tokens with the synthetic tokenizer and gives every input the same vector.
-    struct FixtureModel(FullTokenizer);
-
-    impl DocumentModel for FixtureModel {
-        fn token_count(&self, input: Input<'_>) -> gemlet::Result<usize> {
-            self.0.token_count(input)
-        }
-
-        fn embed(&self, inputs: &[Input<'_>]) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
-            Ok(inputs.iter().map(|_| vec![1.0, 0.0]).collect())
-        }
-    }
 
     fn git(repository: &Path, args: &[&str]) -> String {
         let output = Command::new("git")
@@ -682,12 +697,7 @@ mod tests {
         git(&repository, &["commit", "-qm", "initial"]);
         let db = scratch.path().join("index.db");
         let location = Location::open(&repository, Some(&db), false).unwrap();
-        let tokenizer = FullTokenizer::from_file(Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/word-level-tokenizer.json"
-        )))
-        .unwrap();
-        let model = FixtureModel(tokenizer);
+        let model = FixtureModel::word_level();
         let identity = shared_checks::identity("one");
         persist_with(
             &location,
@@ -878,12 +888,7 @@ mod tests {
         git(&repository, &["commit", "-qm", "initial"]);
         let db = scratch.path().join("index.db");
         let location = Location::open(&repository, Some(&db), false).unwrap();
-        let tokenizer = FullTokenizer::from_file(Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/word-level-tokenizer.json"
-        )))
-        .unwrap();
-        let model = FixtureModel(tokenizer);
+        let model = FixtureModel::word_level();
         let identity = shared_checks::identity("one");
         persist_with(
             &location,
@@ -1010,12 +1015,7 @@ How to use it.
         git(&repository, &["commit", "-qm", "initial"]);
         let db = scratch.path().join("index.db");
         let location = Location::open(&repository, Some(&db), false).unwrap();
-        let tokenizer = FullTokenizer::from_file(Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/word-level-tokenizer.json"
-        )))
-        .unwrap();
-        let model = FixtureModel(tokenizer);
+        let model = FixtureModel::word_level();
         let identity = shared_checks::identity("one");
         persist_with(
             &location,

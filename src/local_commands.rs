@@ -461,7 +461,6 @@ impl Setup {
 
     #[cfg(feature = "inference")]
     fn apply(&self, location: &location::Location, plan: SetupPlan) -> Result<(), Box<dyn Error>> {
-        let model_dir = self.local.model_dir.as_deref();
         if plan.fetch_model {
             models::Cache::from_env()?.fetch(
                 models::DEFAULT_NAME,
@@ -480,22 +479,40 @@ impl Setup {
             (None, Some(snapshot)) => index_step(snapshot, &identity, self.replace_model)?,
             (None, None) => unreachable!("setup chooses Build when no snapshot exists"),
         };
-        location.root.ensure_current()?;
-        crate::initialize(location.target())?;
         let generation = plan
             .snapshot
             .as_ref()
             .map_or(0, |snapshot| snapshot.generation);
-        write_text(&write_index(
+        self.index_and_install_hook(
             location,
             step,
             generation,
             plan.max_tokens,
             &model,
             &identity,
+        )
+    }
+
+    /// Initializes and writes the index, then installs the hook, so a failed write leaves no
+    /// hook that would update an index that does not exist.
+    #[cfg(feature = "inference")]
+    fn index_and_install_hook(
+        &self,
+        location: &location::Location,
+        step: IndexStep,
+        generation: i64,
+        max_tokens: usize,
+        model: &impl index_input::DocumentModel,
+        identity: &storage::IndexIdentity,
+    ) -> Result<(), Box<dyn Error>> {
+        location.root.ensure_current()?;
+        crate::initialize(location.target())?;
+        write_text(&write_index(
+            location, step, generation, max_tokens, model, identity,
         )?)?;
         if self.install_hook {
-            let (paths, spec) = crate::prepare_hook(location, &self.local.store, model_dir)?;
+            let (paths, spec) =
+                crate::prepare_hook(location, &self.local.store, self.local.model_dir.as_deref())?;
             crate::hooks::install(&paths, &spec, false)?;
             write_text("Post-commit hook is ready.\n")?;
         }
@@ -636,6 +653,80 @@ mod tests {
             assert!(refusal.contains("needs a rebuild"), "{refusal}");
             assert!(refusal.contains("Pass --replace-model"), "{refusal}");
         }
+    }
+
+    #[cfg(feature = "inference")]
+    fn git(repository: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .arg("-C")
+            .arg(repository)
+            .args([
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(feature = "inference")]
+    #[test]
+    fn setup_installs_the_hook_only_after_indexing() {
+        use clap::Parser;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let repository = scratch.path().join("repo");
+        std::fs::create_dir(&repository).unwrap();
+        git(&repository, &["init", "-q", "--template="]);
+        std::fs::create_dir(repository.join(".git/hooks")).unwrap();
+        std::fs::write(repository.join("a.rs"), "fn a() {}\n").unwrap();
+        git(&repository, &["add", "."]);
+        git(&repository, &["commit", "-qm", "initial"]);
+        let db = scratch.path().join("index.db");
+        let cli = crate::Cli::parse_from([
+            "cidx".as_ref(),
+            "setup".as_ref(),
+            repository.as_os_str(),
+            "--db".as_ref(),
+            db.as_os_str(),
+            "--install-hook".as_ref(),
+        ]);
+        let Some(crate::Command::Setup(setup)) = cli.command else {
+            panic!("expected setup");
+        };
+        let location = setup.local.store.locate(&setup.local.path).unwrap();
+        let hook = repository.join(".git/hooks/post-commit");
+        let model = index_input::FixtureModel::word_level();
+        let identity = storage::shared_checks::identity("one");
+        let snapshot = || {
+            storage::read_state(location.target(), &location.key)
+                .unwrap()
+                .and_then(|state| state.snapshot)
+        };
+
+        setup
+            .index_and_install_hook(&location, IndexStep::Build, 1, 64, &model, &identity)
+            .unwrap_err();
+        assert!(snapshot().is_none());
+        assert!(!hook.exists(), "a failed write must not install the hook");
+
+        setup
+            .index_and_install_hook(&location, IndexStep::Build, 0, 64, &model, &identity)
+            .unwrap();
+        assert!(snapshot().is_some());
+        assert!(hook.exists());
     }
 
     #[cfg(feature = "inference")]

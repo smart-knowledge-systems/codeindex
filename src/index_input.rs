@@ -1,5 +1,7 @@
 #[cfg(feature = "inference")]
 mod inference;
+#[cfg(all(feature = "inference", test))]
+pub(crate) use inference::FixtureModel;
 #[cfg(feature = "inference")]
 pub(crate) use inference::{DocumentModel, check_update, persist, persist_with, update};
 
