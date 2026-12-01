@@ -383,22 +383,36 @@ mod tests {
 
     #[test]
     fn agent_guide_names_valid_commands() {
-        let cli = crate::Cli::command();
+        let words = regex::Regex::new(r#""([^"]*)"|'([^']*)'|([^\s"']+)"#).unwrap();
         let mut count = 0;
         for example in AGENT_GUIDE.split('`').skip(1).step_by(2) {
-            let Some(invocation) = example.strip_prefix("cidx ") else {
+            if !example.starts_with("cidx ") {
                 continue;
-            };
-            let name = invocation.split_whitespace().next().unwrap();
+            }
+            let mut end = 0;
+            let args: Vec<_> = words
+                .captures_iter(example)
+                .map(|capture| {
+                    let span = capture.get(0).unwrap();
+                    assert!(example[end..span.start()].trim().is_empty(), "{example}");
+                    end = span.end();
+                    let word = (1..=3).find_map(|i| capture.get(i)).unwrap().as_str();
+                    if word.starts_with('<') && word.ends_with('>') {
+                        "sample"
+                    } else {
+                        word
+                    }
+                })
+                .collect();
+            assert!(example[end..].trim().is_empty(), "{example}");
             if !cfg!(feature = "inference")
-                && matches!(name, "search" | "mcp" | "serve" | "mcp-config")
+                && matches!(args[1], "search" | "mcp" | "serve" | "mcp-config")
             {
                 continue;
             }
-            assert!(
-                cli.find_subcommand(name).is_some(),
-                "unknown command {name}"
-            );
+            crate::Cli::command()
+                .try_get_matches_from(args)
+                .unwrap_or_else(|error| panic!("invalid guide example {example:?}: {error}"));
             count += 1;
         }
         assert!(count > 0, "the guide must include CLI examples");
