@@ -286,7 +286,7 @@ impl Setup {
                 return Ok(());
             }
             if !self.yes {
-                confirm()?;
+                confirm_on_terminal()?;
             }
             self.apply(&location, &plan)
         }
@@ -440,20 +440,22 @@ impl Setup {
 }
 
 #[cfg(feature = "inference")]
-fn confirm() -> io::Result<()> {
+fn confirm_on_terminal() -> io::Result<()> {
     let stdin = io::stdin();
     if !stdin.is_terminal() {
         return Err(io::Error::other(
             "setup requires a terminal for confirmation. Pass --yes to continue",
         ));
     }
-    {
-        let mut stderr = io::stderr().lock();
-        write!(stderr, "Continue with setup? [y/N] ")?;
-        stderr.flush()?;
-    }
+    confirm(&mut stdin.lock(), &mut io::stderr().lock())
+}
+
+#[cfg(feature = "inference")]
+fn confirm(input: &mut impl io::BufRead, prompt: &mut impl Write) -> io::Result<()> {
+    write!(prompt, "Continue with setup? [y/N] ")?;
+    prompt.flush()?;
     let mut answer = String::new();
-    stdin.read_line(&mut answer)?;
+    input.read_line(&mut answer)?;
     match answer.trim().to_ascii_lowercase().as_str() {
         "y" | "yes" => Ok(()),
         _ => Err(io::Error::other("setup cancelled")),
@@ -486,6 +488,28 @@ mod tests {
         crate::Cli::command()
             .try_get_matches_from(std::iter::once("cidx").chain(args.iter().map(String::as_str)))
             .unwrap();
+    }
+
+    #[cfg(feature = "inference")]
+    #[test]
+    fn confirm_accepts_only_yes() {
+        for (answer, accepted) in [
+            ("y\n", true),
+            (" YES \r\n", true),
+            ("yes", true),
+            ("n\n", false),
+            ("yep\n", false),
+            ("\n", false),
+            ("", false),
+        ] {
+            let mut prompt = Vec::new();
+            let result = confirm(&mut answer.as_bytes(), &mut prompt);
+            assert_eq!(result.is_ok(), accepted, "{answer:?}");
+            if let Err(error) = result {
+                assert_eq!(error.to_string(), "setup cancelled");
+            }
+            assert_eq!(prompt, b"Continue with setup? [y/N] ");
+        }
     }
 
     #[test]
