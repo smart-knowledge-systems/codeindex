@@ -124,7 +124,7 @@ impl Drop for McpChild {
     }
 }
 
-fn mcp_search(root: &Path, db: &Path) -> Value {
+fn mcp_search(root: &Path, db: &Path) -> (Value, Value) {
     let mut child = McpChild(
         command(&["mcp"], root, db)
             .stdin(Stdio::piped())
@@ -180,12 +180,29 @@ fn mcp_search(root: &Path, db: &Path) -> Value {
         })
     )
     .unwrap();
-    let result = receive(2);
-    assert_eq!(result["isError"], false, "{result}");
+    let single = receive(2);
+    assert_eq!(single["isError"], false, "{single}");
+    writeln!(
+        input,
+        "{}",
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "batchSearch", "arguments": {
+                "queries": ["needle", "needle"], "scope": ["second", "first"], "limit": 2,
+                "include_summary": true, "explain": true
+            }}
+        })
+    )
+    .unwrap();
+    let batch = receive(3);
+    assert_eq!(batch["isError"], false, "{batch}");
     drop(child.0.stdin.take());
     assert!(child.0.wait().unwrap().success());
     reader.join().unwrap();
-    result["structuredContent"].clone()
+    (
+        single["structuredContent"].clone(),
+        batch["structuredContent"].clone(),
+    )
 }
 
 #[test]
@@ -220,7 +237,11 @@ fn scoped_search() {
     seed(
         target,
         &second,
-        &[("src/second.rs", "fn needle() {}", [1.0, 0.0])],
+        &[(
+            "src/second.rs",
+            "fn needle() {} // one two three four five six seven eight nine ten",
+            [1.0, 0.0],
+        )],
     );
     let search = |scope: &str| {
         command(
@@ -254,7 +275,7 @@ fn scoped_search() {
         assert_eq!(hit["repo"], root);
         assert_eq!(hit["path"], path);
         assert_eq!(hit["in_project"], in_project);
-        assert!(hit["explain"]["keyword"].as_f64().unwrap() > 0.0, "{hit}");
+        assert_eq!(hit["explain"]["keyword"], 1.0, "{hit}");
     }
     assert!(
         hits[0]["score"].as_f64().unwrap() > hits[1]["score"].as_f64().unwrap(),
@@ -273,31 +294,39 @@ fn scoped_search() {
         named["summaries"],
         json!({"second:src": summaries["second:src"]})
     );
-    assert_eq!(mcp_search(&project, &db), all);
+    let (mcp_single, mcp_batch) = mcp_search(&project, &db);
+    assert_eq!(mcp_single, all);
 
-    let batch = report(
-        command(
-            &[
-                "batch-search",
-                "needle",
-                "needle",
-                "--scope",
-                "second",
-                "--json",
-                "--top-n",
-                "2",
-                "--include-summary",
-                "--explain",
-            ],
-            &project,
-            &db,
+    let batch = |scope: &str| {
+        report(
+            command(
+                &[
+                    "batch-search",
+                    "needle",
+                    "needle",
+                    "--scope",
+                    scope,
+                    "--json",
+                    "--top-n",
+                    "2",
+                    "--include-summary",
+                    "--explain",
+                ],
+                &project,
+                &db,
+            )
+            .output()
+            .unwrap(),
         )
-        .output()
-        .unwrap(),
-    );
+    };
     let mut expected = named.clone();
     expected["query"] = json!("needle");
-    assert_eq!(batch["results"], json!([expected, expected]));
+    assert_eq!(batch("second")["results"], json!([expected, expected]));
+    let mut expected = all;
+    expected["query"] = json!("needle");
+    let across_roots = batch("all");
+    assert_eq!(across_roots["results"], json!([expected, expected]));
+    assert_eq!(mcp_batch, across_roots);
 
     let sqlite = rusqlite::Connection::open(&db).unwrap();
     sqlite
