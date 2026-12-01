@@ -157,7 +157,7 @@ impl Config {
                     if env::var_os("CIDX_DATA_DIR").is_some() {
                         "CIDX_DATA_DIR"
                     } else {
-                        "default"
+                        "cache default"
                     },
                 ),
                 None => Setting::new(None, "Ollama or Hugging Face discovery"),
@@ -215,7 +215,12 @@ impl ConfigReport {
             .expect("ConfigReport serializes as an object")
         {
             if let Some(source) = field.get("source").and_then(serde_json::Value::as_str) {
-                writeln!(output, "{name} = {} ({source})", field["value"])?;
+                let value = &field["value"];
+                if let Some(text) = value.as_str() {
+                    writeln!(output, "{name} = {text} ({source})")?;
+                } else {
+                    writeln!(output, "{name} = {value} ({source})")?;
+                }
             } else {
                 writeln!(output, "{name} = {field}")?;
             }

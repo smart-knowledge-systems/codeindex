@@ -184,29 +184,38 @@ fn config_reports_sources_and_reads_schema_without_creating_an_index() {
 #[test]
 fn config_keeps_credentials_out_of_json_and_text() {
     let scratch = TempDir::new().unwrap();
-    let url = "postgres://fixture-user:fixture-password@example.invalid/db";
-    for flags in [
-        &["config", "--postgres", "--json"][..],
-        &["config", "--postgres"],
+    for url in [
+        "postgres://fixture-user:fixture-password@example.invalid/db",
+        "host=example.invalid dbname=db password=fixture-password",
+        "postgres://example.invalid/db?password=fixture-password",
+        "postgres://fixture-user:fixture%2Dpassword@example.invalid/db",
     ] {
-        let output = cidx(scratch.path(), flags)
-            .env("CIDX_DATABASE_URL", url)
-            .env(
-                "CIDX_MODEL_BASE_URL",
-                "https://fixture-user:fixture-password@example.invalid",
-            )
-            .output()
-            .unwrap();
-        let shown = stdout(&output);
-        assert!(shown.contains("CIDX_DATABASE_URL"));
-        assert!(!shown.contains("fixture-user"));
-        assert!(!shown.contains("fixture-password"));
-        assert!(output.stderr.is_empty());
-        if flags.contains(&"--json") {
-            let report = json(&output);
-            assert_eq!(report["database_url_present"]["value"], true);
-            assert_eq!(report["database_backend"]["value"], "postgres");
-            assert_eq!(report["database_backend"]["source"], "--postgres");
+        for flags in [
+            &["config", "--postgres", "--json"][..],
+            &["config", "--postgres"],
+        ] {
+            let output = cidx(scratch.path(), flags)
+                .env("CIDX_DATABASE_URL", url)
+                .env(
+                    "CIDX_MODEL_BASE_URL",
+                    "https://fixture-user:fixture-password@example.invalid",
+                )
+                .output()
+                .unwrap();
+            let shown = stdout(&output);
+            assert!(shown.contains("CIDX_DATABASE_URL"));
+            assert!(!shown.contains("fixture-user"));
+            assert!(!shown.contains("fixture-password"));
+            assert!(!shown.contains("fixture%2Dpassword"));
+            assert!(output.stderr.is_empty());
+            if flags.contains(&"--json") {
+                let report = json(&output);
+                assert_eq!(report["database_url_present"]["value"], true);
+                assert_eq!(report["database_backend"]["value"], "postgres");
+                assert_eq!(report["database_backend"]["source"], "--postgres");
+            } else {
+                assert!(shown.contains("database_backend = postgres (--postgres)"));
+            }
         }
     }
 }
