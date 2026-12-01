@@ -50,6 +50,18 @@ pub(crate) fn require_token_budget(stored: usize, requested: Option<usize>) -> i
     }
 }
 
+/// Refuses a recorded budget that exceeds what the index model embeds. Only a rebuild can
+/// change a snapshot's budget.
+#[cfg(feature = "inference")]
+pub(crate) fn require_within_limit(budget: usize, limit: usize) -> io::Result<usize> {
+    if budget <= limit {
+        return Ok(budget);
+    }
+    Err(io::Error::other(format!(
+        "the index was chunked with {budget} tokens per chunk, more than the index model's limit of {limit} tokens. Run cidx index to rebuild it within the limit"
+    )))
+}
+
 pub(super) fn preview<'a>(
     root: &Path,
     tokenizer: &'a FullTokenizer,

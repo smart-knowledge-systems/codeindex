@@ -360,7 +360,8 @@ fn chunk_budget(
         (
             IndexStep::Update | IndexStep::Rebuild(storage::ModelPolicy::RequireMatch),
             Some(stored),
-        ) => index_input::require_token_budget(stored, requested),
+        ) => index_input::require_token_budget(stored, requested)
+            .and_then(|budget| index_input::require_within_limit(budget, limit)),
         _ => index_input::index_budget(requested, limit),
     }
 }
@@ -762,6 +763,8 @@ mod tests {
         assert_eq!(chunk_budget(Build, None, None, 512).unwrap(), 512);
         for step in [Update, Rebuild(RequireMatch)] {
             assert_eq!(chunk_budget(step, Some(512), None, 2048).unwrap(), 512);
+            let refusal = chunk_budget(step, Some(2048), None, 512).unwrap_err();
+            assert!(refusal.to_string().contains("Run cidx index"), "{refusal}");
             let refusal = chunk_budget(step, Some(512), Some(256), 2048).unwrap_err();
             assert!(refusal.to_string().contains("differs"), "{refusal}");
         }

@@ -496,7 +496,10 @@ pub(crate) fn update(
         return Err(SearchFailure::ReindexRequired.into());
     }
     let stored_coverage = state.coverage.ok_or(SearchFailure::CoverageRequired)?;
-    let max_tokens = update_budget(&stored_coverage, request.max_tokens)?;
+    let max_tokens = super::require_within_limit(
+        update_budget(&stored_coverage, request.max_tokens)?,
+        model.max_tokens(),
+    )?;
     let Requested {
         mut candidates,
         commit_too_large,
@@ -1333,6 +1336,61 @@ fn gamma() {}
         );
         assert_eq!(status.revision_matches_head, Some(true));
         assert!(check(&location, Some(0)).passed);
+    }
+
+    /// The fixture model with a smaller token limit.
+    struct Limited<'a>(&'a FixtureModel, usize);
+
+    impl DocumentModel for Limited<'_> {
+        fn token_count(&self, input: Input<'_>) -> gemlet::Result<usize> {
+            self.0.token_count(input)
+        }
+
+        fn max_tokens(&self) -> usize {
+            self.1
+        }
+
+        fn embed(&self, inputs: &[Input<'_>]) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
+            self.0.embed(inputs)
+        }
+    }
+
+    #[test]
+    fn update_refuses_a_recorded_budget_above_the_model_limit() {
+        let indexed = indexed();
+        let generation = || {
+            storage::read_state(indexed.location.target(), &indexed.location.key)
+                .unwrap()
+                .and_then(|state| state.snapshot)
+                .unwrap()
+                .generation
+        };
+        let before = generation();
+        std::fs::write(indexed.repository.join("a.rs"), "fn changed() {}\n").unwrap();
+        let Err(refused) = update(
+            &indexed.location,
+            &Limited(&indexed.model, 32),
+            &indexed.identity,
+            &UpdateRequest::default(),
+            2_000,
+        ) else {
+            panic!("an update above the model limit must fail");
+        };
+        assert!(
+            refused
+                .to_string()
+                .contains("more than the index model's limit of 32 tokens"),
+            "{refused}"
+        );
+        assert_eq!(generation(), before);
+        update(
+            &indexed.location,
+            &Limited(&indexed.model, 64),
+            &indexed.identity,
+            &UpdateRequest::default(),
+            2_000,
+        )
+        .unwrap();
     }
 
     #[test]
