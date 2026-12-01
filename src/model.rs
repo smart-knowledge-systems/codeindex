@@ -115,8 +115,9 @@ fn worker_count() -> usize {
 }
 
 /// Runs `run` on every item across up to `workers` threads, each taking the next unclaimed item,
-/// and returns the results in item order. A panic in `run` counts as that item's failure. After a
-/// failure no new item starts, and the first failure in item order is returned.
+/// and returns the results in item order. One item or one worker runs on the calling thread. A
+/// panic in `run` counts as that item's failure. After a failure no new item starts, and the
+/// first failure in item order is returned.
 fn in_parallel<T: Sync, R: Send, E: Send + From<String>>(
     items: &[T],
     workers: usize,
@@ -137,19 +138,20 @@ fn in_parallel<T: Sync, R: Send, E: Send + From<String>>(
         }
         done
     };
-    let mut done: Vec<(usize, Result<R, E>)> = thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers.min(items.len()))
-            .map(|_| scope.spawn(work))
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|handle| {
-                handle.join().unwrap_or_else(|payload| {
-                    vec![(items.len(), Err(worker_panic(payload.as_ref())))]
+    let mut done: Vec<(usize, Result<R, E>)> = match workers.min(items.len()) {
+        0 | 1 => work(),
+        workers => thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers).map(|_| scope.spawn(work)).collect();
+            handles
+                .into_iter()
+                .flat_map(|handle| {
+                    handle.join().unwrap_or_else(|payload| {
+                        vec![(items.len(), Err(worker_panic(payload.as_ref())))]
+                    })
                 })
-            })
-            .collect()
-    });
+                .collect()
+        }),
+    };
     // Items are claimed in order and every claimed item finishes, so the results before the
     // first failure form an unbroken prefix.
     done.sort_unstable_by_key(|(index, _)| *index);
@@ -391,6 +393,17 @@ mod tests {
             in_parallel(none, 8, |texts| embed_texts(texts)),
             Ok(Vec::new())
         );
+    }
+
+    #[test]
+    fn one_batch_or_one_worker_runs_on_the_calling_thread() {
+        let caller = thread::current().id();
+        let on_caller = |texts: &Vec<String>| {
+            assert_eq!(thread::current().id(), caller);
+            embed_texts(texts)
+        };
+        assert!(in_parallel(&batches(&[4]), 8, on_caller).is_ok());
+        assert!(in_parallel(&batches(&[4, 4, 4]), 1, on_caller).is_ok());
     }
 
     #[test]
