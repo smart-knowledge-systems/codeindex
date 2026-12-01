@@ -298,8 +298,9 @@ pub(crate) struct Setup {
     /// Install a post-commit update hook after indexing.
     #[arg(long)]
     install_hook: bool,
-    /// Token budget per chunk. Reuse the recorded budget, or default to the index model's limit
-    /// for a new index or a rebuild with --replace-model.
+    /// Token budget per chunk, from 1 to 2048 and at most the index model's limit. Reuse the
+    /// recorded budget, or default to that limit for a new index or a rebuild with
+    /// --replace-model.
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=FullTokenizer::MAX_TOKENS as i64))]
     max_tokens: Option<u16>,
     /// Rebuild a snapshot that a different model wrote, replacing its stored model identity.

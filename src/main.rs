@@ -116,7 +116,8 @@ enum Command {
         model_dir: Option<PathBuf>,
         #[command(flatten)]
         models: ModelFlags,
-        /// Token budget per chunk. Defaults to, and must equal, the value the index recorded.
+        /// Token budget per chunk, from 1 to 2048. Defaults to, and must equal, the value the
+        /// index recorded.
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..=FullTokenizer::MAX_TOKENS as i64))]
         max_tokens: Option<u16>,
     },
@@ -949,7 +950,8 @@ struct TokenizerOptions {
     /// Choose the tokenizer's model directory instead of discovering one.
     #[arg(long)]
     model_dir: Option<PathBuf>,
-    /// Token budget per chunk, including the document prompt. Defaults to the model's limit.
+    /// Token budget per chunk, including the document prompt, from 1 to 2048. Defaults to the
+    /// index model's limit, and indexing refuses a budget above it.
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=FullTokenizer::MAX_TOKENS as i64))]
     max_tokens: Option<u16>,
 }
