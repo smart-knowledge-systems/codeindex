@@ -274,10 +274,16 @@ fn every_write_refuses_a_different_index_model_before_writing() {
     let setup = failed(&fixture.cidx("setup", &["--yes", "--index-model", OTHER]));
     assert!(setup.contains("Pass --replace-model"), "{setup}");
 
-    succeeded(&fixture.cidx("install-hook", &["--index-model", OTHER]));
-    let hook = std::fs::read_to_string(fixture.repository.join(".git/hooks/post-commit")).unwrap();
+    let hook = failed(&fixture.cidx("install-hook", &["--index-model", OTHER]));
+    assert!(hook.contains(mismatch), "{hook}");
+    let missing = failed(&fixture.cidx("install-hook", &["--index-model", "test-missing/1"]));
+    assert!(missing.contains("is not installed"), "{missing}");
+    let hook_path = fixture.repository.join(".git/hooks/post-commit");
+    assert!(!hook_path.exists());
+    succeeded(&fixture.cidx("install-hook", &["--index-model", FULL]));
+    let hook = std::fs::read_to_string(hook_path).unwrap();
     assert!(
-        hook.contains(&format!("'--index-model' '{OTHER}'")),
+        hook.contains(&format!("'--index-model' '{FULL}'")),
         "{hook}"
     );
     let committed = failed(&fixture.cidx("update", &["--commit", "HEAD", "--index-model", OTHER]));

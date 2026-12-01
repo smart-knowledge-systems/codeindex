@@ -136,7 +136,7 @@ pub(crate) enum Origin {
 
 impl Origin {
     /// Whether a flag or variable chose the value itself.
-    fn is_explicit(self) -> bool {
+    pub(crate) fn is_explicit(self) -> bool {
         matches!(self, Self::Flag(_) | Self::Env(_))
     }
 }

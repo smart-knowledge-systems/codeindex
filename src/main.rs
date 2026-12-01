@@ -1240,6 +1240,8 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
         } => {
             let models = ModelSettings::resolve(&models, model_dir.as_deref())?;
             let location = store.locate(&path)?;
+            #[cfg(feature = "inference")]
+            require_hook_model(&location, &models, model_dir.as_deref())?;
             install_hook(&location, &store, model_dir.as_deref(), &models, force)
         }
         Command::UninstallHook { path } => {
@@ -1645,6 +1647,24 @@ fn install_hook(
 ) -> Result<(), Box<dyn Error>> {
     let (paths, spec) = prepare_hook(location, store, model_dir, models)?;
     write_report(&hooks::install(&paths, &spec, force)?)
+}
+
+/// Loads an index model the hook will pin and requires it to match any stored snapshot, so the
+/// hook's background updates do not fail on every commit.
+#[cfg(feature = "inference")]
+fn require_hook_model(
+    location: &location::Location,
+    models: &ModelSettings,
+    model_dir: Option<&Path>,
+) -> Result<(), Box<dyn Error>> {
+    if !models.index_model.source.is_explicit() {
+        return Ok(());
+    }
+    let (_, identity) = model::load_index(models, model_dir)?;
+    match storage::read_state(location.target(), &location.key)?.and_then(|state| state.snapshot) {
+        Some(snapshot) => identity.require_stored(&snapshot.identity),
+        None => Ok(()),
+    }
 }
 
 fn prepare_hook(
