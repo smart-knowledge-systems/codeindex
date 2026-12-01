@@ -400,6 +400,7 @@ impl CachedModel {
 
     /// Finds a configured model. The default model warns and finds none on an unusable cache,
     /// so discovery can still supply it; any other model fails, since only the cache has it.
+    #[cfg(feature = "inference")]
     pub(crate) fn locate(model: &ModelRef) -> io::Result<Option<Self>> {
         if model.is_default() {
             Ok(Self::find())
