@@ -473,6 +473,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
+name = "climate-embed-engine"
+version = "0.1.0"
+source = "git+ssh://git@git.fugl.dev/sks/gemlet?rev=544d41e3d99ceb599431ee2fb9207c2e28584c29#544d41e3d99ceb599431ee2fb9207c2e28584c29"
+
+[[package]]
 name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1019,6 +1024,7 @@ source = "git+ssh://git@git.fugl.dev/sks/gemlet?rev=544d41e3d99ceb599431ee2fb920
 dependencies = [
  "candle-core",
  "candle-nn",
+ "climate-embed-engine",
  "serde",
  "serde_json",
  "sha2 0.10.9",
