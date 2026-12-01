@@ -342,7 +342,29 @@ fn cross_repository_references_use_registered_declarations_and_preserve_provenan
             [local],
         )
         .unwrap();
+    connection
+        .execute(
+            "UPDATE edges SET to_path = NULL, resolution = 'unresolved', candidates = 0
+             WHERE root = ?1 AND from_path = 'src/cli.rs' AND target = 'save'",
+            [local],
+        )
+        .unwrap();
     assert_eq!(json(&cidx(&["cross-repo", "--db", db]))["total"], 0);
+    let unresolved = json(&cidx(&["xref", "save", "--db", db, "--format", "json"]));
+    assert!(
+        !unresolved["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| hit["provenance"] == "cross_repo")
+    );
+    connection
+        .execute(
+            "UPDATE edges SET to_path = 'src/store.rs', resolution = 'name', candidates = 1
+             WHERE root = ?1 AND from_path = 'src/cli.rs' AND target = 'save'",
+            [local],
+        )
+        .unwrap();
     let xref = json(&cidx(&["xref", "save", "--db", db, "--format", "json"]));
     assert!(
         xref["matches"]
