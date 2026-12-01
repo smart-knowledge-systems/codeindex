@@ -85,22 +85,40 @@ cargo run --locked -- eval --dataset eval/codeindex-0732641.json --results "$SCR
 
 ## Produce Gortex results
 
-These steps have not been run. Set `GORTEX_SRC` to a Gortex checkout. Its `gortex eval recall` command scores symbol IDs against its own fixture format and reports only aggregates, so drive its search tool once per query instead and record the file of each result in rank order.
+These steps were checked against Gortex v0.64.11 (commit `5b9017a8e`). Set `GORTEX_SRC` to a Gortex checkout. Its `gortex eval recall` command scores symbol IDs against its own fixture format and reports only aggregates, so drive its search tool once per query instead and record the file of each result in rank order.
 
-Build Gortex, then track and index only the scratch corpus:
+Gortex keeps its config, store, models and daemon socket under `$HOME/.gortex`. Run every Gortex command with `HOME` and `TMPDIR` pointed at scratch directories so the run leaves your own Gortex state alone. The default embedder is a baked GloVe table. To compare against cidx's vector search, select the `local` provider (Hugot MiniLM-L6-v2, 384 dimensions) in the scratch global config. Create the models directory first: Gortex downloads the model into it but does not create it, and without it the daemon logs `degraded to static fallback` and runs on GloVe.
+
+```sh
+export GHOME="$SCRATCH/gortex-home" GTMP="$SCRATCH/gortex-tmp/"
+mkdir -p "$GHOME/.gortex/models" "$GTMP"
+printf 'embedding:\n  enabled: true\n  provider: local\n' > "$GHOME/.gortex/config.yaml"
+gortex() { env HOME="$GHOME" TMPDIR="$GTMP" "$SCRATCH/gortex" "$@"; }
+```
+
+Build Gortex, then start the daemon and track only the scratch corpus. `daemon start` runs in the foreground until `daemon stop`, so run it in the background and keep its process ID to stop it if `daemon stop` fails:
 
 ```sh
 (cd "$GORTEX_SRC" && go build -o "$SCRATCH/gortex" ./cmd/gortex)
-"$SCRATCH/gortex" daemon start
-"$SCRATCH/gortex" track "$SCRATCH/corpus"
-"$SCRATCH/gortex" status
+gortex daemon start > "$SCRATCH/gortex-daemon.log" 2>&1 &
+gortex track "$SCRATCH/corpus"
+gortex daemon status
 ```
 
-Confirm the search operation and result schema before scripting, then call search for one query:
+Check that the daemon log reports `embeddings enabled` with `local (hugot)` and `dim: 384`, and wait until `daemon status` reports the state `ready`. The first warmup embeds every symbol with the pure-Go backend and can take tens of minutes. Later restarts reload the stored vectors without embedding again.
+
+`gortex call` resolves the repository from the working directory, so run it from inside the corpus. The `symbols` operation searches only code unless `options.corpus` is `all`, and the dataset labels Markdown files, so pass `all`. It returns 20 results unless `options.limit` raises it, and several results can come from one file. Confirm the search operation and result schema before scripting, then call search for one query:
 
 ```sh
-"$SCRATCH/gortex" call capabilities --arg domain=search --arg detail=schema
-"$SCRATCH/gortex" call search --format json --arg operation=symbols --arg 'query=configuration loading'
+cd "$SCRATCH/corpus"
+gortex call capabilities --arg domain=search --arg detail=schema
+gortex call search --format json --arg operation=symbols --arg 'query=configuration loading' \
+  --arg 'options={"corpus":"all","limit":50}'
+gortex call search --format json --arg operation=files --arg 'options={"glob":"**","limit":5000}'
 ```
 
-For each dataset query, time the call, map each result to its corpus-relative file path in rank order, and append `{"id", "ranked_paths", "latency_ms"}` to the results file. Record the corpus file inventory Gortex indexed as `indexed_files`. Keep the dataset order so the first call is the cold query, and restart the daemon before the run if the cold time matters. Enable an embedder for semantic ranking when comparing against cidx's vector search, and record which one in the run notes. Stop the daemon with `"$SCRATCH/gortex" daemon stop` and remove the tracked repository with `"$SCRATCH/gortex" untrack "$SCRATCH/corpus"` when done.
+Each search result carries `absolute_file_path`. For each dataset query, time the call, map each result's path to the corpus-relative path in rank order, and append `{"id", "ranked_paths", "latency_ms"}` to the results file. A timed `gortex call` includes starting the CLI process, so time a trivial call such as the `files` operation above and record that overhead beside the latencies. Record the `path` of each entry the `files` operation returns as `indexed_files`, and check that its `truncated` field is false. Keep the dataset order so the first call is the cold query, and restart the daemon before the run if the cold time matters. Record the embedder in the run notes.
+
+Gortex never indexes agent-configuration folders such as `.claude/`, so `.claude/skills/codeindex/SKILL.md`, which `prose-skill-definition` labels, is missing from its inventory. Scoring therefore reports partial coverage and needs `--allow-partial`. Report the scores as covering 61 of the 62 labeled files.
+
+Stop the daemon with `gortex daemon stop` and remove the tracked repository with `gortex untrack "$SCRATCH/corpus"` when done, then delete the scratch home and temporary directories.
