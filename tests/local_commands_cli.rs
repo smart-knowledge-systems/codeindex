@@ -5,12 +5,21 @@ use std::{env, fs};
 use serde_json::Value;
 use tempfile::TempDir;
 
+/// Runs cidx with model discovery confined to empty directories under `scratch`, so a model in
+/// the developer's caches cannot change the result.
 fn cidx(scratch: &Path, args: &[&str]) -> Command {
     let mut command = isolated_command(env!("CARGO_BIN_EXE_cidx"), scratch);
+    let discovery = scratch.join(".discovery");
     command
         .env_remove("CIDX_DATABASE_URL")
         .env_remove("CIDX_MODEL_BASE_URL")
         .env("CIDX_DATA_DIR", scratch.join("data"))
+        .env("HOME", discovery.join("home"))
+        .env("OLLAMA_MODELS", discovery.join("ollama"))
+        .env("HF_HOME", discovery.join("hf-home"))
+        .env("HF_HUB_CACHE", discovery.join("hf-hub"))
+        .env("HUGGINGFACE_HUB_CACHE", discovery.join("hf-hub"))
+        .env("XDG_CACHE_HOME", discovery.join("cache"))
         .stdin(Stdio::null())
         .args(args);
     command
@@ -267,7 +276,7 @@ fn init_repository(root: &Path) {
 #[cfg(feature = "inference")]
 fn setup(root: &Path, flags: &[&str]) -> Command {
     let mut command = cidx(root, &["setup"]);
-    command.env_remove("HOME").args(flags);
+    command.args(flags);
     command
 }
 
