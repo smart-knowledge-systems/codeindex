@@ -196,22 +196,24 @@ fn ollama_store() -> io::Result<PathBuf> {
 
 fn plan_ollama(store: &Path, model: &str, tag: &str) -> io::Result<Plan> {
     let root = Dir::open_ambient_dir(store, ambient_authority())?;
+    let not_found = |err: io::Error| {
+        io::Error::new(
+            err.kind(),
+            format!(
+                "Ollama model {model}:{tag} not found in {}: {err}",
+                store.display()
+            ),
+        )
+    };
     let manifest_dir = OLLAMA_REGISTRY
         .iter()
         .copied()
         .chain([model])
         .try_fold(root.try_clone()?, |dir, name| dir.open_dir_nofollow(name))
-        .map_err(|err| {
-            io::Error::new(
-                err.kind(),
-                format!(
-                    "Ollama model {model}:{tag} not found in {}: {err}",
-                    store.display()
-                ),
-            )
-        })?;
+        .map_err(not_found)?;
     let mut bytes = Vec::new();
-    open_regular(&manifest_dir, Path::new(tag))?
+    open_regular(&manifest_dir, Path::new(tag))
+        .map_err(not_found)?
         .take(MAX_MANIFEST_BYTES + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_MANIFEST_BYTES {
@@ -709,6 +711,54 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("Ollama digest"), "{err}");
         assert!(entries(&out.join("model")).is_empty());
+    }
+
+    #[test]
+    fn ollama_store_failures_are_refused() {
+        let scratch = tempfile::tempdir().unwrap();
+        let store = scratch.path().join("store");
+        ollama_store(&store, &[(OLLAMA_LICENSE_MEDIA_TYPE, LICENSE)]);
+        let manifest = store.join("manifests/registry.ollama.ai/library/fixture/tag");
+        let manifest_bytes = fs::read(&manifest).unwrap();
+
+        for (model, tag, diagnostic) in [
+            ("absent", "tag", "not found"),
+            ("fixture", "absent", "not found"),
+        ] {
+            let err = plan_ollama(&store, model, tag).err().unwrap();
+            assert!(err.to_string().contains(diagnostic), "{model}:{tag}: {err}");
+        }
+
+        let mut conflicting: serde_json::Value = serde_json::from_slice(&manifest_bytes).unwrap();
+        let mut resized = conflicting["layers"][0].clone();
+        resized["size"] = json!(LICENSE.len() + 1);
+        conflicting["layers"].as_array_mut().unwrap().push(resized);
+        fs::write(&manifest, serde_json::to_vec(&conflicting).unwrap()).unwrap();
+        let err = plan_ollama(&store, "fixture", "tag").err().unwrap();
+        assert!(err.to_string().contains("different sizes"), "{err}");
+
+        let mut padded = manifest_bytes.clone();
+        padded.resize(MAX_MANIFEST_BYTES as usize + 1, b' ');
+        fs::write(&manifest, padded).unwrap();
+        let err = plan_ollama(&store, "fixture", "tag").err().unwrap();
+        assert!(err.to_string().contains("exceeds"), "{err}");
+
+        fs::write(&manifest, &manifest_bytes).unwrap();
+        fs::remove_file(store.join(format!("blobs/sha256-{}", sha256(LICENSE)))).unwrap();
+        let out = scratch.path().join("out");
+        let err = write_package(
+            &plan_ollama(&store, "fixture", "tag").unwrap(),
+            &out,
+            "model",
+            "1",
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("could not open blobs/sha256-{}", sha256(LICENSE))),
+            "{err}"
+        );
+        assert!(!out.exists());
     }
 
     #[test]
