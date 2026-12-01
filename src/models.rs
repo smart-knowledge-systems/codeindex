@@ -518,53 +518,61 @@ impl Manifest {
         if manifest.files.is_empty() {
             return Err(invalid("model manifest has no files"));
         }
-        let mut paths = BTreeSet::new();
-        for file in &manifest.files {
-            let mut components = file.path.split('/');
-            let first = components.next().unwrap_or_default();
-            if file.path.len() > 1024
-                || !valid_path_component(first)
-                || [VERIFIED_MARKER, MANIFEST_FILE]
-                    .iter()
-                    .any(|name| first.eq_ignore_ascii_case(name))
-                || !components.all(valid_path_component)
-            {
-                return Err(invalid(format!("invalid manifest path {:?}", file.path)));
-            }
-            if !paths.insert(file.path.as_str()) {
-                return Err(invalid(format!("duplicate manifest path {:?}", file.path)));
-            }
-            if file.sha256.len() != 64 || !file.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(invalid(format!("invalid SHA-256 for {}", file.path)));
-            }
-        }
-        for path in &paths {
-            if Path::new(path)
-                .ancestors()
-                .skip(1)
-                .any(|parent| parent.to_str().is_some_and(|parent| paths.contains(parent)))
-            {
-                return Err(invalid(format!(
-                    "manifest file has a file as its parent: {path}"
-                )));
-            }
-        }
-        // Case-insensitive file systems would merge these entries and fail every verification.
-        let mut spellings = BTreeMap::new();
-        for entry in paths.iter().flat_map(|path| Path::new(path).ancestors()) {
-            let Some(entry) = entry.to_str().filter(|entry| !entry.is_empty()) else {
-                continue;
-            };
-            if let Some(other) = spellings.insert(entry.to_ascii_lowercase(), entry)
-                && other != entry
-            {
-                return Err(invalid(format!(
-                    "manifest paths {other:?} and {entry:?} differ only in letter case"
-                )));
-            }
+        check_paths(manifest.files.iter().map(|file| file.path.as_str()))?;
+        if let Some(file) = manifest.files.iter().find(|file| {
+            file.sha256.len() != 64 || !file.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        }) {
+            return Err(invalid(format!("invalid SHA-256 for {}", file.path)));
         }
         Ok(manifest)
     }
+}
+
+/// The path rules every manifest must satisfy, shared by fetch, the marker and packaging.
+fn check_paths<'a>(files: impl IntoIterator<Item = &'a str>) -> io::Result<()> {
+    let mut paths = BTreeSet::new();
+    for path in files {
+        let mut components = path.split('/');
+        let first = components.next().unwrap_or_default();
+        if path.len() > 1024
+            || !valid_path_component(first)
+            || [VERIFIED_MARKER, MANIFEST_FILE]
+                .iter()
+                .any(|name| first.eq_ignore_ascii_case(name))
+            || !components.all(valid_path_component)
+        {
+            return Err(invalid(format!("invalid manifest path {path:?}")));
+        }
+        if !paths.insert(path) {
+            return Err(invalid(format!("duplicate manifest path {path:?}")));
+        }
+    }
+    for path in &paths {
+        if Path::new(path)
+            .ancestors()
+            .skip(1)
+            .any(|parent| parent.to_str().is_some_and(|parent| paths.contains(parent)))
+        {
+            return Err(invalid(format!(
+                "manifest file has a file as its parent: {path}"
+            )));
+        }
+    }
+    // Case-insensitive file systems would merge these entries and fail every verification.
+    let mut spellings = BTreeMap::new();
+    for entry in paths.iter().flat_map(|path| Path::new(path).ancestors()) {
+        let Some(entry) = entry.to_str().filter(|entry| !entry.is_empty()) else {
+            continue;
+        };
+        if let Some(other) = spellings.insert(entry.to_ascii_lowercase(), entry)
+            && other != entry
+        {
+            return Err(invalid(format!(
+                "manifest paths {other:?} and {entry:?} differ only in letter case"
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl ModelFile {
