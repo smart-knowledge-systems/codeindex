@@ -1,6 +1,5 @@
 //! Directory summaries: rebuilt inside each snapshot write and read without a model.
 
-#[cfg(any(feature = "inference", test))]
 use std::collections::BTreeSet;
 use std::{collections::BTreeMap, error::Error, io};
 
@@ -10,7 +9,6 @@ use super::{
     POSTGRES_FORMAT_ID, SqliteState, Target, check_sqlite_header, check_version, postgres_config,
     sqlite_state,
 };
-#[cfg(any(feature = "inference", test))]
 use crate::summaries::NamedChunk;
 
 /// The schema that added directory summaries.
@@ -18,7 +16,6 @@ pub(super) const SUMMARY_SCHEMA_VERSION: i32 = 6;
 
 /// Chunks that can name something in a summary: declarations, and Markdown windows that may be
 /// sections, of files the snapshot stores.
-#[cfg(any(feature = "inference", test))]
 const NAMED_CHUNKS: &str = "e.kind = 'chunk' AND (e.symbol IS NOT NULL
      OR lower(e.key) LIKE '%.md' OR lower(e.key) LIKE '%.mdx')";
 
@@ -255,7 +252,6 @@ fn read_postgres(
 
 /// Summaries of the root's snapshot as the write leaves it, from its stored files and their
 /// named chunks.
-#[cfg(any(feature = "inference", test))]
 pub(super) fn plan_sqlite(
     transaction: &Connection,
     root: &str,
@@ -282,7 +278,6 @@ pub(super) fn plan_sqlite(
     Ok(crate::summaries::build(&files, &chunks))
 }
 
-#[cfg(any(feature = "inference", test))]
 pub(super) fn write_sqlite(
     transaction: &Connection,
     root: &str,

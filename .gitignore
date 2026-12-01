@@ -1,3 +1,5 @@
 /target/
 /.cidx-rust.db
 /.cidx-rust.db-*
+/.cidx-export.db
+/.cidx-export.db-*

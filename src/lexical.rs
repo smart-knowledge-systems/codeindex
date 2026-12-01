@@ -1,16 +1,22 @@
 //! Code-aware terms for keyword retrieval and the query plan that weights them.
 
+#[cfg(any(feature = "inference", test))]
 use serde::Serialize;
 
 const MIN_TERM_CHARS: usize = 2;
 const MAX_TERM_CHARS: usize = 64;
+#[cfg(any(feature = "inference", test))]
 const MIN_KEYWORD_WEIGHT: f64 = 0.2;
+#[cfg(any(feature = "inference", test))]
 const MAX_KEYWORD_WEIGHT: f64 = 0.7;
 /// Bounds the keyword `MATCH` or `tsquery` a long query can build.
+#[cfg(any(feature = "inference", test))]
 pub(crate) const MAX_QUERY_TERMS: usize = 64;
 /// Bounds the exact-symbol lookups one query runs, each reading up to a full symbol pool.
+#[cfg(any(feature = "inference", test))]
 const MAX_SYMBOL_NAMES: usize = 16;
 
+#[cfg(any(feature = "inference", test))]
 const STOPWORDS: &[&str] = &[
     "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does", "for", "from", "how",
     "in", "is", "it", "of", "on", "or", "that", "the", "this", "to", "we", "what", "when", "where",
@@ -18,6 +24,7 @@ const STOPWORDS: &[&str] = &[
 ];
 
 /// Each group lists interchangeable words. Expansion adds the others and keeps the original.
+#[cfg(any(feature = "inference", test))]
 const EQUIVALENTS: &[&[&str]] = &[
     &["auth", "authentication", "authenticate", "login", "signin"],
     &["delete", "remove", "erase", "destroy"],
@@ -101,6 +108,7 @@ pub(crate) fn terms(text: &str) -> Vec<String> {
 }
 
 /// Whether a whitespace-separated query token is written like code rather than prose.
+#[cfg(any(feature = "inference", test))]
 pub(crate) fn is_identifier(token: &str) -> bool {
     let call = token
         .trim_end_matches([',', ';', ':', '?', '!', '.'])
@@ -136,6 +144,7 @@ pub(crate) fn is_identifier(token: &str) -> bool {
         || ["::", "->", "#"].into_iter().any(joins_words)
 }
 
+#[cfg(any(feature = "inference", test))]
 fn query_tokens(query: &str) -> impl Iterator<Item = &str> {
     query
         .split_whitespace()
@@ -143,6 +152,7 @@ fn query_tokens(query: &str) -> impl Iterator<Item = &str> {
 }
 
 /// Share of query tokens that look like code identifiers, from 0 to 1.
+#[cfg(any(feature = "inference", test))]
 pub(crate) fn identifier_density(query: &str) -> f64 {
     let (identifiers, total) = query_tokens(query).fold((0_u32, 0_u32), |(ids, total), token| {
         (ids + u32::from(is_identifier(token)), total + 1)
@@ -154,6 +164,7 @@ pub(crate) fn identifier_density(query: &str) -> f64 {
 }
 
 /// Keyword channel weight. It rises linearly with identifier density.
+#[cfg(any(feature = "inference", test))]
 pub(crate) fn keyword_weight(density: f64) -> f64 {
     MIN_KEYWORD_WEIGHT + (MAX_KEYWORD_WEIGHT - MIN_KEYWORD_WEIGHT) * density.clamp(0.0, 1.0)
 }
@@ -161,6 +172,7 @@ pub(crate) fn keyword_weight(density: f64) -> f64 {
 /// Adds equivalent words and simple singular forms after the original terms, so a cap keeps
 /// the original terms first. Words ending in `ss`, `us` or `is`, such as class, status or
 /// analysis, are usually already singular.
+#[cfg(any(feature = "inference", test))]
 pub(crate) fn expand(terms: &[String]) -> Vec<String> {
     let mut expanded: Vec<String> = Vec::new();
     let mut push = |term: &str| {
@@ -187,10 +199,13 @@ pub(crate) fn expand(terms: &[String]) -> Vec<String> {
 }
 
 /// Qualifiers that name the current scope rather than a declaration.
+#[cfg(any(feature = "inference", test))]
 const RECEIVERS: &[&str] = &["self", "Self", "this", "super", "crate"];
+#[cfg(any(feature = "inference", test))]
 const MAX_SYMBOL_TARGETS: usize = 16;
 
 /// A declared name the query states exactly, such as `open` in `SearchSession::open`.
+#[cfg(any(feature = "inference", test))]
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct SymbolTarget {
     /// The last name in the token, with its original case.
@@ -200,6 +215,7 @@ pub(crate) struct SymbolTarget {
     pub(crate) qualifiers: Vec<String>,
 }
 
+#[cfg(any(feature = "inference", test))]
 impl std::fmt::Display for SymbolTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         for qualifier in &self.qualifiers {
@@ -211,6 +227,7 @@ impl std::fmt::Display for SymbolTarget {
 
 /// Code-shaped tokens become symbol targets. A lone token also counts when it holds an
 /// underscore, such as `__init__`, but a lone prose word does not.
+#[cfg(any(feature = "inference", test))]
 fn symbol_targets(query: &str) -> Vec<SymbolTarget> {
     let tokens: Vec<&str> = query_tokens(query).collect();
     let single = tokens.len() == 1;
@@ -239,6 +256,7 @@ fn symbol_targets(query: &str) -> Vec<SymbolTarget> {
     targets
 }
 
+#[cfg(any(feature = "inference", test))]
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct QueryPlan {
     pub(crate) terms: Vec<String>,
@@ -247,6 +265,7 @@ pub(crate) struct QueryPlan {
     pub(crate) keyword_weight: f64,
 }
 
+#[cfg(any(feature = "inference", test))]
 impl QueryPlan {
     /// Every declared name the symbol route reads, including qualifiers so ranking can see
     /// which files declare them.
@@ -268,6 +287,7 @@ impl QueryPlan {
     }
 }
 
+#[cfg(any(feature = "inference", test))]
 pub(crate) fn plan(query: &str) -> QueryPlan {
     let original: Vec<String> = terms(query)
         .into_iter()
