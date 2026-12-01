@@ -222,6 +222,11 @@ enum Command {
     },
     /// Print an MCP stdio configuration snippet for an agent.
     McpConfig(local_commands::McpConfig),
+    /// Report effective settings and their sources without writing an index.
+    #[command(
+        long_about = "Report effective settings and their sources without writing an index. Rust has no persisted tunables. Legacy config writes and scoring keys are unsupported."
+    )]
+    Config(local_commands::Config),
     /// Draw the repository's file import graph from the index.
     Graph {
         /// Output format.
@@ -866,6 +871,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         #[cfg(feature = "inference")]
         Command::Mcp { scope } => mcp::serve(scope.into()),
         Command::McpConfig(args) => args.run(),
+        Command::Config(args) => args.run(),
         Command::Graph {
             format,
             limit,

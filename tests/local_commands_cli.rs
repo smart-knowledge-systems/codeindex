@@ -1,3 +1,4 @@
+use std::fs;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -94,4 +95,93 @@ fn mcp_config_uses_absolute_paths_and_placeholders() {
         serde_json::json!(["mcp", root, "--postgres"])
     );
     assert_eq!(server["env"]["CIDX_DATABASE_URL"], "<set this>");
+}
+
+#[test]
+fn config_reports_sources_and_reads_schema_without_creating_an_index() {
+    let scratch = TempDir::new().unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    let default_db = root.join(".cidx-rust.db");
+    let output = cidx(&root, &["config", "--json"]).output().unwrap();
+    let report = json(&output);
+    assert_eq!(report["database_backend"]["value"], "sqlite");
+    assert_eq!(report["database_path"]["source"], "default");
+    assert_eq!(
+        report["database_path"]["value"],
+        default_db.to_str().unwrap()
+    );
+    assert_eq!(report["schema_version"], Value::Null);
+    assert!(!default_db.exists());
+    assert!(!root.join("data").exists());
+
+    let output = cidx(&root, &["init", "--db", "other.db"]).output().unwrap();
+    let schema = json(&output)["schema_version"].clone();
+    assert!(schema.is_number());
+    let db = root.join("other.db");
+    let before = fs::read(&db).unwrap();
+    let output = cidx(
+        &root,
+        &[
+            "config",
+            "--json",
+            "--db",
+            "other.db",
+            "--model-dir",
+            "model",
+        ],
+    )
+    .env("CIDX_MODEL_BASE_URL", "https://models.example.invalid")
+    .output()
+    .unwrap();
+    let report = json(&output);
+    assert_eq!(report["schema_version"], schema);
+    assert_eq!(report["database_backend"]["source"], "--db");
+    assert_eq!(
+        report["default_sqlite_path"]["value"],
+        default_db.to_str().unwrap()
+    );
+    assert_eq!(report["database_path"]["source"], "--db");
+    assert_eq!(report["database_path"]["value"], db.to_str().unwrap());
+    assert_eq!(report["model_dir"]["source"], "--model-dir");
+    assert_eq!(
+        report["model_dir"]["value"],
+        root.join("model").to_str().unwrap()
+    );
+    assert_eq!(report["model_id"]["value"], "embeddinggemma-2/1");
+    assert_eq!(report["model_base_url"]["source"], "CIDX_MODEL_BASE_URL");
+    assert_eq!(
+        report["model_base_url"]["value"],
+        "https://models.example.invalid"
+    );
+    assert_eq!(fs::read(&db).unwrap(), before);
+}
+
+#[test]
+fn config_keeps_credentials_out_of_json_and_text() {
+    let scratch = TempDir::new().unwrap();
+    let url = "postgres://fixture-user:fixture-password@example.invalid/db";
+    for flags in [
+        &["config", "--postgres", "--json"][..],
+        &["config", "--postgres"],
+    ] {
+        let output = cidx(scratch.path(), flags)
+            .env("CIDX_DATABASE_URL", url)
+            .env(
+                "CIDX_MODEL_BASE_URL",
+                "https://fixture-user:fixture-password@example.invalid",
+            )
+            .output()
+            .unwrap();
+        let shown = stdout(&output);
+        assert!(shown.contains("CIDX_DATABASE_URL"));
+        assert!(!shown.contains("fixture-user"));
+        assert!(!shown.contains("fixture-password"));
+        assert!(output.stderr.is_empty());
+        if flags.contains(&"--json") {
+            let report = json(&output);
+            assert_eq!(report["database_url_present"]["value"], true);
+            assert_eq!(report["database_backend"]["value"], "postgres");
+            assert_eq!(report["database_backend"]["source"], "--postgres");
+        }
+    }
 }
