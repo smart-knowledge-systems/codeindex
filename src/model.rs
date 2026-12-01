@@ -19,7 +19,6 @@ pub(crate) struct Embedder {
 
 enum Engine {
     Full(Box<FullEmbedder>),
-    #[cfg(feature = "qqi")]
     Qqi(Box<gemlet::Qqi>),
 }
 
@@ -27,10 +26,7 @@ enum Engine {
 pub(crate) fn token_limit(metadata: &ModelMetadata) -> usize {
     let runtime = match metadata.backend.unwrap_or_default() {
         ModelBackend::Full => FullEmbedder::MAX_TOKENS,
-        #[cfg(feature = "qqi")]
         ModelBackend::Qqi => gemlet::Qqi::MAX_TOKENS,
-        #[cfg(not(feature = "qqi"))]
-        ModelBackend::Qqi => FullEmbedder::MAX_TOKENS,
     };
     metadata
         .max_tokens
@@ -42,7 +38,6 @@ impl Embedder {
     pub(crate) fn token_count(&self, input: Input<'_>) -> gemlet::Result<usize> {
         match &self.engine {
             Engine::Full(model) => model.token_count(input),
-            #[cfg(feature = "qqi")]
             Engine::Qqi(model) => model.token_count(input),
         }
     }
@@ -59,7 +54,6 @@ impl Embedder {
         };
         let result = match &self.engine {
             Engine::Full(model) => model.embed(inputs, options)?,
-            #[cfg(feature = "qqi")]
             Engine::Qqi(model) => model.embed(inputs, options)?,
         };
         if result.embeddings.len() != inputs.len() {
@@ -167,7 +161,6 @@ fn load_full(
     Ok((Engine::Full(Box::new(model)), identity))
 }
 
-#[cfg(feature = "qqi")]
 fn load_qqi(model: &ModelRef, path: &Path) -> Result<(Engine, IndexIdentity), Box<dyn Error>> {
     let qqi = gemlet::Qqi::load(Some(path), true)?;
     let fingerprint = qqi
@@ -184,14 +177,6 @@ fn load_qqi(model: &ModelRef, path: &Path) -> Result<(Engine, IndexIdentity), Bo
         pairing: None,
     };
     Ok((Engine::Qqi(Box::new(qqi)), identity))
-}
-
-#[cfg(not(feature = "qqi"))]
-fn load_qqi(model: &ModelRef, _: &Path) -> Result<(Engine, IndexIdentity), Box<dyn Error>> {
-    Err(io::Error::other(format!(
-        "model {model} needs QQI support. Rebuild cidx with the qqi feature"
-    ))
-    .into())
 }
 
 fn device_identity(backend: FullBackend) -> io::Result<String> {
