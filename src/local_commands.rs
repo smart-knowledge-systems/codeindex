@@ -69,7 +69,7 @@ pub(crate) struct McpConfig {
     #[command(flatten)]
     local: LocalArgs,
     /// Name of the server in the agent's MCP settings.
-    #[arg(long, default_value = "codeindex")]
+    #[arg(long, default_value = "codeindex", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     name: String,
 }
 

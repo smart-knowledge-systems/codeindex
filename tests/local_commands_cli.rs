@@ -84,6 +84,9 @@ fn mcp_config_uses_absolute_paths_and_inherits_postgres_credentials() {
     assert!(server.get("env").is_none());
     let missing = cidx(&root, &["mcp-config", "repo"]).output().unwrap();
     assert!(!missing.status.success());
+    let unnamed = cidx(&root, &["mcp-config", "--name", ""]).output().unwrap();
+    assert!(!unnamed.status.success());
+    assert!(unnamed.stdout.is_empty());
     fs::create_dir(root.join("repo")).unwrap();
     let output = cidx(
         &root,
