@@ -180,6 +180,11 @@ impl Config {
                 Some(utf8_path("model_dir", &path::absolute(dir)?)?),
                 "--model-dir",
             ),
+            None if !models.index_model.value.is_default()
+                && !models.query_model.value.is_default() =>
+            {
+                Setting::new(None, "unused: neither configured model is the default")
+            }
             None => match models::CachedModel::find() {
                 Some(cached) => Setting::new(
                     Some(utf8_path("model_dir", cached.path())?),

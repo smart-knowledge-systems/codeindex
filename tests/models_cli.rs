@@ -742,6 +742,10 @@ fn package_records_light_model_metadata_that_fetch_keeps_and_config_reports() {
     );
     assert_eq!(index_only["model_level"]["value"], "light");
     assert_eq!(
+        index_only["model_dir"],
+        json!({"value": null, "source": "unused: neither configured model is the default"})
+    );
+    assert_eq!(
         index_only["query_model"]["value"],
         "embeddinggemma-2-qqi/v64k-e8-l6-1"
     );
