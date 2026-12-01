@@ -326,6 +326,8 @@ Fresh source builds, including CI, require SSH read access to the pinned gemlet 
 cargo fmt --all --check
 cargo lint
 cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked --features mlx -- -D warnings
+cargo test --workspace --locked --features mlx
 ```
 
-`cargo lint` runs Clippy on all workspace targets with the lockfile enforced and warnings denied. Rustfmt uses the 2024 style edition.
+`cargo lint` runs Clippy on all workspace targets with the lockfile enforced and warnings denied. Rustfmt uses the 2024 style edition. The default build leaves out model loading, search, indexing and the MCP server, so the last two commands check them with `mlx` on Apple Silicon. On other platforms, run the same two commands with `--features inference` instead.
