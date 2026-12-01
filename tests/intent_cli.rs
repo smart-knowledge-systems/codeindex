@@ -731,12 +731,20 @@ mod mcp {
             "docs/unindexed.md",
             "DOCS/X.md",
             "./docs/x.md",
+            "docs//x.md",
+            "docs/x.md/",
+            "docs/x.MD",
         ] {
             let rejected = tool("drift", json!({"agents_md_path": path}));
             assert_eq!(rejected["isError"], true, "{path}: {rejected}");
             assert_eq!(
                 rejected["content"][0]["text"],
-                format!("{path} is not an indexed Markdown file in this repository")
+                format!(
+                    "{path} is not an indexed Markdown file in this repository. \
+                     Run cidx update after creating or changing it; \
+                     MCP drift reads only indexed regular Markdown files \
+                     (symlinks are not indexed)."
+                )
             );
         }
         for (name, arguments, message) in [
@@ -773,8 +781,32 @@ mod mcp {
             assert!(text.contains(message), "{name}: {text}");
             assert!(!text.contains(scratch.to_str().unwrap()), "{text}");
         }
+        let stored_path = fixture.root.join("docs/x.md");
+        std::fs::remove_file(&stored_path).unwrap();
+        let missing = tool("drift", json!({"agents_md_path": "docs/x.md"}));
+        assert_eq!(missing["isError"], true, "{missing}");
+        assert_eq!(missing["content"][0]["text"], "docs/x.md not found on disk");
+
         #[cfg(unix)]
         {
+            let target = fixture.root.join("docs/unindexed.md");
+            std::os::unix::fs::symlink(&target, &stored_path).unwrap();
+            let symlink = tool("drift", json!({"agents_md_path": "docs/x.md"}));
+            assert_eq!(symlink["isError"], true, "{symlink}");
+            std::fs::remove_file(&stored_path).unwrap();
+
+            assert!(
+                command("mkfifo")
+                    .arg(&stored_path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let fifo = tool("drift", json!({"agents_md_path": "docs/x.md"}));
+            assert_eq!(fifo["isError"], true, "{fifo}");
+            std::fs::remove_file(&stored_path).unwrap();
+
+            std::fs::write(&stored_path, "## src\n\nNotes.\n").unwrap();
             std::fs::rename(fixture.root.join("docs"), scratch.join("docs")).unwrap();
             std::os::unix::fs::symlink(scratch.join("docs"), fixture.root.join("docs")).unwrap();
             let rejected = tool("drift", json!({"agents_md_path": "docs/x.md"}));

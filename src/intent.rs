@@ -347,9 +347,9 @@ pub(crate) fn read_bounded(reader: impl Read) -> io::Result<String> {
         .take(MAX_AGENTS_MD_BYTES + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_AGENTS_MD_BYTES {
-        return Err(io::Error::other("AGENTS.md is larger than 4 MiB"));
+        return Err(io::Error::other("file is larger than 4 MiB"));
     }
-    String::from_utf8(bytes).map_err(|_| io::Error::other("AGENTS.md is not valid UTF-8"))
+    String::from_utf8(bytes).map_err(|_| io::Error::other("file is not valid UTF-8"))
 }
 
 /// What a `--out` path may already hold without `--force`.

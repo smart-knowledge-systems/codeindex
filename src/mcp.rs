@@ -827,7 +827,9 @@ fn read_indexed_markdown(
             .is_err()
     {
         return Err(QueryError(format!(
-            "{path} is not an indexed Markdown file in this repository"
+            "{path} is not an indexed Markdown file in this repository. \
+             Run cidx update after creating or changing it; \
+             MCP drift reads only indexed regular Markdown files (symlinks are not indexed)."
         )));
     }
     let file = location
