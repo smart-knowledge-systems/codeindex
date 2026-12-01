@@ -216,6 +216,16 @@ cargo run --locked -- eval --dataset eval/codeindex-0732641.json --results ranke
 
 `eval` scores deduplicated ranked file paths against a labeled dataset and prints hit and recall at each `--k` cutoff, MRR at 10, index coverage of the labeled files and, in live mode, of the checkout's eligible files, and cold and warm latency as JSON, overall and per query kind. Live mode searches through the same fused operation as `search`, with the default minimum score, and scores only file results. `--results` scores ranked paths that any tool wrote. Partial or unknown coverage, or a live index missing eligible checkout files, exits non-zero after the report unless `--allow-partial` is passed. See [eval/README.md](eval/README.md) for the dataset, the results format, and the benchmark procedure.
 
+## Not ported from the TypeScript CLI
+
+- SSE transport and token auth.
+- `config` writes and scoring keys.
+- `dedup`.
+- `status --cost`.
+- `resolve` and `cache`.
+- `--read-only`.
+- Cloud commands are planned for the next sprint.
+
 ## Development
 
 The minimum Rust version is 1.91.
