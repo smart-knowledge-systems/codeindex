@@ -185,3 +185,67 @@ fn config_keeps_credentials_out_of_json_and_text() {
         }
     }
 }
+
+#[test]
+fn setup_previews_and_requires_noninteractive_approval() {
+    let scratch = TempDir::new().unwrap();
+    let root = scratch.path();
+    let output = cidx(root, &["setup", "future", "--dry-run", "--install-hook"])
+        .output()
+        .unwrap();
+    let plan = stdout(&output);
+    let directory = root.canonicalize().unwrap().join("future");
+    assert!(plan.contains(&format!(
+        "Set up {}\n  doctor\n  init (SQLite at {})\n  model fetch (if no local model is found)\n  index\n  install-hook\n",
+        directory.display(),
+        directory.join(".cidx-rust.db").display()
+    )));
+
+    let output = cidx(root, &["setup", "future", "--install-hook"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(std::str::from_utf8(&output.stdout).unwrap(), plan);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Pass --yes"));
+    assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+}
+
+#[cfg(feature = "inference")]
+#[test]
+fn setup_with_a_tokenizer_reaches_indexing_before_installing_a_hook() {
+    let scratch = TempDir::new().unwrap();
+    let root = scratch.path();
+    let git = Command::new("git")
+        .args(["init", "--quiet", "--template="])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(
+        git.status.success(),
+        "{}",
+        String::from_utf8_lossy(&git.stderr)
+    );
+    let model = root.join("model");
+    fs::create_dir(&model).unwrap();
+    fs::write(
+        model.join("tokenizer.json"),
+        include_bytes!("fixtures/word-level-tokenizer.json"),
+    )
+    .unwrap();
+
+    let output = cidx(
+        root,
+        &["setup", "--yes", "--model-dir", "model", "--install-hook"],
+    )
+    .output()
+    .unwrap();
+    assert!(
+        !output.status.success(),
+        "the fixture supplies only a tokenizer"
+    );
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(shown.contains("[ok] model"), "{shown}");
+    assert!(root.join(".cidx-rust.db").is_file(), "{shown}");
+    assert!(!root.join(".git/hooks/post-commit").exists());
+    assert!(!root.join("data").exists());
+}

@@ -1,13 +1,13 @@
 use std::env;
 use std::error::Error;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{self, Path, PathBuf};
 
 use clap::Args;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::{StoreArgs, location, models, storage, walker, write_report};
+use crate::{StoreArgs, health, location, models, storage, walker, write_report, write_text};
 
 #[derive(Args)]
 struct LocalArgs {
@@ -206,5 +206,134 @@ impl ConfigReport {
             }
         }
         Ok(())
+    }
+}
+
+#[derive(Args)]
+pub(crate) struct Setup {
+    #[command(flatten)]
+    local: LocalArgs,
+    /// Approve the plan without prompting.
+    #[arg(long)]
+    yes: bool,
+    /// Print the plan without running any steps.
+    #[arg(long)]
+    dry_run: bool,
+    /// Install a post-commit update hook after indexing.
+    #[arg(long)]
+    install_hook: bool,
+}
+
+impl Setup {
+    pub(crate) fn run(self) -> Result<(), Box<dyn Error>> {
+        write_text(&self.plan()?)?;
+        if self.dry_run {
+            return Ok(());
+        }
+        if !self.yes {
+            confirm()?;
+        }
+
+        let location = self.local.store.locate(&self.local.path)?;
+        let doctor = health::doctor(
+            &location,
+            crate::describe_model(self.local.model_dir.clone()),
+        );
+        write_text(&doctor.text())?;
+        if doctor
+            .checks
+            .iter()
+            .any(|check| !check.passed && matches!(check.check, "git" | "embedding"))
+        {
+            return Err(
+                io::Error::other("setup requires Git and an inference-enabled build").into(),
+            );
+        }
+        #[cfg(feature = "inference")]
+        self.apply(&location, &doctor)?;
+        Ok(())
+    }
+
+    fn plan(&self) -> io::Result<String> {
+        let root = path::absolute(&self.local.path)?;
+        let database = if self.local.store.postgres {
+            "PostgreSQL using CIDX_DATABASE_URL".to_owned()
+        } else {
+            let db = match &self.local.store.db {
+                Some(db) => path::absolute(db)?,
+                None => root.join(location::DEFAULT_SQLITE_NAME),
+            };
+            format!("SQLite at {}", db.display())
+        };
+        let mut plan = format!("Set up {}\n  doctor\n  init ({database})\n", root.display());
+        match &self.local.model_dir {
+            Some(model) => {
+                plan.push_str(&format!(
+                    "  index (model directory {})\n",
+                    path::absolute(model)?.display()
+                ));
+            }
+            None => plan.push_str("  model fetch (if no local model is found)\n  index\n"),
+        }
+        if self.install_hook {
+            plan.push_str("  install-hook\n");
+        }
+        Ok(plan)
+    }
+
+    #[cfg(feature = "inference")]
+    fn apply(
+        &self,
+        location: &location::Location,
+        doctor: &health::DoctorReport,
+    ) -> Result<(), Box<dyn Error>> {
+        let model_dir = self.local.model_dir.as_deref();
+        let found_model = doctor
+            .checks
+            .iter()
+            .any(|check| check.check == "model" && check.passed);
+        if !found_model && (model_dir.is_some() || models::CachedModel::find().is_some()) {
+            return Err(io::Error::other("setup could not use the selected model").into());
+        }
+        location.root.ensure_current()?;
+        crate::initialize(location.target())?;
+        if !found_model {
+            crate::run_model(crate::ModelCommand::Fetch {
+                name: models::DEFAULT_NAME.to_owned(),
+                version: models::DEFAULT_VERSION.to_owned(),
+                base_url: None,
+                max_bytes: None,
+            })?;
+        }
+        crate::index_at(
+            location,
+            model_dir,
+            gemlet::FullTokenizer::MAX_TOKENS,
+            false,
+        )?;
+        if self.install_hook {
+            crate::install_hook(location, &self.local.store, model_dir, false)?;
+        }
+        Ok(())
+    }
+}
+
+fn confirm() -> io::Result<()> {
+    let stdin = io::stdin();
+    if !stdin.is_terminal() {
+        return Err(io::Error::other(
+            "setup requires a terminal for confirmation. Pass --yes to continue",
+        ));
+    }
+    {
+        let mut stderr = io::stderr().lock();
+        write!(stderr, "Continue with setup? [y/N] ")?;
+        stderr.flush()?;
+    }
+    let mut answer = String::new();
+    stdin.read_line(&mut answer)?;
+    match answer.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => Ok(()),
+        _ => Err(io::Error::other("setup cancelled")),
     }
 }
