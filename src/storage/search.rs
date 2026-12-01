@@ -1,4 +1,9 @@
-use std::{collections::HashMap, error::Error, io, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    error::Error,
+    io,
+    path::Path,
+};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, auto_extension::RawAutoExtension, ffi};
 
@@ -11,6 +16,7 @@ use crate::{
 use super::{
     IndexIdentity, SCHEMA_VERSION, SqliteState, check_sqlite_header, resolve_sqlite_search_path,
     sqlite_state,
+    summaries::{require_summaries, summaries_column},
 };
 
 const SEMANTIC_POOL: usize = 400;
@@ -152,6 +158,12 @@ pub(crate) trait SnapshotReader {
     fn changed_files(&mut self, since: i64) -> Result<Vec<(String, i64)>, Box<dyn Error>>;
     /// Graph ranks of the given files that have one. Empty before schema 5.
     fn graph_ranks(&mut self, paths: &[&str]) -> Result<HashMap<String, f64>, Box<dyn Error>>;
+    /// The stored summaries of the given directories. Fails with
+    /// `SummaryFailure::SummariesRequired` when the snapshot has none.
+    fn directory_summaries(
+        &mut self,
+        directories: &[&str],
+    ) -> Result<BTreeMap<String, String>, Box<dyn Error>>;
 }
 
 struct Row {
@@ -318,6 +330,7 @@ struct SqliteReader<'a> {
     identity: &'a IndexIdentity,
     covered: bool,
     ranked: bool,
+    version: i32,
 }
 
 fn sqlite_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
@@ -448,6 +461,34 @@ impl SnapshotReader for SqliteReader<'_> {
         }
         Ok(ranks)
     }
+
+    fn directory_summaries(
+        &mut self,
+        directories: &[&str],
+    ) -> Result<BTreeMap<String, String>, Box<dyn Error>> {
+        let summarized = self.transaction.query_row(
+            &format!(
+                "SELECT {} FROM repositories WHERE root = ?1",
+                summaries_column(self.version)
+            ),
+            [self.root],
+            |row| row.get(0),
+        )?;
+        require_summaries(self.version, Some(summarized))?;
+        let mut statement = self
+            .transaction
+            .prepare_cached("SELECT summary FROM directories WHERE root = ?1 AND path = ?2")?;
+        let mut summaries = BTreeMap::new();
+        for directory in directories {
+            if let Some(summary) = statement
+                .query_row(rusqlite::params![self.root, directory], |row| row.get(0))
+                .optional()?
+            {
+                summaries.insert((*directory).to_owned(), summary);
+            }
+        }
+        Ok(summaries)
+    }
 }
 
 /// Runs `read` against one consistent SQLite snapshot of `root`.
@@ -499,6 +540,7 @@ pub(crate) fn read_sqlite<T>(
         identity,
         covered,
         ranked: version >= GRAPH_SCHEMA_VERSION,
+        version,
     };
     read(&mut reader)
 }
@@ -510,6 +552,7 @@ struct PostgresReader<'a, 'client> {
     identity: &'a IndexIdentity,
     covered: bool,
     ranked: bool,
+    version: i32,
 }
 
 #[cfg(any(feature = "inference", test))]
@@ -645,6 +688,32 @@ impl SnapshotReader for PostgresReader<'_, '_> {
             .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
             .collect()
     }
+
+    fn directory_summaries(
+        &mut self,
+        directories: &[&str],
+    ) -> Result<BTreeMap<String, String>, Box<dyn Error>> {
+        let summarized = if self.version < super::summaries::SUMMARY_SCHEMA_VERSION {
+            false
+        } else {
+            self.transaction
+                .query_one(
+                    "SELECT summaries FROM cidx_rust.repositories WHERE root = $1",
+                    &[&self.root],
+                )?
+                .try_get(0)?
+        };
+        require_summaries(self.version, Some(summarized))?;
+        self.transaction
+            .query(
+                "SELECT path, summary FROM cidx_rust.directories
+                 WHERE root = $1 AND path = ANY($2)",
+                &[&self.root, &directories],
+            )?
+            .iter()
+            .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+            .collect()
+    }
 }
 
 /// Runs `read` against one repeatable-read PostgreSQL snapshot of `root`.
@@ -707,6 +776,7 @@ pub(crate) fn read_postgres<T>(
         identity,
         covered: stored.try_get(4)?,
         ranked: version >= GRAPH_SCHEMA_VERSION,
+        version,
     };
     read(&mut reader)
 }
@@ -984,6 +1054,37 @@ mod tests {
         );
     }
 
+    /// Attaches the summaries of the file hits' directories from the same snapshot, and refuses
+    /// a snapshot without summaries instead of answering without them.
+    fn check_include_summary(
+        target: crate::storage::Target<'_>,
+        search: impl Fn(&str, &SearchOptions) -> Result<SearchReport, Box<dyn Error>>,
+    ) {
+        let options = SearchOptions {
+            include_summary: true,
+            ..SearchOptions::default()
+        };
+        let report = search("how does ranking work", &options).unwrap();
+        let summaries = report.summaries.as_ref().unwrap();
+        assert_eq!(summaries.keys().collect::<Vec<_>>(), ["docs", "src"]);
+        assert_eq!(
+            summaries["src"],
+            "2 files (rs 2). Declares: rank, search_sqlite."
+        );
+        let plain = search("how does ranking work", &SearchOptions::default()).unwrap();
+        assert!(plain.summaries.is_none());
+        assert!(!serde_json::to_string(&plain).unwrap().contains("summaries"));
+        crate::storage::shared_checks::clear_summaries(target, ROOT);
+        let refused = search("how does ranking work", &options)
+            .err()
+            .expect("search should refuse missing summaries");
+        assert!(matches!(
+            refused.downcast_ref(),
+            Some(crate::storage::SummaryFailure::SummariesRequired)
+        ));
+        assert!(search("how does ranking work", &SearchOptions::default()).is_ok());
+    }
+
     const SAME_NAME_ROOT: &str = "/same-name";
 
     /// More same-name declarations than the symbol pool holds. The closest one sorts last by path.
@@ -1173,6 +1274,9 @@ mod tests {
         .unwrap();
         check_ranking(|query, options| sqlite_search(&path, &replacement, query, options));
         check_changed_since(|query, options| sqlite_search(&path, &replacement, query, options));
+        check_include_summary(crate::storage::Target::Sqlite(&path), |query, options| {
+            sqlite_search(&path, &replacement, query, options)
+        });
         assert!(matches!(
             failure(sqlite_search(&path, &model, "rank", &options)),
             SearchFailure::ModelMismatch(_)
@@ -1413,6 +1517,15 @@ mod tests {
                 run_query(reader, query, &QUERY, options, &filter)
             })
         });
+        check_include_summary(
+            crate::storage::Target::Postgres(&connection),
+            |query, options| {
+                let filter = options.validate()?;
+                read_postgres(&connection, ROOT, &replacement, |reader| {
+                    run_query(reader, query, &QUERY, options, &filter)
+                })
+            },
+        );
 
         let target = crate::storage::Target::Postgres(&connection);
         crate::storage::shared_checks::check_incremental_writes(
@@ -1447,6 +1560,7 @@ mod tests {
             },
         );
         crate::storage::shared_checks::check_graph_writes(target);
+        crate::storage::shared_checks::check_summary_writes(target);
         crate::storage::shared_checks::check_prune(target, || {
             let mut client = super::super::connect_postgres(&connection).unwrap();
             client

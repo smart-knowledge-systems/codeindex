@@ -132,7 +132,7 @@ impl Directory {
     }
 }
 
-fn open_regular(dir: &Dir, name: &OsStr) -> io::Result<File> {
+pub(super) fn open_regular(dir: &Dir, name: &OsStr) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
     #[cfg(unix)]
@@ -273,7 +273,6 @@ impl ScanRoot {
         &self.path
     }
 
-    #[cfg(unix)]
     pub(super) fn dir(&self) -> &Dir {
         &self.dir
     }
@@ -290,6 +289,40 @@ impl ScanRoot {
             ));
         }
         Ok(())
+    }
+
+    /// Opens a repository-relative regular file through the pinned root, so neither `..` nor a
+    /// symlink can reach outside it.
+    pub(super) fn open_file(&self, path: &Path) -> io::Result<File> {
+        let (parent, name) = match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => (parent, name),
+            _ => return Err(io::Error::other("expected a file path")),
+        };
+        use std::path::Component;
+
+        let directory =
+            parent
+                .components()
+                .try_fold(self.dir.try_clone()?, |dir, part| match part {
+                    Component::Normal(part) => dir.open_dir_nofollow(part),
+                    _ => Err(io::Error::other("expected a repository-relative file path")),
+                })?;
+        open_regular(&directory, name)
+    }
+
+    pub(super) fn resolve_root_link(&self, name: &str) -> io::Result<PathBuf> {
+        let target = self.dir.read_link_contents(name)?;
+        let relative = if target.is_absolute() {
+            target.strip_prefix(&self.path).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "absolute symlink target must begin with the canonical repository path",
+                )
+            })?
+        } else {
+            &target
+        };
+        self.dir.canonicalize(relative)
     }
 
     pub(super) fn visit(

@@ -6,6 +6,7 @@ mod graph;
 mod health;
 mod hooks;
 mod index_input;
+mod intent;
 #[cfg(any(feature = "inference", test))]
 mod lexical;
 mod location;
@@ -21,6 +22,8 @@ mod retrieval;
 mod secrets;
 mod source;
 mod storage;
+#[cfg(any(feature = "inference", test))]
+mod summaries;
 mod timestamp;
 mod walker;
 
@@ -272,6 +275,43 @@ enum Command {
         #[command(flatten)]
         list: ListArgs,
     },
+    /// Write AGENTS.md sections from the index's directory summaries.
+    Intent {
+        /// Most directory sections, shallowest first, from 1 to 5000.
+        #[arg(long, default_value_t = intent::DEFAULT_LIMIT)]
+        limit: usize,
+        /// Print a JSON report that holds the Markdown instead of the Markdown itself.
+        #[arg(long, conflicts_with = "out")]
+        json: bool,
+        /// Write the Markdown to this file instead of stdout.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Replace an --out file that cidx intent did not generate.
+        #[arg(long, requires = "out")]
+        force: bool,
+        #[command(flatten)]
+        scope: GraphScope,
+    },
+    /// Compare AGENTS.md sections with the index's directory summaries.
+    Drift {
+        /// The AGENTS.md to compare (default: AGENTS.md in the --path directory).
+        #[arg(long)]
+        agents_md: Option<PathBuf>,
+        /// Largest drift, 1 minus similarity, that a section may have and stay fresh, from 0 to 1.
+        #[arg(long, default_value_t = intent::DEFAULT_THRESHOLD)]
+        threshold: f64,
+        /// Print JSON instead of a table.
+        #[arg(long, conflicts_with = "out")]
+        json: bool,
+        /// Write the JSON report to this file instead of stdout.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Replace an --out file that is not a cidx drift report.
+        #[arg(long, requires = "out")]
+        force: bool,
+        #[command(flatten)]
+        scope: GraphScope,
+    },
     /// Follow a file's resolved imports, or its importers, breadth first.
     Trace {
         file: String,
@@ -308,6 +348,87 @@ impl GraphScope {
         let location = self.store.locate(&self.path)?;
         storage::read_graph(location.target(), &location.key)
     }
+}
+
+/// Reads an explicit AGENTS.md path, or AGENTS.md at the root of the indexed directory.
+fn read_agents_md(
+    location: &location::Location,
+    explicit: Option<&Path>,
+) -> Result<(String, String), Box<dyn Error>> {
+    let shown = explicit.map_or_else(
+        || intent::AGENTS_MD.to_owned(),
+        |path| path.display().to_string(),
+    );
+    let explicit_root_path = explicit.is_some_and(|path| {
+        path.file_name()
+            .is_some_and(|name| name == intent::AGENTS_MD)
+            && path.parent().is_some_and(|parent| {
+                let parent = if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
+                parent
+                    .canonicalize()
+                    .is_ok_and(|parent| parent == location.root.path())
+            })
+    });
+    let file = match explicit {
+        Some(path) if !explicit_root_path => open_explicit_agents_md(path).map_err(|error| {
+            io::Error::new(error.kind(), format!("could not read {shown}: {error}"))
+        })?,
+        _ => {
+            let root = &location.root;
+            let name = intent::AGENTS_MD;
+            let is_link = root
+                .dir()
+                .symlink_metadata(name)
+                .map_err(|error| root_agents_md_error(&shown, error, false))?
+                .is_symlink();
+            let path = if is_link {
+                root.resolve_root_link(name)
+            } else {
+                Ok(PathBuf::from(name))
+            };
+            path.and_then(|path| root.open_file(&path))
+                .map_err(|error| root_agents_md_error(&shown, error, is_link))?
+                .into_std()
+        }
+    };
+    Ok((intent::read_bounded(file)?, shown))
+}
+
+fn open_explicit_agents_md(path: &Path) -> io::Result<std::fs::File> {
+    let not_regular = || io::Error::other("expected a regular file");
+    if !path.metadata()?.is_file() {
+        return Err(not_regular());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A file can become a FIFO between the metadata check and open.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(not_regular());
+    }
+    Ok(file)
+}
+
+fn root_agents_md_error(path: &str, error: io::Error, is_link: bool) -> io::Error {
+    let message = if error.kind() == io::ErrorKind::NotFound {
+        if is_link {
+            format!("{path} symlink target is missing")
+        } else {
+            format!("{path} not found. Generate it with cidx intent --out AGENTS.md")
+        }
+    } else {
+        format!("could not open {path} as a regular file inside the repository: {error}")
+    };
+    io::Error::new(error.kind(), message)
 }
 
 #[derive(Args)]
@@ -419,7 +540,8 @@ struct SearchFlags {
     /// an ISO 8601 date or UTC time.
     #[arg(long)]
     changed_since: Option<String>,
-    #[arg(long, hide = true)]
+    /// Attach the stored summary of each directory that holds a file result.
+    #[arg(long)]
     include_summary: bool,
     #[arg(long, hide = true)]
     include_skeleton: bool,
@@ -440,7 +562,6 @@ impl SearchFlags {
         [
             ("scope", self.scope.is_some()),
             ("since", self.since.is_some()),
-            ("include_summary", self.include_summary),
             ("include_skeleton", self.include_skeleton),
         ]
         .into_iter()
@@ -461,6 +582,7 @@ impl SearchFlags {
             directories: self.dir,
             include_snippet: self.include_snippet,
             explain: self.explain,
+            include_summary: self.include_summary,
             changed_since,
         })
     }
@@ -712,7 +834,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                     ))?;
                 options.validate()?;
                 let scope = retrieval::SearchScope::from(scope).resolve()?;
-                let report = health::changed(scope.location(), since, options.limit as usize)?;
+                let report = health::changed(
+                    scope.location(),
+                    since,
+                    options.limit as usize,
+                    options.include_summary,
+                )?;
                 return match format {
                     OutputFormat::Json => write_report(&report),
                     OutputFormat::Pretty | OutputFormat::Compact => write_text(&report.text()),
@@ -790,6 +917,62 @@ fn run() -> Result<(), Box<dyn Error>> {
             );
             let graph = list.scope.read()?;
             write_report(&graph::query::impact(&graph, &subject, depth, limit)?)
+        }
+        Command::Intent {
+            limit,
+            json,
+            out,
+            force,
+            scope,
+        } => {
+            let limit = intent::limit(limit)?;
+            let location = scope.store.locate(&scope.path)?;
+            let stored = storage::read_summaries(location.target(), &location.key)?;
+            let report = intent::intent(&stored, limit);
+            if report.truncated {
+                let advice = if limit < intent::MAX_LIMIT {
+                    ". Raise --limit to include more"
+                } else {
+                    ""
+                };
+                eprintln!(
+                    "cidx: wrote {} of {} directories{advice}",
+                    report.directories, report.total
+                );
+            }
+            match out {
+                Some(path) => {
+                    intent::write_output(&path, &report.markdown, intent::Output::Intent, force)?;
+                    eprintln!("cidx: wrote {}", path.display());
+                    Ok(())
+                }
+                None if json => write_report(&report),
+                None => write_text(&report.markdown),
+            }
+        }
+        Command::Drift {
+            agents_md,
+            threshold,
+            json,
+            out,
+            force,
+            scope,
+        } => {
+            let threshold = intent::threshold(threshold)?;
+            let location = scope.store.locate(&scope.path)?;
+            let summaries = storage::read_directory_summaries(location.target(), &location.key)?;
+            let (text, shown) = read_agents_md(&location, agents_md.as_deref())?;
+            let report = intent::drift(&summaries, &text, shown, threshold);
+            match out {
+                Some(path) => {
+                    let encoded = serde_json::to_string_pretty(&report)? + "\n";
+                    intent::write_output(&path, &encoded, intent::Output::Drift, force)?;
+                    eprintln!("cidx: wrote {}", path.display());
+                    Ok(())
+                }
+                None if json => write_report(&report),
+                None => write_text(&report.text()),
+            }
         }
         Command::Trace {
             file,

@@ -14,6 +14,10 @@ mod graph;
 #[cfg(any(feature = "inference", test))]
 pub(crate) use graph::GraphFailure;
 pub(crate) use graph::{EdgeCounts, StoredGraph, read_graph};
+mod summaries;
+#[cfg(any(feature = "inference", test))]
+pub(crate) use summaries::SummaryFailure;
+pub(crate) use summaries::{StoredSummaries, read_directory_summaries, read_summaries};
 
 #[cfg(any(feature = "inference", test))]
 use std::collections::HashMap;
@@ -30,7 +34,7 @@ use postgres::{Client, Config, NoTls};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::Serialize;
 
-pub(crate) const SCHEMA_VERSION: i32 = 5;
+pub(crate) const SCHEMA_VERSION: i32 = 6;
 const SQLITE_APPLICATION_ID: i32 = i32::from_be_bytes(*b"CIRS");
 const POSTGRES_FORMAT_ID: &str = "cidx-rust";
 const POSTGRES_MIGRATION_LOCK: i64 = i64::from_be_bytes(*b"CIDXRUST");
@@ -41,11 +45,15 @@ const SQLITE_EMBEDDINGS_MIGRATION: &str = include_str!("../migrations/0002_embed
 const SQLITE_LEXICAL_MIGRATION: &str = include_str!("../migrations/0003_lexical.sqlite.sql");
 const SQLITE_FILE_STATE_MIGRATION: &str = include_str!("../migrations/0004_file_state.sqlite.sql");
 const SQLITE_GRAPH_MIGRATION: &str = include_str!("../migrations/0005_graph.sqlite.sql");
+const SQLITE_SUMMARIES_MIGRATION: &str =
+    include_str!("../migrations/0006_directory_summaries.sqlite.sql");
 const POSTGRES_METADATA_MIGRATION: &str = include_str!("../migrations/0001_index_metadata.pg.sql");
 const POSTGRES_EMBEDDINGS_MIGRATION: &str = include_str!("../migrations/0002_embeddings.pg.sql");
 const POSTGRES_LEXICAL_MIGRATION: &str = include_str!("../migrations/0003_lexical.pg.sql");
 const POSTGRES_FILE_STATE_MIGRATION: &str = include_str!("../migrations/0004_file_state.pg.sql");
 const POSTGRES_GRAPH_MIGRATION: &str = include_str!("../migrations/0005_graph.pg.sql");
+const POSTGRES_SUMMARIES_MIGRATION: &str =
+    include_str!("../migrations/0006_directory_summaries.pg.sql");
 
 #[derive(Serialize)]
 pub(super) struct InitReport {
@@ -473,20 +481,28 @@ fn migrate_sqlite(transaction: &Connection) -> Result<(), Box<dyn Error>> {
             SQLITE_LEXICAL_MIGRATION,
             SQLITE_FILE_STATE_MIGRATION,
             SQLITE_GRAPH_MIGRATION,
+            SQLITE_SUMMARIES_MIGRATION,
         ],
         SqliteState::Owned(1) => &[
             SQLITE_EMBEDDINGS_MIGRATION,
             SQLITE_LEXICAL_MIGRATION,
             SQLITE_FILE_STATE_MIGRATION,
             SQLITE_GRAPH_MIGRATION,
+            SQLITE_SUMMARIES_MIGRATION,
         ],
         SqliteState::Owned(2) => &[
             SQLITE_LEXICAL_MIGRATION,
             SQLITE_FILE_STATE_MIGRATION,
             SQLITE_GRAPH_MIGRATION,
+            SQLITE_SUMMARIES_MIGRATION,
         ],
-        SqliteState::Owned(3) => &[SQLITE_FILE_STATE_MIGRATION, SQLITE_GRAPH_MIGRATION],
-        SqliteState::Owned(4) => &[SQLITE_GRAPH_MIGRATION],
+        SqliteState::Owned(3) => &[
+            SQLITE_FILE_STATE_MIGRATION,
+            SQLITE_GRAPH_MIGRATION,
+            SQLITE_SUMMARIES_MIGRATION,
+        ],
+        SqliteState::Owned(4) => &[SQLITE_GRAPH_MIGRATION, SQLITE_SUMMARIES_MIGRATION],
+        SqliteState::Owned(5) => &[SQLITE_SUMMARIES_MIGRATION],
         SqliteState::Owned(version) => {
             check_version("SQLite", version)?;
             &[]
@@ -505,16 +521,17 @@ fn migrate_sqlite(transaction: &Connection) -> Result<(), Box<dyn Error>> {
         .prepare(
             "SELECT r.backend, r.fingerprint, r.dimensions, r.lexical, r.revision, r.rules,
                     r.rules_sha256, r.eligible_files, r.indexed_files, r.indexed_at, r.updated_at,
-                    r.generation, r.max_tokens, r.chunker_version, r.graph,
+                    r.generation, r.max_tokens, r.chunker_version, r.graph, r.summaries,
                     e.kind, e.key, e.ordinal, e.title, e.start_line, e.end_line, e.symbol,
                     e.content, e.committed_at, e.embedding, t.names, t.body, t.scope,
                     f.path, f.sha256, f.chunks, f.indexed_at, f.revision, f.graph_rank,
                     g.from_path, g.ordinal, g.kind, g.from_symbol, g.line, g.target, g.qualifier,
-                    g.to_path, g.resolution, g.candidates
+                    g.to_path, g.resolution, g.candidates, d.path, d.summary
              FROM repositories r JOIN embeddings e ON e.root = r.root
              JOIN embedding_terms t ON (t.root, t.kind, t.key, t.ordinal)
                  = (e.root, e.kind, e.key, e.ordinal)
-             JOIN files f ON f.root = r.root JOIN edges g ON g.root = r.root LIMIT 0",
+             JOIN files f ON f.root = r.root JOIN edges g ON g.root = r.root
+             JOIN directories d ON d.root = r.root LIMIT 0",
         )
         .map_err(|_| io::Error::other("incomplete SQLite snapshot schema"))?;
     Ok(())
@@ -600,17 +617,24 @@ fn migrate_postgres(client: &mut Client) -> Result<(), Box<dyn Error>> {
             ("keyword search", POSTGRES_LEXICAL_MIGRATION),
             ("file state", POSTGRES_FILE_STATE_MIGRATION),
             ("graph", POSTGRES_GRAPH_MIGRATION),
+            ("directory summaries", POSTGRES_SUMMARIES_MIGRATION),
         ],
         2 => &[
             ("keyword search", POSTGRES_LEXICAL_MIGRATION),
             ("file state", POSTGRES_FILE_STATE_MIGRATION),
             ("graph", POSTGRES_GRAPH_MIGRATION),
+            ("directory summaries", POSTGRES_SUMMARIES_MIGRATION),
         ],
         3 => &[
             ("file state", POSTGRES_FILE_STATE_MIGRATION),
             ("graph", POSTGRES_GRAPH_MIGRATION),
+            ("directory summaries", POSTGRES_SUMMARIES_MIGRATION),
         ],
-        4 => &[("graph", POSTGRES_GRAPH_MIGRATION)],
+        4 => &[
+            ("graph", POSTGRES_GRAPH_MIGRATION),
+            ("directory summaries", POSTGRES_SUMMARIES_MIGRATION),
+        ],
+        5 => &[("directory summaries", POSTGRES_SUMMARIES_MIGRATION)],
         version => {
             check_version("PostgreSQL", version)?;
             &[]
@@ -630,15 +654,16 @@ fn migrate_postgres(client: &mut Client) -> Result<(), Box<dyn Error>> {
         .prepare(
             "SELECT r.backend, r.fingerprint, r.dimensions, r.lexical, r.revision, r.rules,
                     r.rules_sha256, r.eligible_files, r.indexed_files, r.indexed_at, r.updated_at,
-                    r.generation, r.max_tokens, r.chunker_version, r.graph,
+                    r.generation, r.max_tokens, r.chunker_version, r.graph, r.summaries,
                     e.kind, e.key, e.ordinal, e.title, e.start_line, e.end_line, e.symbol,
                     e.content, e.committed_at, e.terms, e.embedding,
                     f.path, f.sha256, f.chunks, f.indexed_at, f.revision, f.graph_rank,
                     g.from_path, g.ordinal, g.kind, g.from_symbol, g.line, g.target, g.qualifier,
-                    g.to_path, g.resolution, g.candidates
+                    g.to_path, g.resolution, g.candidates, d.path, d.summary
              FROM cidx_rust.repositories r JOIN cidx_rust.embeddings e ON e.root = r.root
              JOIN cidx_rust.files f ON f.root = r.root
-             JOIN cidx_rust.edges g ON g.root = r.root LIMIT 0",
+             JOIN cidx_rust.edges g ON g.root = r.root
+             JOIN cidx_rust.directories d ON d.root = r.root LIMIT 0",
         )
         .map_err(|_| io::Error::other("incomplete PostgreSQL snapshot schema"))?;
     transaction.commit()?;
@@ -943,12 +968,18 @@ pub(super) fn write_sqlite(
     }
     let plan = graph::plan(graph::sqlite_inputs(&transaction, root)?, write);
     graph::write_sqlite(&transaction, root, &plan)?;
+    summaries::write_sqlite(
+        &transaction,
+        root,
+        &summaries::plan_sqlite(&transaction, root)?,
+    )?;
     let coverage = &write.coverage;
     transaction.execute(
         "UPDATE repositories SET lexical = 1, revision = ?2, rules = ?3, rules_sha256 = ?4,
              eligible_files = ?5, indexed_files = (SELECT count(*) FROM files WHERE root = ?1),
              updated_at = ?6, indexed_at = CASE WHEN ?7 THEN ?6 ELSE indexed_at END,
-             generation = generation + 1, max_tokens = ?8, chunker_version = ?9, graph = ?10
+             generation = generation + 1, max_tokens = ?8, chunker_version = ?9, graph = ?10,
+             summaries = 1
          WHERE root = ?1",
         rusqlite::params![
             root,
@@ -1091,13 +1122,16 @@ pub(super) fn write_postgres(
     }
     let plan = graph::plan(graph::postgres_inputs(&mut transaction, root)?, write);
     graph::write_postgres(&mut transaction, root, &plan)?;
+    let directories = summaries::plan_postgres(&mut transaction, root)?;
+    summaries::write_postgres(&mut transaction, root, &directories)?;
     let coverage = &write.coverage;
     transaction.execute(
         "UPDATE cidx_rust.repositories SET lexical = true, revision = $2, rules = $3,
              rules_sha256 = $4, eligible_files = $5,
              indexed_files = (SELECT count(*) FROM cidx_rust.files WHERE root = $1),
              updated_at = $6, indexed_at = CASE WHEN $7 THEN $6 ELSE indexed_at END,
-             generation = generation + 1, max_tokens = $8, chunker_version = $9, graph = $10
+             generation = generation + 1, max_tokens = $8, chunker_version = $9, graph = $10,
+             summaries = true
          WHERE root = $1",
         &[
             &root,
@@ -1904,6 +1938,153 @@ pub(crate) mod shared_checks {
         assert!(read_graph(target, legacy).unwrap().edges.is_empty());
     }
 
+    fn summary_failure(target: Target<'_>, root: &str) -> SummaryFailure {
+        *read_summaries(target, root)
+            .err()
+            .expect("summaries should be unreadable")
+            .downcast::<SummaryFailure>()
+            .expect("a summary failure")
+    }
+
+    /// Sets the root's snapshot back to the state the schema 6 upgrade leaves: no summaries.
+    pub(crate) fn clear_summaries(target: Target<'_>, root: &str) {
+        match target {
+            Target::Sqlite(path) => Connection::open(path)
+                .unwrap()
+                .execute_batch(&format!(
+                    "DELETE FROM directories WHERE root = '{root}';
+                     UPDATE repositories SET summaries = 0 WHERE root = '{root}';"
+                ))
+                .unwrap(),
+            Target::Postgres(connection) => connect_postgres(connection)
+                .unwrap()
+                .batch_execute(&format!(
+                    "DELETE FROM cidx_rust.directories WHERE root = '{root}';
+                     UPDATE cidx_rust.repositories SET summaries = false WHERE root = '{root}';"
+                ))
+                .unwrap(),
+        }
+    }
+
+    /// Rebuilds directory summaries in every write so they follow the snapshot through full,
+    /// incremental and removing writes, and restores them on any write after the upgrade.
+    pub(crate) fn check_summary_writes(target: Target<'_>) {
+        let root = "/summaries";
+        let model = identity("one");
+        assert!(matches!(
+            summary_failure(target, root),
+            SummaryFailure::MissingSnapshot
+        ));
+        let mut full = full_write(vec![
+            declaring("src/app.rs", 0, "run"),
+            declaring("src/app.rs", 1, "parse"),
+            declaring("src/store/db.rs", 0, "Pool"),
+            chunk("README.md", 0, "intro"),
+        ]);
+        full.rows[3].title = "Overview".into();
+        write(target, root, &model, ModelPolicy::RequireMatch, &full).unwrap();
+        let stored = read_summaries(target, root).unwrap();
+        let summaries: Vec<(&str, &str)> = stored
+            .directories
+            .iter()
+            .map(|(path, summary)| (path.as_str(), summary.as_str()))
+            .collect();
+        assert_eq!(
+            summaries,
+            [
+                (
+                    ".",
+                    "1 file (md 1); 1 subdirectory (src). Sections: Overview."
+                ),
+                (
+                    "src",
+                    "1 file (rs 1); 1 subdirectory (store). Declares: run, parse."
+                ),
+                ("src/store", "1 file (rs 1). Declares: Pool."),
+            ]
+        );
+        assert_eq!(stored.files, ["README.md", "src/app.rs", "src/store/db.rs"]);
+        let state = read_state(target, root).unwrap().unwrap().snapshot.unwrap();
+        assert!(state.summaries);
+        assert_eq!(state.directories, 3);
+        assert_eq!(stored.generation, state.generation);
+
+        // An update that replaces one file and removes another rewrites only what changed and
+        // drops the directory left empty.
+        let update = WriteSet {
+            full: false,
+            files: vec![
+                FileState {
+                    path: "src/app.rs".into(),
+                    sha256: "sha-app-2".into(),
+                    chunks: 1,
+                },
+                FileState {
+                    path: "lib/util.rs".into(),
+                    sha256: "sha-util".into(),
+                    chunks: 1,
+                },
+            ],
+            removed_files: vec!["src/store/db.rs".into()],
+            rows: vec![
+                declaring("src/app.rs", 0, "serve"),
+                declaring("lib/util.rs", 0, "helper"),
+            ],
+            references_complete: false,
+            ..full_write(Vec::new())
+        };
+        write(target, root, &model, ModelPolicy::RequireMatch, &update).unwrap();
+        let stored = read_summaries(target, root).unwrap();
+        assert_eq!(
+            stored.directories.keys().collect::<Vec<_>>(),
+            [".", "lib", "src"]
+        );
+        assert_eq!(stored.directories["src"], "1 file (rs 1). Declares: serve.");
+        assert!(stored.directories["."].contains("2 subdirectories (lib, src)"));
+
+        // An upgraded snapshot has none until its next write, which needs no changed file.
+        let other = "/summaries-other";
+        write(
+            target,
+            other,
+            &model,
+            ModelPolicy::RequireMatch,
+            &full_write(vec![declaring("x.rs", 0, "x")]),
+        )
+        .unwrap();
+        clear_summaries(target, root);
+        assert!(matches!(
+            summary_failure(target, root),
+            SummaryFailure::SummariesRequired
+        ));
+        assert!(
+            !read_state(target, root)
+                .unwrap()
+                .unwrap()
+                .snapshot
+                .unwrap()
+                .summaries
+        );
+        assert_eq!(read_summaries(target, other).unwrap().directories.len(), 1);
+        let nothing_changed = WriteSet {
+            full: false,
+            references_complete: false,
+            ..full_write(Vec::new())
+        };
+        write(
+            target,
+            root,
+            &model,
+            ModelPolicy::RequireMatch,
+            &nothing_changed,
+        )
+        .unwrap();
+        assert_eq!(
+            read_summaries(target, root).unwrap().directories,
+            stored.directories
+        );
+    }
+
     /// Upgrades an index whose `/legacy` root holds a schema 3 snapshot with keyword data and one
     /// chunk, and checks that the snapshot survives without coverage and refuses an update.
     pub(crate) fn check_keyword_snapshot_upgrade(target: Target<'_>, upgrade: impl FnOnce()) {
@@ -1919,6 +2100,11 @@ pub(crate) mod shared_checks {
         let snapshot = upgraded.snapshot.unwrap();
         assert!(snapshot.lexical && snapshot.coverage.is_none());
         assert_eq!((snapshot.chunks, snapshot.generation), (1, 0));
+        assert!(!snapshot.summaries && snapshot.directories == 0);
+        assert!(matches!(
+            summary_failure(target, "/legacy"),
+            SummaryFailure::SummariesRequired
+        ));
         let update = WriteSet {
             full: false,
             ..full_write(Vec::new())
@@ -1987,6 +2173,11 @@ pub(crate) mod shared_checks {
         assert_eq!(counts(&pruned), counts(&planned));
         assert_eq!(pruned.keyword_rows, planned.keyword_rows);
         assert!(snapshot("/gone").is_none());
+        assert!(matches!(
+            summary_failure(target, "/gone"),
+            SummaryFailure::MissingSnapshot
+        ));
+        assert!(read_summaries(target, "/offline").is_ok());
         assert!(snapshot("/offline").is_some());
         assert!(
             prune(target, PruneScope::AllRoots, false, presence)
@@ -2039,6 +2230,7 @@ mod file_state_tests {
             },
         );
         check_graph_writes(Target::Sqlite(&path));
+        check_summary_writes(Target::Sqlite(&path));
         check_prune(Target::Sqlite(&path), || {
             let connection = Connection::open(&path).unwrap();
             connection

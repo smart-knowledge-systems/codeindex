@@ -67,6 +67,9 @@ struct OptionParameters {
     include_snippet: Option<bool>,
     /// Attach the query plan and each result's ranking components.
     explain: Option<bool>,
+    /// Attach the stored summary of each directory that holds a file result.
+    #[serde(alias = "includeSummary")]
+    include_summary: Option<bool>,
     /// Keep files whose current content was indexed since a duration such as "7d", "2w" or
     /// "3m", or an ISO 8601 date or UTC time.
     #[serde(alias = "changedSince")]
@@ -103,6 +106,7 @@ impl OptionParameters {
             directories: self.dir.map(Vec::from).unwrap_or_default(),
             include_snippet: self.include_snippet.unwrap_or_default(),
             explain: self.explain.unwrap_or_default(),
+            include_summary: self.include_summary.unwrap_or_default(),
             changed_since,
         };
         options.validate()?;
@@ -205,6 +209,24 @@ struct ImpactParameters {
     limit: Option<usize>,
 }
 
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct IntentParameters {
+    /// Most directory sections, shallowest first, from 1 to 5000. Defaults to 500.
+    limit: Option<usize>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DriftParameters {
+    /// Largest drift, 1 minus similarity, that a section may have and stay fresh, from 0 to 1.
+    /// Defaults to 0.3.
+    threshold: Option<f64>,
+    /// Repository-relative path of an indexed Markdown (.md) file. Defaults to AGENTS.md.
+    #[serde(alias = "agentsMdPath")]
+    agents_md_path: Option<String>,
+}
+
 /// A graph question, answered from the stored snapshot without the model.
 enum GraphWork {
     Importers(String, KindFilter, usize),
@@ -233,6 +255,9 @@ enum Work {
     Check(health::CheckOptions),
     Health,
     Graph(GraphWork),
+    Intent(usize),
+    /// Compares the repository-relative AGENTS.md with the summaries at a threshold.
+    Drift(String, f64),
 }
 
 struct Job {
@@ -488,6 +513,39 @@ impl Server {
             Err(error) => tool_error(error.to_string()),
         }
     }
+
+    #[tool(
+        description = "Generate AGENTS.md Markdown with one section per indexed directory, shallowest first, from the deterministic directory summaries the index stores: file counts by extension, subdirectories, declared names and Markdown section titles. Returns {markdown, directories, total, truncated} without writing a file. Returns complete sections up to the requested limit and a 128 KiB Markdown JSON budget.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn intent(&self, Parameters(args): Parameters<IntentParameters>) -> CallToolResult {
+        match crate::intent::limit(args.limit.unwrap_or(crate::intent::DEFAULT_LIMIT)) {
+            Ok(limit) => self.submit(Work::Intent(limit)).await,
+            Err(error) => tool_error(error.to_string()),
+        }
+    }
+
+    #[tool(
+        description = "Compare each section of an indexed Markdown (.md) file with the stored summary of its directory. Defaults to AGENTS.md. The path must match the indexed path byte for byte and contain no symlinks. A section is fresh when 1 minus the word similarity rounded to three decimal places is at most threshold, stale otherwise, and missing when it is empty or its directory has no summary. Also lists summarized directories without a section.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn drift(&self, Parameters(args): Parameters<DriftParameters>) -> CallToolResult {
+        let request =
+            crate::intent::threshold(args.threshold.unwrap_or(crate::intent::DEFAULT_THRESHOLD))
+                .map_err(|error| error.to_string())
+                .and_then(|threshold| {
+                    let path = args
+                        .agents_md_path
+                        .as_deref()
+                        .unwrap_or(crate::intent::AGENTS_MD);
+                    freshness::normalize_path(path)?;
+                    Ok((path.to_owned(), threshold))
+                });
+        match request {
+            Ok((path, threshold)) => self.submit(Work::Drift(path, threshold)).await,
+            Err(error) => tool_error(error),
+        }
+    }
 }
 
 impl Server {
@@ -523,6 +581,9 @@ fn search_diagnostic(error: &(dyn Error + 'static), fallback: &str) -> String {
         return failure.to_string();
     }
     if let Some(failure) = error.downcast_ref::<QueryError>() {
+        return failure.to_string();
+    }
+    if let Some(failure) = error.downcast_ref::<storage::SummaryFailure>() {
         return failure.to_string();
     }
     match error.downcast_ref::<SearchFailure>() {
@@ -578,7 +639,12 @@ fn run(
             .map_err(Into::into)
             .and_then(|()| {
                 let since = options.changed_since.unwrap_or_default();
-                health::changed(location, since, options.limit as usize)
+                health::changed(
+                    location,
+                    since,
+                    options.limit as usize,
+                    options.include_summary,
+                )
             })
             .and_then(json),
         Work::Changed(Some(query), options) => session(active, scope)?
@@ -633,8 +699,68 @@ fn run(
             .map_err(Into::into)
             .and_then(|()| storage::read_graph(location.target(), &location.key))
             .and_then(|graph| answer(&graph, work)),
+        Work::Intent(limit) => scope
+            .ensure_current()
+            .map_err(Into::into)
+            .and_then(|()| storage::read_summaries(location.target(), &location.key))
+            .and_then(|stored| {
+                const MAX_INTENT_MARKDOWN_JSON_BYTES: usize = 128 * 1024;
+                json(crate::intent::render_intent(
+                    &stored,
+                    limit,
+                    Some(MAX_INTENT_MARKDOWN_JSON_BYTES),
+                ))
+            }),
+        Work::Drift(path, threshold) => scope
+            .ensure_current()
+            .map_err(Into::into)
+            .and_then(|()| storage::read_summaries(location.target(), &location.key))
+            .and_then(|stored| {
+                let text = read_indexed_markdown(location, &stored.files, &path)?;
+                json(crate::intent::drift(
+                    &stored.directories,
+                    &text,
+                    path,
+                    threshold,
+                ))
+            }),
     };
     encoded.map_err(|error| search_diagnostic(error.as_ref(), fallback))
+}
+
+fn read_indexed_markdown(
+    location: &crate::location::Location,
+    files: &[String],
+    path: &str,
+) -> Result<String, QueryError> {
+    if !path.ends_with(".md")
+        || files
+            .binary_search_by(|file| file.as_str().cmp(path))
+            .is_err()
+    {
+        return Err(QueryError(format!(
+            "{path} is not an indexed Markdown file in this repository. \
+             Run cidx update after creating or changing it; \
+             MCP drift reads only indexed regular Markdown files (symlinks are not indexed)."
+        )));
+    }
+    let file = location
+        .root
+        .open_file(std::path::Path::new(path))
+        .map_err(|error| {
+            QueryError(if error.kind() == std::io::ErrorKind::NotFound {
+                let hint = if path == crate::intent::AGENTS_MD {
+                    ". Generate it with cidx intent --out AGENTS.md"
+                } else {
+                    ""
+                };
+                format!("{path} not found on disk{hint}")
+            } else {
+                format!("could not open {path} as a regular file inside the repository")
+            })
+        })?;
+    crate::intent::read_bounded(file)
+        .map_err(|error| QueryError(format!("could not read {path}: {error}")))
 }
 
 fn answer(graph: &StoredGraph, work: GraphWork) -> Result<serde_json::Value, Box<dyn Error>> {

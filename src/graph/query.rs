@@ -18,7 +18,7 @@ pub(crate) const MAX_DEPTH: usize = 10;
 pub(crate) const DEFAULT_GRAPH_LIMIT: usize = 500;
 pub(crate) const MAX_GRAPH_LIMIT: usize = 5_000;
 
-/// A rejected graph request.
+/// A rejected graph, intent or drift request.
 #[derive(Debug)]
 pub(crate) struct QueryError(pub(crate) String);
 
