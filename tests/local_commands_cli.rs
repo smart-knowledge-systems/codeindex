@@ -413,6 +413,18 @@ fn setup_previews_and_requires_noninteractive_approval() {
     assert!(plan.contains("install-hook"));
     no_setup_writes(root);
 
+    let unusable = root.join("data-file");
+    fs::write(&unusable, b"").unwrap();
+    let output = setup(root, &["--dry-run"])
+        .env("CIDX_DATA_DIR", &unusable)
+        .output()
+        .unwrap();
+    assert!(stdout(&output).contains("model fetch embeddinggemma-2/1"));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("warning: skipping the cidx model cache"),
+        "{output:?}"
+    );
+
     let output = setup(root, &["--install-hook"]).output().unwrap();
     assert!(!output.status.success());
     assert_eq!(std::str::from_utf8(&output.stdout).unwrap(), plan);

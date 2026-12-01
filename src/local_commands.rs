@@ -412,7 +412,7 @@ impl Setup {
         let index = &models.index_model.value;
         let installed_index = match &self.local.model_dir {
             Some(_) => None,
-            None => models::CachedModel::open(index)?,
+            None => models::CachedModel::locate(index)?,
         };
         let stored_tokens = coverage
             .and_then(|coverage| coverage.max_tokens)
@@ -449,7 +449,7 @@ impl Setup {
             }
         };
         let query = &models.query_model.value;
-        let fetch_query = models.is_split() && models::CachedModel::open(query)?.is_none();
+        let fetch_query = models.is_split() && models::CachedModel::locate(query)?.is_none();
         let fetch = [(fetch_index, index), (fetch_query, query)]
             .into_iter()
             .filter(|(missing, _)| *missing)

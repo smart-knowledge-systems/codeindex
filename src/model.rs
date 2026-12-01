@@ -109,10 +109,9 @@ fn load(
         let (engine, identity) = load_full(Some(model_dir), "the explicit model directory")?;
         return Ok(loaded(engine, identity, ModelMetadata::default()));
     }
-    let cached = if model.is_default() {
-        CachedModel::find()
-    } else {
-        Some(CachedModel::open(model)?.ok_or_else(|| NotInstalled(model.clone()))?)
+    let cached = match CachedModel::locate(model)? {
+        None if !model.is_default() => return Err(NotInstalled(model.clone()).into()),
+        cached => cached,
     };
     let Some(cached) = cached else {
         let (engine, identity) = load_full(None, "Ollama or Hugging Face discovery")?;
