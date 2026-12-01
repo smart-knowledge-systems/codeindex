@@ -20,6 +20,9 @@ pub(crate) struct Embedder {
 enum Engine {
     Full(Box<FullEmbedder>),
     Qqi(Box<gemlet::Qqi>),
+    /// Counts tokens with the synthetic tokenizer and gives every input the same vector.
+    #[cfg(test)]
+    Fixture(Box<gemlet::FullTokenizer>),
 }
 
 /// The longest input a package's model embeds: its declared limit, capped by its runtime's.
@@ -39,6 +42,8 @@ impl Embedder {
         match &self.engine {
             Engine::Full(model) => model.token_count(input),
             Engine::Qqi(model) => model.token_count(input),
+            #[cfg(test)]
+            Engine::Fixture(tokenizer) => tokenizer.token_count(input),
         }
     }
 
@@ -55,6 +60,10 @@ impl Embedder {
         let result = match &self.engine {
             Engine::Full(model) => model.embed(inputs, options)?,
             Engine::Qqi(model) => model.embed(inputs, options)?,
+            #[cfg(test)]
+            Engine::Fixture(_) => {
+                return Ok(inputs.iter().map(|_| vec![1.0, 0.0]).collect());
+            }
         };
         if result.embeddings.len() != inputs.len() {
             return Err(io::Error::other(
@@ -113,6 +122,10 @@ fn load(
     };
     cached.verify_files()?;
     let metadata = cached.metadata()?;
+    #[cfg(test)]
+    if let Some((engine, identity)) = load_fixture(model, cached.path())? {
+        return Ok(loaded(engine, identity, metadata));
+    }
     let (engine, identity) = match metadata.backend.unwrap_or_default() {
         ModelBackend::Full if model.is_default() => {
             load_full(Some(cached.path()), "the default cidx model cache")?
@@ -178,6 +191,36 @@ fn load_qqi(model: &ModelRef, path: &Path) -> Result<(Engine, IndexIdentity), Bo
     };
     Ok((Engine::Qqi(Box::new(qqi)), identity))
 }
+
+/// Loads a package that [`crate::models::install_fixture`] wrote as the fixture model, which
+/// each package name and version identifies by its own fingerprint.
+#[cfg(test)]
+fn load_fixture(
+    model: &ModelRef,
+    path: &Path,
+) -> Result<Option<(Engine, IndexIdentity)>, Box<dyn Error>> {
+    let tokenizer = path.join(crate::models::FIXTURE_TOKENIZER);
+    if !tokenizer.is_file() {
+        return Ok(None);
+    }
+    let identity = IndexIdentity {
+        backend: "fixture".into(),
+        fingerprint: fixture_fingerprint(model),
+        dimensions: 2,
+        source: format!("fixture model {model}"),
+        pairing: None,
+    };
+    let tokenizer = gemlet::FullTokenizer::from_file(&tokenizer)?;
+    Ok(Some((Engine::Fixture(Box::new(tokenizer)), identity)))
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_fingerprint(model: &ModelRef) -> String {
+    crate::source::sha256_hex(model.to_string().as_bytes())
+}
+
+#[cfg(test)]
+mod end_to_end_tests;
 
 fn device_identity(backend: FullBackend) -> io::Result<String> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

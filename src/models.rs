@@ -499,6 +499,38 @@ impl CachedModel {
     }
 }
 
+/// The file whose presence makes a cached package load as the test fixture model.
+#[cfg(all(test, feature = "inference"))]
+pub(crate) const FIXTURE_TOKENIZER: &str = "word-level-tokenizer.json";
+
+/// Installs a verified package that holds only the synthetic tokenizer, so tests load the
+/// fixture model with real manifest metadata.
+#[cfg(all(test, feature = "inference"))]
+pub(crate) fn install_fixture(data_dir: &Path, model: &ModelRef, metadata: ModelMetadata) {
+    let version = data_dir
+        .join("models")
+        .join(&model.name)
+        .join(&model.version);
+    fs::create_dir_all(&version).unwrap();
+    let bytes: &[u8] = include_bytes!("../tests/fixtures/word-level-tokenizer.json");
+    let path = version.join(FIXTURE_TOKENIZER);
+    fs::write(&path, bytes).unwrap();
+    let manifest = Manifest {
+        metadata,
+        files: vec![ModelFile {
+            path: FIXTURE_TOKENIZER.to_owned(),
+            size: bytes.len() as u64,
+            sha256: format!("{:x}", Sha256::digest(bytes)),
+            modified_ns: modified_ns(fs::metadata(&path).unwrap().modified()),
+        }],
+    };
+    fs::write(
+        version.join(VERIFIED_MARKER),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+}
+
 /// A configured model that the cache does not hold. The message names no local path.
 #[derive(Debug)]
 pub(crate) struct NotInstalled(pub(crate) ModelRef);
