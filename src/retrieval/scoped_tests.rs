@@ -211,7 +211,9 @@ fn scoped_search() {
         let args: Vec<String> = serde_json::from_str(args.to_str().unwrap()).unwrap();
         // Exit after the command so the test harness cannot append text to its JSON output.
         match run(
-            Cli::parse_from(std::iter::once("cidx").chain(args.iter().map(String::as_str))).command,
+            Cli::parse_from(std::iter::once("cidx").chain(args.iter().map(String::as_str)))
+                .command
+                .unwrap(),
         ) {
             Ok(()) => std::process::exit(0),
             Err(error) => {
