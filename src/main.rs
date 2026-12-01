@@ -9,6 +9,7 @@ mod index_input;
 mod intent;
 #[cfg(any(feature = "inference", test))]
 mod lexical;
+mod local_commands;
 mod location;
 #[cfg(feature = "inference")]
 mod mcp;
@@ -214,10 +215,13 @@ enum Command {
     },
     /// Serve semantic search for one indexed root over MCP stdio.
     #[cfg(feature = "inference")]
+    #[command(alias = "serve")]
     Mcp {
         #[command(flatten)]
         scope: SearchArgs,
     },
+    /// Print an MCP stdio configuration snippet for an agent.
+    McpConfig(local_commands::McpConfig),
     /// Draw the repository's file import graph from the index.
     Graph {
         /// Output format.
@@ -861,6 +865,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         #[cfg(feature = "inference")]
         Command::Mcp { scope } => mcp::serve(scope.into()),
+        Command::McpConfig(args) => args.run(),
         Command::Graph {
             format,
             limit,

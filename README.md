@@ -92,9 +92,9 @@ cargo run -- init --postgres
 ## Search
 
 ```sh
-cargo run --locked --features mlx -- search 'parse commit history' --path .
+cargo run --locked --features mlx -- search 'parse commit history' .
 cargo run --locked --features mlx -- search write_sqlite --lang rust --dir src --include-snippet --format pretty
-cargo run --locked --features mlx -- mcp --path .
+cargo run --locked --features mlx -- mcp .
 ```
 
 Use the same directory, database, and model as `index`. Both commands accept `--db <path>`, `--postgres`, and `--model-dir <path>`. The `inference` feature enables the same commands with Candle. Search queries must fit the model's token budget.
@@ -113,6 +113,8 @@ Search ranks chunks with three routes. These are cosine similarity, keyword matc
 | `--format <f>` | `json` | `json`, `pretty`, or `compact` (`path:line:score`, or `hash:score` for commits). `--pretty` and `--json` are aliases. |
 
 `--changed-since <t>` (MCP `changed_since` or `changedSince`) keeps only files whose current content was first indexed at or after `t`, which is `Nd`, `Nw` or `Nm` before now, a `YYYY-MM-DD` date at UTC midnight, or a `YYYY-MM-DDTHH:MM[:SS[.fff]]` time in UTC or with a `Z` or `±HH:MM` offset. It excludes commits. Without a query, `cidx search --changed-since <t>` lists those files newest first with their `indexed_at` times and needs no model. With `--include-summary`, the list also carries the `summaries` of the listed files' directories. The index stores commit times, but the legacy `--since` commit filter, `--scope` and `--include-skeleton` are not implemented yet. The CLI flags and the MCP options `scope`, `since` and `includeSkeleton` fail with the same "not supported yet" error, and the MCP tools reject any other option they do not list.
+
+Use `cidx mcp-config [DIR] [--db PATH | --postgres] [--model-dir PATH] [--name NAME]` to print a JSON settings snippet for an agent. The generated server entry defaults to `codeindex` and uses absolute paths so the client can launch it from another directory. Supply the agent's own `CIDX_DATABASE_URL` for PostgreSQL. `cidx serve` is an alias for `cidx mcp`.
 
 The CLI and the MCP stdio tools share the same operation and validation. The `search` tool accepts `query`, and the `batchSearch` tool accepts 1 to 10 `queries`. Both take `limit`, `min_score`, `lang` and `dir` as string arrays or comma-separated strings, `include_snippet`, `include_summary` and `explain`. The tools also accept the legacy spellings `topN`, `top_n`, `minScore`, `includeSnippet` and `includeSummary` as aliases, which their schemas do not list. Unlike the legacy tools, which always attached summaries, the Rust tools attach them only when asked. `batchSearch` embeds each distinct query once and returns `{"results": [{"query", "hits", "truncated"}]}` in request order. Each response reports whether the limit omitted more ranked results. Search reads one snapshot per request and refuses an embedding model that differs from the one that wrote it. The MCP server fixes the repository and SQLite path or PostgreSQL connection settings at startup. Restart it if the checkout moves or is replaced.
 
