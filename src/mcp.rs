@@ -165,7 +165,7 @@ struct NoParameters {}
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct CrossRepoParameters {
-    /// Registered repository root path on the server database. Defaults to the server root.
+    /// Only include outgoing edges from this registered root path.
     #[serde(rename = "repoPath", alias = "repo_path")]
     repo_path: Option<String>,
     /// Maximum edges to show, from 1 to 500.
@@ -754,18 +754,7 @@ fn run(
             .and_then(|graph| answer(&graph, work)),
         Work::CrossRepo(repo_path, limit) => (|| {
             scope.ensure_current()?;
-            if let Some(path) = repo_path
-                && !path.is_empty()
-                && path != location.key
-                && !storage::registry::repositories(location.target())?
-                    .iter()
-                    .any(|repo| repo.repository.root == path)
-            {
-                return Err(crate::retrieval_scope::ScopeError(
-                    "repoPath must identify the server project or a repository registered in its index".into(),
-                ).into());
-            }
-            crate::cross_repo::report(location.target(), limit)
+            crate::cross_repo::report(location.target(), limit, repo_path.as_deref())
         })(),
         Work::ListRepositories => (|| {
             scope.ensure_current()?;

@@ -1226,7 +1226,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             path.as_deref(),
             store.db.as_deref(),
             store.postgres,
-            |target| write_report(&cross_repo::report(target, limit)?),
+            |target| write_report(&cross_repo::report(target, limit, None)?),
         ),
         Command::Graph {
             format,

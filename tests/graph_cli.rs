@@ -776,18 +776,26 @@ mod mcp {
             ]})
         );
         let report = cli_json(&cidx(&["cross-repo", "--db", fixture.db.to_str().unwrap()]));
-        for (id, args) in [(14, json!({})), (15, json!({"repoPath": outside}))] {
-            let reply = tool(&mut child, &output, id, "getCrossRepoEdges", args);
-            assert_eq!(reply["structuredContent"], report);
+        let unfiltered = tool(&mut child, &output, 14, "getCrossRepoEdges", json!({}));
+        assert_eq!(unfiltered["structuredContent"], report);
+        for (id, path) in [
+            (15, outside.as_path()),
+            (16, std::path::Path::new("/unregistered")),
+        ] {
+            let filtered = tool(
+                &mut child,
+                &output,
+                id,
+                "getCrossRepoEdges",
+                json!({"repoPath": path}),
+            );
+            assert_eq!(filtered["isError"], false);
+            assert_eq!(filtered["structuredContent"]["total"], 0);
+            assert_eq!(
+                filtered["structuredContent"]["incomplete_graph_repos"],
+                json!([])
+            );
         }
-        let refused = tool(
-            &mut child,
-            &output,
-            16,
-            "getCrossRepoEdges",
-            json!({"repoPath": "/unregistered"}),
-        );
-        assert_eq!(refused["isError"], true);
         drop(child.0.stdin.take());
         assert!(child.0.wait().unwrap().success());
         reader.join().unwrap();

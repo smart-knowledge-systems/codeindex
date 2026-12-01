@@ -2249,7 +2249,7 @@ pub(crate) mod shared_checks {
                 .is::<UpgradeRequired>()
         );
         assert!(
-            crate::cross_repo::report(target, 10)
+            crate::cross_repo::report(target, 10, None)
                 .unwrap_err()
                 .is::<UpgradeRequired>()
         );

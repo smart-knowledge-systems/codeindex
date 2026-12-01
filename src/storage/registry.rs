@@ -578,10 +578,18 @@ pub(super) mod tests {
                     .report(target, Some(&host), include_status);
             assert_eq!(own["root"], local.root);
         }
-        let edges = crate::cross_repo::report(target, 1).unwrap();
+        let edges = crate::cross_repo::report(target, 1, None).unwrap();
         assert_eq!(edges["total"], 1);
         assert_eq!(edges["edges"][0]["target_repo"], "registry-remote");
         assert_eq!(edges["edges"][0]["provenance"], "cross_repo");
+        assert_eq!(
+            crate::cross_repo::report(target, 1, Some(root)).unwrap()["total"],
+            1
+        );
+        assert_eq!(
+            crate::cross_repo::report(target, 1, Some(foreign)).unwrap()["total"],
+            0
+        );
         let xref = |symbol| {
             serde_json::from_str::<serde_json::Value>(
                 &crate::cross_repo::xref(target, symbol, 10, true).unwrap(),

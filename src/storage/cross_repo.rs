@@ -27,7 +27,10 @@ fn declaration_sql(schema: &str, symbols: &str) -> String {
     )
 }
 
-fn reference_sql(schema: &str, symbol: &str, backslash: &str) -> String {
+fn reference_sql(schema: &str, symbol: &str, root: &str, backslash: &str) -> String {
+    let terminal = format!("rtrim(e.target, '/:.' || {backslash})");
+    let cross_candidate = "e.resolution IN ('name', 'unresolved')
+        AND (e.kind != 'import' OR substr(e.target, 1, 1) NOT IN ('.', '/'))";
     format!(
         "SELECT DISTINCT rr.name, e.from_path, e.line, e.kind, e.target, e.qualifier,
                          e.to_path, e.resolution IN ('name', 'unresolved')
@@ -35,13 +38,11 @@ fn reference_sql(schema: &str, symbol: &str, backslash: &str) -> String {
          JOIN {schema}repositories r ON r.root = rr.root
          JOIN {schema}edges e ON e.root = rr.root
          WHERE r.graph
-           AND (e.to_path IS NOT NULL OR (
-               e.resolution IN ('name', 'unresolved')
-               AND (e.kind != 'import' OR substr(e.target, 1, 1) NOT IN ('.', '/'))
-           ))
+           AND ({root} IS NULL OR rr.root = {root})
+           AND (({cross_candidate}) OR ({symbol} IS NOT NULL AND e.to_path IS NOT NULL))
            AND ({symbol} IS NULL OR CASE WHEN e.kind = 'import' THEN
                e.qualifier = {symbol}
-               OR rtrim(e.target, '/:.' || {backslash}) LIKE '%' || {symbol}
+               OR substr({terminal}, length({terminal}) - length({symbol}) + 1) = {symbol}
                OR EXISTS (
                    SELECT 1 FROM {schema}embeddings d
                    WHERE d.root = e.root AND d.kind = 'chunk' AND d.key = e.to_path
@@ -51,10 +52,11 @@ fn reference_sql(schema: &str, symbol: &str, backslash: &str) -> String {
     )
 }
 
-fn incomplete_sql(schema: &str) -> String {
+fn incomplete_sql(schema: &str, root: &str) -> String {
     format!(
         "SELECT rr.name FROM {schema}repository_registry rr
-         JOIN {schema}repositories r ON rr.root = r.root WHERE NOT r.graph"
+         JOIN {schema}repositories r ON rr.root = r.root
+         WHERE NOT r.graph AND ({root} IS NULL OR rr.root = {root})"
     )
 }
 
@@ -75,6 +77,7 @@ fn declaration_symbols<'a>(
 pub(crate) fn inventory(
     target: Target<'_>,
     symbol: Option<&str>,
+    source_root: Option<&str>,
 ) -> Result<Inventory, Box<dyn Error>> {
     let (mut declarations, mut references, mut incomplete_graph_repos) = match target {
         Target::Sqlite(path) => {
@@ -88,9 +91,9 @@ pub(crate) fn inventory(
                 }
                 SqliteState::Owned(version) => require_current_version("SQLite", version)?,
             }
-            let mut references = tx.prepare(&reference_sql("", "?1", "char(92)"))?;
+            let mut references = tx.prepare(&reference_sql("", "?1", "?2", "char(92)"))?;
             let references = references
-                .query_map([symbol], |row| {
+                .query_map([symbol, source_root], |row| {
                     let kind: String = row.get(3)?;
                     Ok(Reference {
                         repo: row.get(0)?,
@@ -117,8 +120,8 @@ pub(crate) fn inventory(
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             let incomplete = tx
-                .prepare(&incomplete_sql(""))?
-                .query_map([], |row| row.get(0))?
+                .prepare(&incomplete_sql("", "?1"))?
+                .query_map([source_root], |row| row.get(0))?
                 .collect::<Result<Vec<_>, _>>()?;
             (declarations, references, incomplete)
         }
@@ -135,8 +138,8 @@ pub(crate) fn inventory(
             require_current_version("PostgreSQL", version)?;
             let references = tx
                 .query(
-                    &reference_sql("cidx_rust.", "$1::text", "chr(92)"),
-                    &[&symbol],
+                    &reference_sql("cidx_rust.", "$1::text", "$2::text", "chr(92)"),
+                    &[&symbol, &source_root],
                 )?
                 .iter()
                 .map(|row| {
@@ -172,7 +175,7 @@ pub(crate) fn inventory(
                 })
                 .collect::<Result<Vec<_>, postgres::Error>>()?;
             let incomplete = tx
-                .query(&incomplete_sql("cidx_rust."), &[])?
+                .query(&incomplete_sql("cidx_rust.", "$1::text"), &[&source_root])?
                 .iter()
                 .map(|row| row.try_get(0))
                 .collect::<Result<Vec<_>, postgres::Error>>()?;

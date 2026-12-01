@@ -150,13 +150,14 @@ fn edges<'a>(
 pub(crate) fn report(
     target: Target<'_>,
     limit: usize,
+    source_root: Option<&str>,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
     let limit = query::limit(limit)?;
     let storage::cross_repo::Inventory {
         declarations,
         references,
         incomplete_graph_repos,
-    } = storage::cross_repo::inventory(target, None)?;
+    } = storage::cross_repo::inventory(target, None, source_root)?;
     let mut shown = Vec::new();
     let mut total = 0;
     let mut kinds = BTreeMap::new();
@@ -200,7 +201,7 @@ pub(crate) fn xref(
         declarations,
         references,
         incomplete_graph_repos,
-    } = storage::cross_repo::inventory(target, Some(symbol))?;
+    } = storage::cross_repo::inventory(target, Some(symbol), None)?;
     let definitions: BTreeSet<(&str, &str)> = declarations
         .iter()
         .map(|declaration| (declaration.repo.as_str(), declaration.path.as_str()))
