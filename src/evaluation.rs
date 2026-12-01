@@ -23,7 +23,7 @@ pub(crate) struct EvalArgs {
     #[arg(long, value_delimiter = ',', default_value = "1,5,10", value_parser = clap::value_parser!(u32).range(1..))]
     k: Vec<u32>,
     /// Score rankings from a JSON file without loading a model or opening a database.
-    #[arg(long, conflicts_with_all = ["path", "db", "postgres", "model_dir"])]
+    #[arg(long, conflicts_with_all = ["path", "db", "postgres", "model_dir", "model_level", "index_model", "query_model"])]
     results: Option<PathBuf>,
     /// Root used when indexing (default: current directory).
     #[arg(long)]

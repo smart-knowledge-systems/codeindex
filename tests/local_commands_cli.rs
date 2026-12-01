@@ -208,6 +208,40 @@ fn model_dir_refuses_model_flags_and_variables_that_select_another_model() {
 }
 
 #[test]
+fn options_that_load_no_model_refuse_the_model_flags() {
+    let scratch = TempDir::new().unwrap();
+    let root = scratch.path();
+    for args in [
+        &["index", ".", "--dry-run", "--model-level", "light"][..],
+        &["check", ".", "--skip-model", "--index-model", "other/1"],
+        &[
+            "eval",
+            "--results",
+            "ranked.json",
+            "--query-model",
+            "other/1",
+        ],
+    ] {
+        let output = cidx(root, args).output().unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("cannot be used with"), "{args:?}: {stderr}");
+    }
+    let output = cidx(root, &["index", ".", "--dry-run"])
+        .env_remove("CIDX_MODEL_LEVEL")
+        .env_remove("CIDX_QUERY_MODEL")
+        .env("CIDX_INDEX_MODEL", "other/1")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cannot preview index model other/1 from CIDX_INDEX_MODEL"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn config_reports_sources_and_reads_schema_without_creating_an_index() {
     let scratch = TempDir::new().unwrap();
     let root = scratch.path().canonicalize().unwrap();

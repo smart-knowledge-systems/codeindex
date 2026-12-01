@@ -139,14 +139,20 @@ impl Origin {
     }
 }
 
+impl fmt::Display for Origin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Flag(name) | Self::Env(name) => f.write_str(name),
+            Self::FollowsIndex(name) => write!(f, "follows {name}"),
+            Self::ModelDir => f.write_str(MODEL_DIR_FLAG),
+            Self::Default => f.write_str("default"),
+        }
+    }
+}
+
 impl Serialize for Origin {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Flag(name) | Self::Env(name) => serializer.serialize_str(name),
-            Self::FollowsIndex(name) => serializer.collect_str(&format_args!("follows {name}")),
-            Self::ModelDir => serializer.serialize_str(MODEL_DIR_FLAG),
-            Self::Default => serializer.serialize_str("default"),
-        }
+        serializer.collect_str(self)
     }
 }
 
@@ -155,6 +161,9 @@ pub(crate) struct Setting<T> {
     pub(crate) value: T,
     pub(crate) source: Origin,
 }
+
+/// The argument ids of [`ModelFlags`], for options that use no model.
+pub(crate) const MODEL_FLAGS: [&str; 3] = ["model_level", "index_model", "query_model"];
 
 /// Model selection flags shared by every command that loads a model, including `cidx mcp`.
 #[derive(Args, Clone, Debug, Default)]
@@ -296,6 +305,19 @@ impl ModelSettings {
             index_model,
             query_model,
         })
+    }
+
+    /// Fails when a variable selects an index model other than the full model, whose tokenizer
+    /// `operation` measures with.
+    pub(crate) fn require_full_index(&self, operation: &str) -> io::Result<()> {
+        let index = &self.index_model;
+        if index.value.is_default() {
+            return Ok(());
+        }
+        Err(invalid(format!(
+            "{operation} measures chunks with the full model's tokenizer, so it cannot preview index model {} from {}",
+            index.value, index.source
+        )))
     }
 
     /// Whether queries use a different model from the one that writes the index.

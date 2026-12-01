@@ -37,7 +37,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use gemlet::FullTokenizer;
-use model_settings::{ModelFlags, ModelSettings};
+use model_settings::{MODEL_FLAGS, ModelFlags, ModelSettings};
 use serde::Serialize;
 
 #[derive(Parser)]
@@ -79,8 +79,8 @@ enum Command {
         /// Select a registered repository by name.
         #[arg(long, conflicts_with_all = ["path", "dry_run"])]
         repo: Option<String>,
-        /// Analyze index inputs locally.
-        #[arg(long)]
+        /// Analyze index inputs locally with the full model's tokenizer.
+        #[arg(long, conflicts_with_all = MODEL_FLAGS)]
         dry_run: bool,
         /// Local SQLite index path (default: .cidx-rust.db under the selected directory).
         #[arg(long, conflicts_with_all = ["postgres", "dry_run"])]
@@ -182,7 +182,7 @@ enum Command {
         #[arg(long, conflicts_with = "skip_model")]
         model_dir: Option<PathBuf>,
         /// Skip loading the model to compare it with the index.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = MODEL_FLAGS)]
         skip_model: bool,
         #[command(flatten)]
         models: ModelFlags,
@@ -1020,6 +1020,8 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
             models,
         } => {
             if dry_run {
+                ModelSettings::resolve(&models, tokenizer.model_dir.as_deref())?
+                    .require_full_index("index --dry-run")?;
                 let max_tokens = tokenizer.full_budget();
                 let tokenizer = tokenizer.load()?;
                 return write_report(&index_input::preview(&path, &tokenizer, max_tokens)?);
