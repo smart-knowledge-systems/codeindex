@@ -919,6 +919,12 @@ pub(crate) fn serve(scope: SearchScope) -> Result<(), Box<dyn Error>> {
     })
 }
 
+/// The tools the server registers, for checks that documentation names real tools.
+#[cfg(test)]
+pub(crate) fn registered_tools() -> Vec<rmcp::model::Tool> {
+    Server::tool_router().list_all()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

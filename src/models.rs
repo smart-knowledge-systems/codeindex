@@ -26,7 +26,7 @@ pub(crate) use package::{PackageFile, PackageSource, package};
 
 pub(crate) const DEFAULT_NAME: &str = "embeddinggemma-2";
 pub(crate) const DEFAULT_VERSION: &str = "1";
-const DEFAULT_BASE_URL: &str = "https://cdn.fugl.dev/models";
+pub(crate) const DEFAULT_BASE_URL: &str = "https://cdn.fugl.dev/models";
 const MANIFEST_FILE: &str = "manifest.json";
 const VERIFIED_MARKER: &str = ".verified";
 const MARKER_TEMP_PREFIX: &str = ".verified.tmp-";
@@ -734,6 +734,25 @@ fn read_marker(root: &Dir) -> io::Result<Manifest> {
 /// matching file whose time had changed.
 fn verify_dir(root: &Dir, mode: Check) -> io::Result<Option<Manifest>> {
     let mut manifest = read_marker(root)?;
+    let mut refreshed = verify_entries(root, &manifest, mode)?;
+    if refreshed.is_empty() {
+        return Ok(None);
+    }
+    for file in &mut manifest.files {
+        if let Some(modified) = refreshed.remove(&file.path) {
+            file.modified_ns = Some(modified);
+        }
+    }
+    Ok(Some(manifest))
+}
+
+/// Checks that `root` holds exactly the files `manifest` lists, apart from the marker, and
+/// returns the new modification times of files a recorded check hashed.
+fn verify_entries(
+    root: &Dir,
+    manifest: &Manifest,
+    mode: Check,
+) -> io::Result<BTreeMap<String, u64>> {
     let mut refreshed = BTreeMap::new();
     let mut files: BTreeMap<_, _> = manifest
         .files
@@ -775,15 +794,7 @@ fn verify_dir(root: &Dir, mode: Check) -> io::Result<Option<Manifest>> {
             path.display()
         )));
     }
-    if refreshed.is_empty() {
-        return Ok(None);
-    }
-    for file in &mut manifest.files {
-        if let Some(modified) = refreshed.remove(&file.path) {
-            file.modified_ns = Some(modified);
-        }
-    }
-    Ok(Some(manifest))
+    Ok(refreshed)
 }
 
 /// An interrupted marker rewrite can leave `.verified.tmp-<pid>-<nanos>`. The exact digit
@@ -847,31 +858,7 @@ impl Remote {
                 return Err(invalid("CIDX_MODEL_BASE_URL must use UTF-8"));
             }
         };
-        let uri: Uri = base_url
-            .parse()
-            .map_err(|_| invalid("invalid model base URL"))?;
-        let host = uri
-            .host()
-            .filter(|host| !host.is_empty())
-            .ok_or_else(|| invalid("model base URL needs a host"))?;
-        if uri.query().is_some()
-            || base_url.contains('#')
-            || uri.authority().is_some_and(|a| a.as_str().contains('@'))
-        {
-            return Err(invalid(
-                "model base URL must omit credentials, query, and fragment",
-            ));
-        }
-        let https = uri.scheme_str() == Some("https");
-        let loopback = host
-            .trim_matches(['[', ']'])
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
-        if !(https || uri.scheme_str() == Some("http") && loopback) {
-            return Err(invalid(
-                "model base URL requires HTTPS or a loopback HTTP address",
-            ));
-        }
+        let https = validate_base_url(&base_url)?;
         let agent = Agent::config_builder()
             .max_redirects(0)
             .https_only(https)
@@ -904,6 +891,35 @@ impl Remote {
         }
         Ok(response.into_body().into_reader())
     }
+}
+
+pub(crate) fn validate_base_url(base_url: &str) -> io::Result<bool> {
+    let uri: Uri = base_url
+        .parse()
+        .map_err(|_| invalid("invalid model base URL"))?;
+    let host = uri
+        .host()
+        .filter(|host| !host.is_empty())
+        .ok_or_else(|| invalid("model base URL needs a host"))?;
+    if uri.query().is_some()
+        || base_url.contains('#')
+        || uri.authority().is_some_and(|a| a.as_str().contains('@'))
+    {
+        return Err(invalid(
+            "model base URL must omit credentials, query, and fragment",
+        ));
+    }
+    let https = uri.scheme_str() == Some("https");
+    let loopback = host
+        .trim_matches(['[', ']'])
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback());
+    if !(https || uri.scheme_str() == Some("http") && loopback) {
+        return Err(invalid(
+            "model base URL requires HTTPS or a loopback HTTP address",
+        ));
+    }
+    Ok(https)
 }
 
 #[cfg(test)]

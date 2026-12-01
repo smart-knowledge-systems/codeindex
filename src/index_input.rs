@@ -1,7 +1,9 @@
 #[cfg(feature = "inference")]
 mod inference;
+#[cfg(all(feature = "inference", test))]
+pub(crate) use inference::FixtureModel;
 #[cfg(feature = "inference")]
-pub(crate) use inference::{check_update, persist, update};
+pub(crate) use inference::{DocumentModel, check_update, persist, persist_with, update};
 
 #[cfg(feature = "inference")]
 /// The files an update considers. With neither field set, it considers every file.
@@ -34,6 +36,16 @@ pub(super) struct IndexPreview<'a> {
     commit_subjects: usize,
     /// Edges the index would store, resolved against the scanned files.
     edges: crate::storage::EdgeCounts,
+}
+
+#[cfg(feature = "inference")]
+pub(crate) fn require_token_budget(stored: usize, requested: Option<usize>) -> io::Result<usize> {
+    match requested {
+        Some(requested) if requested != stored => Err(io::Error::other(format!(
+            "--max-tokens {requested} differs from the {stored} the index was built with. Omit it, or run cidx index --max-tokens {requested} to rebuild"
+        ))),
+        _ => Ok(stored),
+    }
 }
 
 pub(super) fn preview<'a>(

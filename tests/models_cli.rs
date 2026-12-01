@@ -570,6 +570,45 @@ fn package_round_trips_through_fetch_verify_and_the_cached_tokenizer() {
 }
 
 #[test]
+fn package_from_a_directory_skips_hidden_entries_and_requires_a_notice() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = scratch.path().join("snapshot");
+    fs::create_dir_all(source.join(".git")).unwrap();
+    fs::write(source.join(".git/HEAD"), b"ref: refs/heads/main").unwrap();
+    fs::write(source.join("tokenizer.json"), TOKENIZER).unwrap();
+    fs::write(source.join("model.safetensors"), WEIGHTS).unwrap();
+    let out = scratch.path().join("publish");
+    let data = tempfile::tempdir().unwrap();
+    let package = |version: &str| {
+        cidx(&data)
+            .args(["model", "package", "--version", version, "--from"])
+            .arg(&source)
+            .arg("--out")
+            .arg(&out)
+            .output()
+            .unwrap()
+    };
+
+    let refused = package("1");
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("--file LICENSE=<path>"),
+        "{refused:?}"
+    );
+    assert!(!out.exists());
+
+    fs::write(source.join("LICENSE.txt"), b"Synthetic license text.").unwrap();
+    let output = package("2");
+    assert!(output.status.success(), "{output:?}");
+    let packaged = report(&output);
+    assert_eq!(packaged["files"], 3);
+    assert_eq!(packaged["notices"], json!(["LICENSE.txt"]));
+    assert_eq!(packaged["skipped"], json!([".git/"]));
+    assert!(out.join("embeddinggemma-2/2/manifest.json").is_file());
+    assert!(!out.join("embeddinggemma-2/2/.git").exists());
+}
+
+#[test]
 fn package_records_light_model_metadata_that_fetch_keeps_and_config_reports() {
     let scratch = tempfile::tempdir().unwrap();
     let source = scratch.path().join("qqi");
