@@ -154,12 +154,63 @@ fn model_dir_refuses_model_flags_and_variables_that_select_another_model() {
     fs::create_dir(root.join("model")).unwrap();
     let run = |args: &[&str], env: &[(&str, &str)]| {
         let mut command = cidx(&root, args);
+        command.stdin(Stdio::null());
         for name in ["CIDX_MODEL_LEVEL", "CIDX_INDEX_MODEL", "CIDX_QUERY_MODEL"] {
             command.env_remove(name);
         }
         command.envs(env.iter().copied()).output().unwrap()
     };
-    for command in [&["config", "--json"][..], &["index", "."], &["check", "."]] {
+    git(&root, &["init", "--quiet", "--template="]);
+    let corpus = root.join("corpus");
+    fs::create_dir(&corpus).unwrap();
+    git(&corpus, &["init", "--quiet", "--template="]);
+    git(
+        &corpus,
+        &[
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ],
+    );
+    let head = isolated_command("git", &corpus)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    fs::write(
+        root.join("dataset.json"),
+        serde_json::json!({
+            "corpus": {"repo": "fixture", "revision": stdout(&head).trim()},
+            "queries": [{"id": "q", "query": "parse", "kind": "nl", "expected_files": ["a.rs"], "rationale": "fixture"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut commands = vec![
+        &["config", "--json"][..],
+        &["index", "."],
+        &["check", "."],
+        &["doctor", "."],
+        &["install-hook", "."],
+    ];
+    if cfg!(feature = "inference") {
+        commands.extend([
+            &["update", "."][..],
+            &["setup", ".", "--dry-run"],
+            &["eval", "--dataset", "dataset.json", "--path", "corpus"],
+            &["search", "q"],
+            &["batch-search", "q"],
+            &["search-changed", "q", "--changed-since", "7d"],
+            &["mcp"],
+            &["mcp-config", "."],
+        ]);
+    }
+    for command in commands {
         for flag in [
             &["--model-level", "light"][..],
             &["--index-model", "other/1"],
@@ -447,7 +498,6 @@ fn setup_checks_the_embedding_build_before_prompting() {
     assert!(output.stdout.is_empty());
 }
 
-#[cfg(feature = "inference")]
 fn git(root: &Path, args: &[&str]) {
     let output = isolated_command("git", root).args(args).output().unwrap();
     stdout(&output);
