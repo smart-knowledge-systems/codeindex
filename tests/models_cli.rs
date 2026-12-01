@@ -733,4 +733,18 @@ fn package_records_light_model_metadata_that_fetch_keeps_and_config_reports() {
     assert_eq!(flagged["query_model"]["value"], "other/1");
     assert_eq!(flagged["query_model"]["source"], "--query-model");
     assert_eq!(config(&[], &[])["index_model"]["source"], "default");
+
+    let index_only = config(
+        &[],
+        &[("CIDX_INDEX_MODEL", "embeddinggemma-2-qqi/v64k-e8-l6-1")],
+    );
+    assert_eq!(index_only["model_level"], "light");
+    assert_eq!(
+        index_only["query_model"]["value"],
+        "embeddinggemma-2-qqi/v64k-e8-l6-1"
+    );
+    assert_eq!(
+        index_only["query_model"]["source"],
+        "follows CIDX_INDEX_MODEL"
+    );
 }

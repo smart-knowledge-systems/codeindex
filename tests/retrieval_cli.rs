@@ -573,4 +573,8 @@ fn mcp_config_pins_the_models_a_flag_or_variable_chose() {
         args(&["--query-model", "other/1"], &[]),
         json!(["mcp", "--path", root, "--query-model", "other/1"])
     );
+    assert_eq!(
+        args(&[], &[("CIDX_INDEX_MODEL", "other/2")]),
+        json!(["mcp", "--path", root, "--index-model", "other/2"])
+    );
 }
