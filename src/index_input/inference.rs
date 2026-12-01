@@ -67,6 +67,10 @@ impl DocumentModel for Embedder {
     fn embed(&self, inputs: &[Input<'_>]) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
         Embedder::embed(self, inputs)
     }
+
+    fn embed_batches(&self, batches: &[Vec<Input<'_>>]) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
+        Embedder::embed_batches(self, batches)
+    }
 }
 
 /// Rows that wait for their vectors, gathered so that one pass embeds a whole write.

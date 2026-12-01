@@ -1,6 +1,13 @@
-use std::{error::Error, io, path::Path};
+use std::{
+    error::Error,
+    io,
+    num::NonZeroUsize,
+    path::Path,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    thread,
+};
 
-use gemlet::{BatchOptions, FullBackend, FullEmbedder, FullOptions, Input};
+use gemlet::{BatchOptions, Embeddings, FullBackend, FullEmbedder, FullOptions, Input};
 
 use crate::{
     model_settings::{ModelRef, ModelSettings},
@@ -10,6 +17,10 @@ use crate::{
 
 pub(crate) const BATCH_SIZE: usize = 4;
 const DIMENSIONS: usize = 768;
+const OPTIONS: BatchOptions = BatchOptions {
+    batch_size: BATCH_SIZE,
+    dimensions: DIMENSIONS,
+};
 
 /// A loaded embedding model of either backend.
 pub(crate) struct Embedder {
@@ -53,26 +64,92 @@ impl Embedder {
     }
 
     pub(crate) fn embed(&self, inputs: &[Input<'_>]) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
-        let options = BatchOptions {
-            batch_size: BATCH_SIZE,
-            dimensions: DIMENSIONS,
-        };
         let result = match &self.engine {
-            Engine::Full(model) => model.embed(inputs, options)?,
-            Engine::Qqi(model) => model.embed(inputs, options)?,
+            Engine::Full(model) => model.embed(inputs, OPTIONS)?,
+            Engine::Qqi(model) => model.embed(inputs, OPTIONS)?,
             #[cfg(test)]
             Engine::Fixture(_) => {
                 return Ok(inputs.iter().map(|_| vec![1.0, 0.0]).collect());
             }
         };
-        if result.embeddings.len() != inputs.len() {
-            return Err(io::Error::other(
-                "gemlet returned a different number of embeddings than inputs",
-            )
-            .into());
-        }
-        Ok(result.embeddings)
+        Ok(vectors(inputs.len(), result)?)
     }
+
+    /// Embeds each batch as one model call and returns every input's vector in input order. QQI
+    /// embeds each input on its own, so its batches run on every core without changing a vector;
+    /// the other engines run them one after another.
+    pub(crate) fn embed_batches(
+        &self,
+        batches: &[Vec<Input<'_>>],
+    ) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
+        let embedded = match &self.engine {
+            Engine::Qqi(model) => in_parallel(batches, worker_count(), |inputs| {
+                Ok::<_, Box<dyn Error + Send + Sync>>(vectors(
+                    inputs.len(),
+                    model.embed(inputs, OPTIONS)?,
+                )?)
+            })
+            .map_err(|error| -> Box<dyn Error> { error })?,
+            _ => batches
+                .iter()
+                .map(|inputs| self.embed(inputs))
+                .collect::<Result<_, _>>()?,
+        };
+        Ok(embedded.into_iter().flatten().collect())
+    }
+}
+
+fn vectors(inputs: usize, result: Embeddings) -> io::Result<Vec<Vec<f32>>> {
+    if result.embeddings.len() != inputs {
+        return Err(io::Error::other(
+            "gemlet returned a different number of embeddings than inputs",
+        ));
+    }
+    Ok(result.embeddings)
+}
+
+fn worker_count() -> usize {
+    thread::available_parallelism().map_or(1, NonZeroUsize::get)
+}
+
+/// Runs `run` on every item across up to `workers` threads, each taking the next unclaimed item,
+/// and returns the results in item order. After a failure no new item starts, and the first
+/// failure in item order is returned.
+fn in_parallel<T: Sync, R: Send, E: Send>(
+    items: &[T],
+    workers: usize,
+    run: impl Fn(&T) -> Result<R, E> + Sync,
+) -> Result<Vec<R>, E> {
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let work = || {
+        let mut done = Vec::new();
+        while !failed.load(Ordering::Relaxed) {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(item) = items.get(index) else { break };
+            let result = run(item);
+            failed.fetch_or(result.is_err(), Ordering::Relaxed);
+            done.push((index, result));
+        }
+        done
+    };
+    let mut done: Vec<(usize, Result<R, E>)> = thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers.min(items.len()))
+            .map(|_| scope.spawn(work))
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    });
+    // Items are claimed in order and every claimed item finishes, so the results before the
+    // first failure form an unbroken prefix.
+    done.sort_unstable_by_key(|(index, _)| *index);
+    done.into_iter().map(|(_, result)| result).collect()
 }
 
 /// Loads the model that writes the index. `model_dir` replaces its package with a full model
@@ -246,5 +323,75 @@ fn device_identity(backend: FullBackend) -> io::Result<String> {
     match backend {
         FullBackend::Candle => Ok(format!("cpu/{}", std::env::consts::ARCH)),
         FullBackend::Mlx => Err(io::Error::other("MLX requires Apple Silicon")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A vector that differs for every text, so a vector in the wrong place shows.
+    fn embed_texts(texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+        Ok(texts
+            .iter()
+            .map(|text| {
+                let digest = crate::source::sha256_hex(text.as_bytes());
+                digest.bytes().take(4).map(f32::from).collect()
+            })
+            .collect())
+    }
+
+    fn batches(sizes: &[usize]) -> Vec<Vec<String>> {
+        let mut next = 0;
+        sizes
+            .iter()
+            .map(|&size| {
+                (0..size)
+                    .map(|_| {
+                        next += 1;
+                        format!("input {next}")
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn parallel_batches_return_the_sequential_vectors_in_input_order() {
+        for sizes in [&[1][..], &[4, 1, 3, 4, 2, 4, 4, 1, 3][..], &[2; 17][..]] {
+            let batches = batches(sizes);
+            let sequential: Vec<_> = batches
+                .iter()
+                .map(|texts| embed_texts(texts).unwrap())
+                .collect();
+            for workers in [1, 2, 3, 8, 64] {
+                let parallel = in_parallel(&batches, workers, |texts| embed_texts(texts));
+                assert_eq!(
+                    parallel,
+                    Ok(sequential.clone()),
+                    "sizes {sizes:?}, {workers} workers"
+                );
+            }
+        }
+        let none: &[Vec<String>] = &[];
+        assert_eq!(
+            in_parallel(none, 8, |texts| embed_texts(texts)),
+            Ok(Vec::new())
+        );
+    }
+
+    #[test]
+    fn parallel_batches_return_the_first_failure_in_batch_order() {
+        let batches = batches(&[1; 12]);
+        let failing = |texts: &Vec<String>| match texts[0].as_str() {
+            "input 3" | "input 9" => Err(texts[0].clone()),
+            _ => embed_texts(texts),
+        };
+        for workers in [1, 4, 12] {
+            assert_eq!(
+                in_parallel(&batches, workers, failing),
+                Err("input 3".to_owned())
+            );
+        }
     }
 }
