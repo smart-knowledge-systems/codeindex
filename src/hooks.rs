@@ -320,6 +320,22 @@ pub(crate) fn require_default_hooks(
     }
 }
 
+#[cfg(feature = "inference")]
+pub(crate) fn require_replaceable_hook(paths: &HookPaths) -> Result<(), Box<dyn Error>> {
+    if matches!(existing(&paths.hook)?, Existing::Foreign) {
+        return Err(foreign_hook_error(&paths.hook).into());
+    }
+    Ok(())
+}
+
+fn foreign_hook_error(hook: &Path) -> io::Error {
+    io::Error::other(format!(
+        "{} exists and was not installed by cidx. Pass --force to move it to {} and install the cidx hook; cidx uninstall-hook restores it",
+        hook.display(),
+        backup_path(hook).display()
+    ))
+}
+
 pub(crate) fn install(
     paths: &HookPaths,
     spec: &HookSpec,
@@ -353,15 +369,10 @@ pub(crate) fn install(
             Ok(report(InstallAction::Created, None))
         }
         Existing::Foreign => {
-            let backup = backup_path(&paths.hook);
             if !force {
-                return Err(io::Error::other(format!(
-                    "{} exists and was not installed by cidx. Pass --force to move it to {} and install the cidx hook; cidx uninstall-hook restores it",
-                    paths.hook.display(),
-                    backup.display()
-                ))
-                .into());
+                return Err(foreign_hook_error(&paths.hook).into());
             }
+            let backup = backup_path(&paths.hook);
             if fs::symlink_metadata(&backup).is_ok() {
                 return Err(io::Error::other(format!(
                     "{} already exists. Move it aside before replacing the hook",
