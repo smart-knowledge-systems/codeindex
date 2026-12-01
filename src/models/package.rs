@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use tempfile::Builder;
 
 use super::{
-    MANIFEST_FILE, MAX_MANIFEST_BYTES, Manifest, ModelFile, check_paths, invalid,
+    MANIFEST_FILE, MAX_MANIFEST_BYTES, Manifest, ModelFile, ModelMetadata, check_paths, invalid,
     open_optional_dir, open_or_create_dir, open_regular, sync_dir, sync_dir_handle, valid_id,
     valid_path_component,
 };
@@ -168,16 +168,18 @@ pub(crate) fn package(
     out: &Path,
     name: &str,
     version: &str,
+    metadata: ModelMetadata,
 ) -> io::Result<PackageReport> {
     if !valid_id(name) || !valid_id(version) {
         return Err(invalid("invalid model name or version"));
     }
+    metadata.check()?;
     let plan = match source {
         Some(PackageSource::Ollama { model, tag }) => plan_ollama(&ollama_store()?, model, tag)?,
         Some(PackageSource::Directory(path)) => plan_directory(path)?,
         None => Plan::default(),
     };
-    write_package(&plan.with_files(files), out, name, version)
+    write_package(&plan.with_files(files), out, name, version, metadata)
 }
 
 /// Mirrors gemlet's discovery so the packaged store is the one gemlet loads.
@@ -302,7 +304,13 @@ fn is_notice(path: &str) -> bool {
 }
 
 /// Copies the plan into a staging directory and renames it to `<out>/<name>/<version>`.
-fn write_package(plan: &Plan, out: &Path, name: &str, version: &str) -> io::Result<PackageReport> {
+fn write_package(
+    plan: &Plan,
+    out: &Path,
+    name: &str,
+    version: &str,
+    metadata: ModelMetadata,
+) -> io::Result<PackageReport> {
     if plan.files.is_empty() {
         return Err(invalid("model source has no files"));
     }
@@ -322,7 +330,7 @@ fn write_package(plan: &Plan, out: &Path, name: &str, version: &str) -> io::Resu
         .iter()
         .map(|file| copy_file(plan, file, stage.path()))
         .collect::<io::Result<Vec<_>>>()?;
-    let manifest = Manifest { files };
+    let manifest = Manifest { metadata, files };
     let bytes = serde_json::to_vec_pretty(&manifest)?;
     let manifest = Manifest::parse(&bytes, MAX_MANIFEST_BYTES)?;
     let total = manifest
@@ -539,7 +547,7 @@ mod tests {
         );
         let out = scratch.path().join("out");
         let plan = plan_ollama(&store, "fixture", "tag").unwrap();
-        let report = write_package(&plan, &out, "model", "1").unwrap();
+        let report = write_package(&plan, &out, "model", "1", ModelMetadata::default()).unwrap();
 
         let version = out.join("model/1");
         assert_eq!(report.path, version);
@@ -584,6 +592,7 @@ mod tests {
             &out,
             "model",
             "1",
+            ModelMetadata::default(),
         )
         .unwrap_err();
         assert!(err.to_string().contains("Ollama digest"), "{err}");
@@ -617,7 +626,7 @@ mod tests {
         .collect();
         let out = scratch.path().join("out");
         let plan = plan_directory(&source).unwrap().with_files(&added);
-        let report = write_package(&plan, &out, "model", "2").unwrap();
+        let report = write_package(&plan, &out, "model", "2", ModelMetadata::default()).unwrap();
 
         let paths: Vec<_> = read_manifest(&out.join("model/2"))
             .files
@@ -651,7 +660,7 @@ mod tests {
             .unwrap()];
         let out = scratch.path().join("out");
         let plan = plan_directory(&source).unwrap().with_files(&added);
-        let err = write_package(&plan, &out, "model", "1").unwrap_err();
+        let err = write_package(&plan, &out, "model", "1", ModelMetadata::default()).unwrap_err();
         assert!(err.to_string().contains("duplicate manifest path"), "{err}");
         assert!("LICENSE".parse::<PackageFile>().is_err());
         assert!("=file".parse::<PackageFile>().is_err());
@@ -667,8 +676,14 @@ mod tests {
             let source = scratch.path().join(format!("source-{}", path.len()));
             write(&source, path, WEIGHTS);
             let out = scratch.path().join(format!("out-{}", path.len()));
-            let err =
-                write_package(&plan_directory(&source).unwrap(), &out, "model", "1").unwrap_err();
+            let err = write_package(
+                &plan_directory(&source).unwrap(),
+                &out,
+                "model",
+                "1",
+                ModelMetadata::default(),
+            )
+            .unwrap_err();
             assert!(err.to_string().contains(diagnostic), "{path}: {err}");
             assert!(!out.join("model/1").exists());
         }
@@ -693,10 +708,24 @@ mod tests {
         write(&source, "tokenizer.json", TOKENIZER);
         let out = scratch.path().join("out");
         fs::create_dir_all(out.join("model/1")).unwrap();
-        write_package(&plan_directory(&source).unwrap(), &out, "model", "1").unwrap();
+        write_package(
+            &plan_directory(&source).unwrap(),
+            &out,
+            "model",
+            "1",
+            ModelMetadata::default(),
+        )
+        .unwrap();
 
         write(&source, "tokenizer.json", WEIGHTS);
-        let err = write_package(&plan_directory(&source).unwrap(), &out, "model", "1").unwrap_err();
+        let err = write_package(
+            &plan_directory(&source).unwrap(),
+            &out,
+            "model",
+            "1",
+            ModelMetadata::default(),
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
         assert_eq!(
             fs::read(out.join("model/1/tokenizer.json")).unwrap(),

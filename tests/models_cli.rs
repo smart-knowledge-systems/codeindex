@@ -568,3 +568,87 @@ fn package_round_trips_through_fetch_verify_and_the_cached_tokenizer() {
         "gemlet loads the fetched Ollama layout"
     );
 }
+
+#[test]
+fn package_records_light_model_metadata_that_fetch_keeps_and_config_reports() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = scratch.path().join("qqi");
+    fs::create_dir_all(source.join("models")).unwrap();
+    fs::create_dir_all(source.join("vocab-65536")).unwrap();
+    fs::write(source.join("models/v64k-e8-l6.cemb"), WEIGHTS).unwrap();
+    fs::write(
+        source.join("vocab-65536/tokenizer.bin"),
+        b"synthetic tokenizer",
+    )
+    .unwrap();
+    fs::write(source.join("LICENSE"), b"Synthetic license text.").unwrap();
+    let out = scratch.path().join("publish");
+    let data = tempfile::tempdir().unwrap();
+    let fingerprint = "0123456789abcdef".repeat(4);
+    let compatible = format!("google/embeddinggemma-2@914f7f8={fingerprint}");
+    let package = |extra: &[&str]| {
+        cidx(&data)
+            .args(["model", "package", "--from"])
+            .arg(&source)
+            .arg("--out")
+            .arg(&out)
+            .args([
+                "--name",
+                "embeddinggemma-2-qqi",
+                "--version",
+                "v64k-e8-l6-1",
+            ])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let refused = package(&["--query-compatible-with", "google/embeddinggemma-2=abc"]);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("64 lowercase hexadecimal"),
+        "{refused:?}"
+    );
+    let output = package(&[
+        "--backend",
+        "qqi",
+        "--max-tokens",
+        "512",
+        "--query-compatible-with",
+        &compatible,
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let version = out.join("embeddinggemma-2-qqi/v64k-e8-l6-1");
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(version.join("manifest.json")).unwrap()).unwrap();
+    let metadata = json!({
+        "backend": "qqi",
+        "max_tokens": 512,
+        "query_compatible_with": [{
+            "model": "google/embeddinggemma-2@914f7f8",
+            "fingerprint": fingerprint,
+        }],
+    });
+    for (field, value) in metadata.as_object().unwrap() {
+        assert_eq!(&manifest[field], value, "{manifest}");
+    }
+
+    // The fixture server answers below the default model's path, so nest the package there.
+    let server = Server::serve_dir(&out);
+    let fetched = cidx(&data)
+        .args([
+            "model",
+            "fetch",
+            "--name",
+            "embeddinggemma-2-qqi",
+            "--version",
+            "v64k-e8-l6-1",
+            "--base-url",
+            &format!("{}/{VERSION}", server.base_url()),
+        ])
+        .output()
+        .unwrap();
+    assert!(fetched.status.success(), "{fetched:?}");
+    drop(server);
+    let verify = model(&data, "verify");
+    assert!(verify.status.success(), "{verify:?}");
+}

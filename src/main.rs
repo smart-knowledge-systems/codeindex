@@ -576,6 +576,16 @@ enum ModelCommand {
         name: String,
         #[arg(long, default_value = models::DEFAULT_VERSION)]
         version: String,
+        /// Record the gemlet runtime that loads the package. Omitted means full.
+        #[arg(long, value_enum)]
+        backend: Option<models::ModelBackend>,
+        /// Record the longest input the model embeds, prompt and special tokens included.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        max_tokens: Option<u32>,
+        /// Record an index model whose vectors this model can query, by name and the fingerprint
+        /// an index records for it. Repeat for each model.
+        #[arg(long, value_name = "MODEL=FINGERPRINT")]
+        query_compatible_with: Vec<models::CompatibleModel>,
     },
 }
 
@@ -1449,12 +1459,20 @@ fn run_model(command: ModelCommand) -> Result<(), Box<dyn Error>> {
             out,
             name,
             version,
+            backend,
+            max_tokens,
+            query_compatible_with,
         } => write_report(&models::package(
             from.as_ref(),
             &files,
             &out,
             &name,
             &version,
+            models::ModelMetadata {
+                backend,
+                max_tokens,
+                query_compatible_with,
+            },
         )?),
         ModelCommand::Verify => {
             let reports = cache()?.status()?;

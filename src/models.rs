@@ -39,7 +39,96 @@ const DEFAULT_MAX_MODEL_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Deserialize, Serialize)]
 struct Manifest {
+    #[serde(flatten)]
+    metadata: ModelMetadata,
     files: Vec<ModelFile>,
+}
+
+/// Optional facts a package declares about its model. Manifests written before these fields
+/// existed describe the full model.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub(crate) struct ModelMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) backend: Option<ModelBackend>,
+    /// The longest input the model embeds, prompt and special tokens included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_tokens: Option<u32>,
+    /// Index models whose stored vectors this model's query vectors can search.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) query_compatible_with: Vec<CompatibleModel>,
+}
+
+/// The gemlet runtime that loads a package.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ModelBackend {
+    /// The full EmbeddingGemma 2 model, on MLX or Candle.
+    #[default]
+    Full,
+    /// A quantized light model that runs on the CPU.
+    Qqi,
+}
+
+/// An index model named for people, identified by the fingerprint an index records for it.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub(crate) struct CompatibleModel {
+    pub(crate) model: String,
+    pub(crate) fingerprint: String,
+}
+
+impl std::str::FromStr for CompatibleModel {
+    type Err = String;
+
+    fn from_str(spec: &str) -> Result<Self, Self::Err> {
+        let compatible = spec
+            .rsplit_once('=')
+            .map(|(model, fingerprint)| Self {
+                model: model.to_owned(),
+                fingerprint: fingerprint.to_owned(),
+            })
+            .ok_or_else(|| format!("expected MODEL=FINGERPRINT, got {spec:?}"))?;
+        compatible.check().map_err(|err| err.to_string())?;
+        Ok(compatible)
+    }
+}
+
+impl CompatibleModel {
+    const MAX_NAME_BYTES: usize = 256;
+
+    fn check(&self) -> io::Result<()> {
+        if self.model.is_empty()
+            || self.model.len() > Self::MAX_NAME_BYTES
+            || self.model.chars().any(char::is_control)
+        {
+            return Err(invalid(format!(
+                "compatible model names must be 1 to {} bytes without control characters",
+                Self::MAX_NAME_BYTES
+            )));
+        }
+        if self.fingerprint.len() != 64
+            || !self
+                .fingerprint
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(invalid(format!(
+                "the fingerprint of compatible model {} must be 64 lowercase hexadecimal digits",
+                self.model
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl ModelMetadata {
+    fn check(&self) -> io::Result<()> {
+        if self.max_tokens == Some(0) {
+            return Err(invalid("model max_tokens must be positive"));
+        }
+        self.query_compatible_with
+            .iter()
+            .try_for_each(CompatibleModel::check)
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -523,6 +612,7 @@ impl Manifest {
             return Err(invalid("model manifest has no files"));
         }
         check_paths(manifest.files.iter().map(|file| file.path.as_str()))?;
+        manifest.metadata.check()?;
         if let Some(file) = manifest.files.iter().find(|file| {
             file.sha256.len() != 64 || !file.sha256.bytes().all(|b| b.is_ascii_hexdigit())
         }) {
@@ -826,6 +916,7 @@ mod tests {
 
     fn record(root: &Path, files: &[(&str, &[u8])]) -> Dir {
         let manifest = Manifest {
+            metadata: ModelMetadata::default(),
             files: files
                 .iter()
                 .map(|(path, bytes)| {
@@ -901,6 +992,59 @@ mod tests {
             assert!(err.to_string().contains("letter case"), "{paths:?}: {err}");
         }
         Manifest::parse(&manifest(&["a/x", "a/y"]), MAX_MANIFEST_BYTES).unwrap();
+    }
+
+    #[test]
+    fn manifest_metadata_is_optional_validated_and_kept_in_the_marker() {
+        let file = r#"{"path":"a.bin","size":0,"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}"#;
+        let parse = |fields: &str| {
+            Manifest::parse(
+                format!(r#"{{{fields}"files":[{file}]}}"#).as_bytes(),
+                MAX_MANIFEST_BYTES,
+            )
+        };
+        assert_eq!(parse("").unwrap().metadata, ModelMetadata::default());
+        let fingerprint = "0123456789abcdef".repeat(4);
+        let light = parse(&format!(
+            r#""backend":"qqi","max_tokens":512,"query_compatible_with":[{{"model":"google/embeddinggemma-2@914f7f8","fingerprint":"{fingerprint}"}}],"published_by":"a later cidx","#
+        ))
+        .unwrap();
+        assert_eq!(
+            light.metadata,
+            ModelMetadata {
+                backend: Some(ModelBackend::Qqi),
+                max_tokens: Some(512),
+                query_compatible_with: vec![CompatibleModel {
+                    model: "google/embeddinggemma-2@914f7f8".into(),
+                    fingerprint: fingerprint.clone(),
+                }],
+            }
+        );
+        let marker = Manifest::parse(&serde_json::to_vec(&light).unwrap(), MAX_MARKER_BYTES);
+        assert_eq!(marker.unwrap().metadata, light.metadata);
+        let compatible = |model: &str, fingerprint: &str| {
+            format!(
+                r#""query_compatible_with":[{{"model":"{model}","fingerprint":"{fingerprint}"}}],"#
+            )
+        };
+        for invalid in [
+            r#""backend":"tpu","#.to_owned(),
+            r#""max_tokens":0,"#.to_owned(),
+            compatible("full", &fingerprint.to_ascii_uppercase()),
+            compatible("full", &fingerprint[1..]),
+            compatible("", &fingerprint),
+            compatible("full\n", &fingerprint),
+        ] {
+            assert!(parse(&invalid).is_err(), "{invalid}");
+        }
+        assert!("full".parse::<CompatibleModel>().is_err());
+        assert_eq!(
+            format!("google/embeddinggemma-2@914f7f8={fingerprint}")
+                .parse::<CompatibleModel>()
+                .unwrap()
+                .model,
+            "google/embeddinggemma-2@914f7f8"
+        );
     }
 
     #[test]
