@@ -236,7 +236,9 @@ fn options_that_load_no_model_refuse_the_model_flags() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("cannot preview index model other/1 from CIDX_INDEX_MODEL"),
+        stderr.contains(
+            "cannot preview index model other/1 from CIDX_INDEX_MODEL. Run it with CIDX_INDEX_MODEL unset"
+        ),
         "{stderr}"
     );
     let skipped = cidx(root, &["check", ".", "--skip-model", "--json"])

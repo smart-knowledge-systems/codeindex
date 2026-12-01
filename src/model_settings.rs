@@ -357,8 +357,9 @@ impl ModelSettings {
             return Ok(());
         }
         Err(invalid(format!(
-            "{operation} measures chunks with the full model's tokenizer, so it cannot preview index model {} from {}",
-            index.value, index.source
+            "{operation} measures chunks with the full model's tokenizer, so it cannot preview index model {} from {source}. Run it with {source} unset",
+            index.value,
+            source = index.source
         )))
     }
 
