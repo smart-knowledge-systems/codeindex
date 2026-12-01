@@ -124,6 +124,8 @@ struct ConfigReport {
     database_url_present: Setting<bool>,
     default_sqlite_path: Setting<String>,
     model_dir: Setting<Option<String>>,
+    /// Deprecated: the index model's value and source, for scripts written before the split.
+    model_id: crate::model_settings::Setting<crate::model_settings::ModelRef>,
     /// The preset the index and query models match, or `custom`.
     model_level: &'static str,
     index_model: ConfiguredModel,
@@ -213,6 +215,7 @@ impl Config {
                 "default",
             ),
             model_dir,
+            model_id: models.index_model.clone(),
             model_level: models.level,
             index_model: ConfiguredModel::new(models.index_model, self.local.model_dir.as_deref()),
             query_model: ConfiguredModel::new(models.query_model, self.local.model_dir.as_deref()),

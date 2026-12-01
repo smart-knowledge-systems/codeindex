@@ -292,6 +292,10 @@ fn config_reports_sources_and_reads_schema_without_creating_an_index() {
         root.join("model").to_str().unwrap()
     );
     assert_eq!(report["model_level"], "full");
+    assert_eq!(
+        report["model_id"],
+        serde_json::json!({"value": "embeddinggemma-2/1", "source": "--model-dir"})
+    );
     for model in ["index_model", "query_model"] {
         assert_eq!(report[model]["value"], "embeddinggemma-2/1");
         assert_eq!(report[model]["source"], "--model-dir");
