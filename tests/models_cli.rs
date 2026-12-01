@@ -23,18 +23,43 @@ struct Server {
 
 impl Server {
     fn start(manifest: Value, files: &[(&str, &[u8], usize)]) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
         let manifest = serde_json::to_vec(&manifest).unwrap();
         let length = manifest.len();
-        let routes: Vec<_> = [("manifest.json".to_owned(), manifest, length)]
-            .into_iter()
-            .chain(
-                files
-                    .iter()
-                    .map(|(path, bytes, length)| ((*path).to_owned(), bytes.to_vec(), *length)),
-            )
-            .collect();
+        Self::serve(
+            [("manifest.json".to_owned(), manifest, length)]
+                .into_iter()
+                .chain(
+                    files
+                        .iter()
+                        .map(|(path, bytes, length)| ((*path).to_owned(), bytes.to_vec(), *length)),
+                )
+                .collect(),
+        )
+    }
+
+    /// Serves every file below `root` byte for byte, as a static host would.
+    fn serve_dir(root: &Path) -> Self {
+        let mut routes = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    let relative = path.strip_prefix(root).unwrap().to_str().unwrap();
+                    let bytes = fs::read(&path).unwrap();
+                    let length = bytes.len();
+                    routes.push((relative.replace('\\', "/"), bytes, length));
+                }
+            }
+        }
+        Self::serve(routes)
+    }
+
+    fn serve(routes: Vec<(String, Vec<u8>, usize)>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
         let worker = thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
@@ -436,4 +461,110 @@ fn fetch_refuses_redirects() {
         "fetch followed the redirect"
     );
     assert!(!version_path(&data).exists());
+}
+
+fn blob(media_type: &str, bytes: &[u8]) -> Value {
+    json!({
+        "mediaType": media_type,
+        "digest": format!("sha256:{:x}", Sha256::digest(bytes)),
+        "size": bytes.len()
+    })
+}
+
+/// An Ollama store holding the model gemlet discovers, with synthetic contents.
+fn ollama_store(root: &Path) {
+    let config = b"{}";
+    let mut tokenizer = blob("application/vnd.ollama.image.json", TOKENIZER);
+    tokenizer["name"] = json!("tokenizer.json");
+    let manifest = json!({
+        "schemaVersion": 2,
+        "config": blob("application/vnd.docker.container.image.v1+json", config),
+        "layers": [blob("application/vnd.ollama.image.tensor", WEIGHTS), tokenizer],
+    });
+    let manifest_path =
+        root.join("manifests/registry.ollama.ai/library/embeddinggemma-2/270m-bf16-text");
+    fs::create_dir_all(manifest_path.parent().unwrap()).unwrap();
+    fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    fs::create_dir_all(root.join("blobs")).unwrap();
+    for bytes in [&config[..], WEIGHTS, TOKENIZER] {
+        fs::write(
+            root.join(format!("blobs/sha256-{:x}", Sha256::digest(bytes))),
+            bytes,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn package_round_trips_through_fetch_verify_and_the_cached_tokenizer() {
+    let scratch = tempfile::tempdir().unwrap();
+    let store = scratch.path().join("ollama");
+    ollama_store(&store);
+    let license = scratch.path().join("Apache-2.0.txt");
+    fs::write(&license, b"Synthetic license text.").unwrap();
+    let out = scratch.path().join("publish");
+    let data = tempfile::tempdir().unwrap();
+    let package = || {
+        cidx(&data)
+            .env("OLLAMA_MODELS", &store)
+            .args([
+                "model",
+                "package",
+                "--from",
+                "ollama:embeddinggemma-2:270m-bf16-text",
+            ])
+            .arg("--file")
+            .arg(format!("LICENSE={}", license.display()))
+            .arg("--out")
+            .arg(&out)
+            .output()
+            .unwrap()
+    };
+    let output = package();
+    assert!(output.status.success(), "{output:?}");
+    let packaged = report(&output);
+    assert_eq!(
+        Path::new(packaged["path"].as_str().unwrap()),
+        out.join(VERSION)
+    );
+    assert_eq!(packaged["files"], 5);
+    assert_eq!(packaged["notices"], json!(["LICENSE"]));
+    assert!(
+        !data.path().join("models").exists(),
+        "package leaves the cache alone"
+    );
+
+    let again = package();
+    assert!(!again.status.success());
+    assert!(
+        String::from_utf8_lossy(&again.stderr).contains("not empty"),
+        "{again:?}"
+    );
+
+    let server = Server::serve_dir(&out.join("embeddinggemma-2/1"));
+    let fetched = cidx(&data)
+        .args(["model", "fetch", "--base-url", &server.base_url()])
+        .output()
+        .unwrap();
+    assert!(fetched.status.success(), "{fetched:?}");
+    assert_eq!(report(&fetched)["verified"], true);
+    drop(server);
+    let verify = model(&data, "verify");
+    assert!(verify.status.success(), "{verify:?}");
+    assert!(version_path(&data).join("LICENSE").is_file());
+    assert!(!version_path(&data).join("manifest.json").exists());
+
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/chunks.rs");
+    let chunks = cidx(&data)
+        .env("OLLAMA_MODELS", scratch.path().join("absent"))
+        .arg("chunks")
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(chunks.status.success(), "{chunks:?}");
+    assert_eq!(
+        report(&chunks)["tokenizer_sha256"],
+        format!("{:x}", Sha256::digest(TOKENIZER)),
+        "gemlet loads the fetched Ollama layout"
+    );
 }

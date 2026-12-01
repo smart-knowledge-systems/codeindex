@@ -20,6 +20,10 @@ use ureq::{
     http::{StatusCode, Uri},
 };
 
+mod package;
+
+pub(crate) use package::{PackageFile, PackageSource, package};
+
 pub(crate) const DEFAULT_NAME: &str = "embeddinggemma-2";
 pub(crate) const DEFAULT_VERSION: &str = "1";
 const DEFAULT_BASE_URL: &str = "https://cdn.fugl.dev/models";

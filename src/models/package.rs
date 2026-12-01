@@ -1,0 +1,707 @@
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    str::FromStr,
+};
+
+use cap_fs_ext::DirExt;
+use cap_std::{ambient_authority, fs::Dir};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tempfile::Builder;
+
+use super::{
+    MANIFEST_FILE, MAX_MANIFEST_BYTES, Manifest, ModelFile, check_paths, invalid,
+    open_optional_dir, open_or_create_dir, open_regular, sync_dir, sync_dir_handle, valid_id,
+    valid_path_component,
+};
+
+const STAGING_PREFIX: &str = ".package-";
+const OLLAMA_PREFIX: &str = "ollama:";
+const OLLAMA_REGISTRY: [&str; 3] = ["manifests", "registry.ollama.ai", "library"];
+const OLLAMA_LICENSE_MEDIA_TYPE: &str = "application/vnd.ollama.image.license";
+const NOTICE_PREFIXES: [&str; 5] = ["licence", "license", "notice", "copying", "terms"];
+
+/// Where `cidx model package` reads the model it publishes.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum PackageSource {
+    /// A library model in the Ollama store, packaged in the store's own layout.
+    Ollama { model: String, tag: String },
+    /// A directory packaged file for file, such as a Hugging Face snapshot.
+    Directory(PathBuf),
+}
+
+impl FromStr for PackageSource {
+    type Err = String;
+
+    fn from_str(source: &str) -> Result<Self, Self::Err> {
+        let Some(reference) = source.strip_prefix(OLLAMA_PREFIX) else {
+            return Ok(Self::Directory(PathBuf::from(source)));
+        };
+        reference
+            .split_once(':')
+            .filter(|(model, tag)| valid_path_component(model) && valid_path_component(tag))
+            .map(|(model, tag)| Self::Ollama {
+                model: model.to_owned(),
+                tag: tag.to_owned(),
+            })
+            .ok_or_else(|| {
+                format!(
+                    "expected {OLLAMA_PREFIX}NAME:TAG for an Ollama library model, got {source:?}"
+                )
+            })
+    }
+}
+
+/// One file added at an explicit package path, such as a license the source lacks.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PackageFile {
+    path: String,
+    source: PathBuf,
+}
+
+impl FromStr for PackageFile {
+    type Err = String;
+
+    fn from_str(spec: &str) -> Result<Self, Self::Err> {
+        spec.split_once('=')
+            .filter(|(path, source)| !path.is_empty() && !source.is_empty())
+            .map(|(path, source)| Self {
+                path: path.to_owned(),
+                source: PathBuf::from(source),
+            })
+            .ok_or_else(|| format!("expected PATH=FILE, got {spec:?}"))
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct PackageReport {
+    name: String,
+    version: String,
+    path: PathBuf,
+    files: usize,
+    bytes: u64,
+    /// Packaged files that carry license or terms text. Empty when the source had none.
+    notices: Vec<String>,
+}
+
+#[derive(Default)]
+struct Plan {
+    root: Option<Dir>,
+    files: Vec<PlannedFile>,
+    /// Content digests the source already records, checked while copying.
+    expected: BTreeMap<String, Expected>,
+    /// Files the source marks as license text even though their names do not say so.
+    notices: Vec<String>,
+}
+
+struct PlannedFile {
+    path: String,
+    origin: Origin,
+}
+
+enum Origin {
+    /// The same relative path below the plan's root.
+    Root,
+    File(PathBuf),
+}
+
+impl Plan {
+    fn with_files(mut self, files: &[PackageFile]) -> Self {
+        self.files.extend(files.iter().map(|file| PlannedFile {
+            path: file.path.clone(),
+            origin: Origin::File(file.source.clone()),
+        }));
+        self
+    }
+
+    fn notices(&self) -> Vec<String> {
+        let mut notices: Vec<_> = self
+            .files
+            .iter()
+            .map(|file| &file.path)
+            .filter(|path| is_notice(path))
+            .chain(&self.notices)
+            .cloned()
+            .collect();
+        notices.sort_unstable();
+        notices.dedup();
+        notices
+    }
+}
+
+fn root_files(paths: impl IntoIterator<Item = String>) -> Vec<PlannedFile> {
+    paths
+        .into_iter()
+        .map(|path| PlannedFile {
+            path,
+            origin: Origin::Root,
+        })
+        .collect()
+}
+
+#[derive(Debug, PartialEq)]
+struct Expected {
+    size: u64,
+    sha256: String,
+}
+
+#[derive(Deserialize)]
+struct OllamaManifest {
+    config: OllamaBlob,
+    layers: Vec<OllamaBlob>,
+}
+
+#[derive(Deserialize)]
+struct OllamaBlob {
+    #[serde(rename = "mediaType")]
+    media_type: String,
+    digest: String,
+    size: u64,
+}
+
+pub(crate) fn package(
+    source: Option<&PackageSource>,
+    files: &[PackageFile],
+    out: &Path,
+    name: &str,
+    version: &str,
+) -> io::Result<PackageReport> {
+    if !valid_id(name) || !valid_id(version) {
+        return Err(invalid("invalid model name or version"));
+    }
+    let plan = match source {
+        Some(PackageSource::Ollama { model, tag }) => plan_ollama(&ollama_store()?, model, tag)?,
+        Some(PackageSource::Directory(path)) => plan_directory(path)?,
+        None => Plan::default(),
+    };
+    write_package(&plan.with_files(files), out, name, version)
+}
+
+/// Mirrors gemlet's discovery so the packaged store is the one gemlet loads.
+fn ollama_store() -> io::Result<PathBuf> {
+    match env::var_os("OLLAMA_MODELS") {
+        Some(path) => Ok(PathBuf::from(path)),
+        None => env::home_dir()
+            .map(|home| home.join(".ollama/models"))
+            .ok_or_else(|| invalid("home directory is unavailable; set OLLAMA_MODELS")),
+    }
+}
+
+fn plan_ollama(store: &Path, model: &str, tag: &str) -> io::Result<Plan> {
+    let root = Dir::open_ambient_dir(store, ambient_authority())?;
+    let manifest_dir = OLLAMA_REGISTRY
+        .iter()
+        .copied()
+        .chain([model])
+        .try_fold(root.try_clone()?, |dir, name| dir.open_dir_nofollow(name))
+        .map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!(
+                    "Ollama model {model}:{tag} not found in {}: {err}",
+                    store.display()
+                ),
+            )
+        })?;
+    let mut bytes = Vec::new();
+    open_regular(&manifest_dir, Path::new(tag))?
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(invalid(format!(
+            "Ollama manifest exceeds {MAX_MANIFEST_BYTES} bytes"
+        )));
+    }
+    let manifest: OllamaManifest = serde_json::from_slice(&bytes)?;
+    let mut expected = BTreeMap::new();
+    let mut notices = Vec::new();
+    for blob in std::iter::once(&manifest.config).chain(&manifest.layers) {
+        let (path, digest) = ollama_blob(blob)?;
+        if blob.media_type == OLLAMA_LICENSE_MEDIA_TYPE {
+            notices.push(path.clone());
+        }
+        if let Some(previous) = expected.insert(path.clone(), digest)
+            && expected[&path] != previous
+        {
+            return Err(invalid(format!(
+                "Ollama manifest lists {path} with different sizes"
+            )));
+        }
+    }
+    let manifest_path = OLLAMA_REGISTRY
+        .iter()
+        .copied()
+        .chain([model, tag])
+        .collect::<Vec<_>>()
+        .join("/");
+    let files = root_files(std::iter::once(manifest_path).chain(expected.keys().cloned()));
+    Ok(Plan {
+        root: Some(root),
+        files,
+        expected,
+        notices,
+    })
+}
+
+fn ollama_blob(blob: &OllamaBlob) -> io::Result<(String, Expected)> {
+    let sha256 = blob
+        .digest
+        .strip_prefix("sha256:")
+        .filter(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| invalid(format!("invalid Ollama blob digest {:?}", blob.digest)))?;
+    Ok((
+        format!("blobs/sha256-{sha256}"),
+        Expected {
+            size: blob.size,
+            sha256: sha256.to_ascii_lowercase(),
+        },
+    ))
+}
+
+/// Lists every regular file below `path` and refuses symlinks and special files.
+fn plan_directory(path: &Path) -> io::Result<Plan> {
+    let root = Dir::open_ambient_dir(path, ambient_authority())?;
+    let mut files = Vec::new();
+    let mut pending = vec![(String::new(), root.try_clone()?)];
+    while let Some((prefix, dir)) = pending.pop() {
+        for entry in dir.entries()? {
+            let entry = entry?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|name| invalid(format!("source path {prefix}{name:?} is not UTF-8")))?;
+            let relative = format!("{prefix}{name}");
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push((format!("{relative}/"), dir.open_dir_nofollow(&name)?));
+            } else if kind.is_file() {
+                files.push(relative);
+            } else {
+                return Err(invalid(format!(
+                    "refusing to package {relative}: not a regular file or directory"
+                )));
+            }
+        }
+    }
+    files.sort_unstable();
+    Ok(Plan {
+        root: Some(root),
+        files: root_files(files),
+        ..Plan::default()
+    })
+}
+
+fn is_notice(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    NOTICE_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+/// Copies the plan into a staging directory and renames it to `<out>/<name>/<version>`.
+fn write_package(plan: &Plan, out: &Path, name: &str, version: &str) -> io::Result<PackageReport> {
+    if plan.files.is_empty() {
+        return Err(invalid("model source has no files"));
+    }
+    check_paths(plan.files.iter().map(|file| file.path.as_str()))?;
+    fs::create_dir_all(out)?;
+    let out = std::path::absolute(out)?;
+    let model = open_or_create_dir(&Dir::open_ambient_dir(&out, ambient_authority())?, name)?;
+    let model_path = out.join(name);
+    let path = model_path.join(version);
+    refuse_nonempty(&model, version, &path)?;
+
+    let stage = Builder::new()
+        .prefix(STAGING_PREFIX)
+        .tempdir_in(&model_path)?;
+    let files = plan
+        .files
+        .iter()
+        .map(|file| copy_file(plan, file, stage.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    let manifest = Manifest { files };
+    let bytes = serde_json::to_vec_pretty(&manifest)?;
+    let manifest = Manifest::parse(&bytes, MAX_MANIFEST_BYTES)?;
+    let total = manifest
+        .total_bytes()
+        .ok_or_else(|| invalid("model files exceed the largest representable size"))?;
+    let mut manifest_file = fs::File::create_new(stage.path().join(MANIFEST_FILE))?;
+    manifest_file.write_all(&bytes)?;
+    manifest_file.sync_all()?;
+    for directory in manifest.directories() {
+        sync_dir(&stage.path().join(directory))?;
+    }
+    sync_dir(stage.path())?;
+
+    let stage_name = stage
+        .path()
+        .file_name()
+        .expect("staging directory has a name");
+    // rename(2) replaces only an empty directory, so a concurrent package cannot be overwritten.
+    model.rename(stage_name, &model, version)?;
+    sync_dir_handle(&model)?;
+    Ok(PackageReport {
+        name: name.to_owned(),
+        version: version.to_owned(),
+        path,
+        files: manifest.files.len(),
+        bytes: total,
+        notices: plan.notices(),
+    })
+}
+
+fn refuse_nonempty(model: &Dir, version: &str, path: &Path) -> io::Result<()> {
+    match open_optional_dir(model, version)? {
+        Some(existing) if existing.entries()?.next().is_some() => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "{} already exists and is not empty; choose another --version or --out",
+                path.display()
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn open_source(plan: &Plan, file: &PlannedFile) -> io::Result<cap_std::fs::File> {
+    match &file.origin {
+        Origin::Root => open_regular(
+            plan.root.as_ref().expect("root files come with a root"),
+            Path::new(&file.path),
+        ),
+        Origin::File(source) => {
+            let name = source
+                .file_name()
+                .ok_or_else(|| invalid(format!("{} names no file", source.display())))?;
+            let parent = source
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            open_regular(
+                &Dir::open_ambient_dir(parent, ambient_authority())?,
+                Path::new(name),
+            )
+        }
+    }
+}
+
+fn copy_file(plan: &Plan, file: &PlannedFile, stage: &Path) -> io::Result<ModelFile> {
+    let path = file.path.as_str();
+    let source = open_source(plan, file)
+        .map_err(|err| io::Error::new(err.kind(), format!("could not open {path}: {err}")))?;
+    let destination = stage.join(path);
+    fs::create_dir_all(destination.parent().expect("file path has a parent"))?;
+    let mut output = HashingWriter {
+        inner: fs::File::create_new(&destination)?,
+        digest: Sha256::new(),
+        size: 0,
+    };
+    io::copy(&mut io::BufReader::new(source), &mut output)?;
+    output.inner.sync_all()?;
+    let copied = Expected {
+        size: output.size,
+        sha256: format!("{:x}", output.digest.finalize()),
+    };
+    if let Some(expected) = plan.expected.get(path)
+        && *expected != copied
+    {
+        return Err(invalid(format!(
+            "{path} does not match its Ollama digest and size"
+        )));
+    }
+    Ok(ModelFile {
+        path: path.to_owned(),
+        size: copied.size,
+        sha256: copied.sha256,
+        modified_ns: None,
+    })
+}
+
+struct HashingWriter<W> {
+    inner: W,
+    digest: Sha256,
+    size: u64,
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let count = self.inner.write(buf)?;
+        self.digest.update(&buf[..count]);
+        self.size += count as u64;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    const TOKENIZER: &[u8] = b"{\"synthetic\": \"tokenizer\"}";
+    const WEIGHTS: &[u8] = b"synthetic weights";
+    const LICENSE: &[u8] = b"Synthetic license text.";
+
+    fn sha256(bytes: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    fn write(root: &Path, path: &str, bytes: &[u8]) {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    fn blob(media_type: &str, bytes: &[u8]) -> serde_json::Value {
+        json!({"mediaType": media_type, "digest": format!("sha256:{}", sha256(bytes)), "size": bytes.len()})
+    }
+
+    /// A store laid out like Ollama's: one manifest and content-addressed blobs.
+    fn ollama_store(root: &Path, blobs: &[(&str, &[u8])]) {
+        let layers: Vec<_> = blobs
+            .iter()
+            .map(|(kind, bytes)| blob(kind, bytes))
+            .collect();
+        let manifest = json!({
+            "schemaVersion": 2,
+            "config": blob("application/vnd.docker.container.image.v1+json", b"{}"),
+            "layers": layers,
+        });
+        write(
+            root,
+            "manifests/registry.ollama.ai/library/fixture/tag",
+            &serde_json::to_vec(&manifest).unwrap(),
+        );
+        for (_, bytes) in blobs.iter().chain([&("", &b"{}"[..])]) {
+            write(root, &format!("blobs/sha256-{}", sha256(bytes)), bytes);
+        }
+    }
+
+    fn read_manifest(version: &Path) -> Manifest {
+        Manifest::parse(
+            &fs::read(version.join(MANIFEST_FILE)).unwrap(),
+            MAX_MANIFEST_BYTES,
+        )
+        .unwrap()
+    }
+
+    fn entries(path: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(path)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    #[test]
+    fn source_parses_ollama_references_and_paths() {
+        assert_eq!(
+            "ollama:embeddinggemma-2:270m-bf16-text".parse(),
+            Ok(PackageSource::Ollama {
+                model: "embeddinggemma-2".into(),
+                tag: "270m-bf16-text".into()
+            })
+        );
+        assert_eq!(
+            "./snapshot".parse(),
+            Ok(PackageSource::Directory("./snapshot".into()))
+        );
+        for reference in [
+            "ollama:",
+            "ollama:model",
+            "ollama:../x:tag",
+            "ollama:a/b:tag",
+            "ollama:m:",
+        ] {
+            assert!(reference.parse::<PackageSource>().is_err(), "{reference}");
+        }
+    }
+
+    #[test]
+    fn ollama_package_lists_every_blob_and_parses_as_a_fetch_manifest() {
+        let scratch = tempfile::tempdir().unwrap();
+        let store = scratch.path().join("store");
+        ollama_store(
+            &store,
+            &[
+                ("application/vnd.ollama.image.json", TOKENIZER),
+                ("application/vnd.ollama.image.tensor", WEIGHTS),
+                (OLLAMA_LICENSE_MEDIA_TYPE, LICENSE),
+            ],
+        );
+        let out = scratch.path().join("out");
+        let plan = plan_ollama(&store, "fixture", "tag").unwrap();
+        let report = write_package(&plan, &out, "model", "1").unwrap();
+
+        let version = out.join("model/1");
+        assert_eq!(report.path, version);
+        assert_eq!(
+            report.notices,
+            [format!("blobs/sha256-{}", sha256(LICENSE))]
+        );
+        let manifest = read_manifest(&version);
+        assert_eq!(manifest.files.len(), 5);
+        assert_eq!(report.files, 5);
+        for file in &manifest.files {
+            let copied = fs::read(version.join(&file.path)).unwrap();
+            assert_eq!(fs::read(store.join(&file.path)).unwrap(), copied);
+            assert_eq!(file.sha256, sha256(&copied));
+            assert_eq!(file.size, copied.len() as u64);
+            assert!(file.modified_ns.is_none());
+        }
+        assert_eq!(
+            report.bytes,
+            manifest.files.iter().map(|file| file.size).sum::<u64>()
+        );
+        assert_eq!(
+            entries(&out.join("model")),
+            ["1"],
+            "no staging directory remains"
+        );
+    }
+
+    #[test]
+    fn ollama_blob_that_differs_from_its_digest_is_refused() {
+        let scratch = tempfile::tempdir().unwrap();
+        let store = scratch.path().join("store");
+        ollama_store(&store, &[("application/vnd.ollama.image.tensor", WEIGHTS)]);
+        write(
+            &store,
+            &format!("blobs/sha256-{}", sha256(WEIGHTS)),
+            b"synthetic weightz",
+        );
+        let out = scratch.path().join("out");
+        let err = write_package(
+            &plan_ollama(&store, "fixture", "tag").unwrap(),
+            &out,
+            "model",
+            "1",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Ollama digest"), "{err}");
+        assert!(entries(&out.join("model")).is_empty());
+    }
+
+    #[test]
+    fn directory_package_copies_nested_and_added_files_and_reports_notices() {
+        let scratch = tempfile::tempdir().unwrap();
+        let source = scratch.path().join("snapshot");
+        write(&source, "tokenizer.json", TOKENIZER);
+        write(&source, "weights/model.safetensors", WEIGHTS);
+        write(scratch.path(), "Apache-2.0.txt", LICENSE);
+        write(
+            scratch.path(),
+            "notice.md",
+            b"Converted from a synthetic source.",
+        );
+        let added: Vec<PackageFile> = [
+            format!(
+                "LICENSE={}",
+                scratch.path().join("Apache-2.0.txt").display()
+            ),
+            format!(
+                "docs/NOTICE.md={}",
+                scratch.path().join("notice.md").display()
+            ),
+        ]
+        .iter()
+        .map(|spec| spec.parse().unwrap())
+        .collect();
+        let out = scratch.path().join("out");
+        let plan = plan_directory(&source).unwrap().with_files(&added);
+        let report = write_package(&plan, &out, "model", "2").unwrap();
+
+        let paths: Vec<_> = read_manifest(&out.join("model/2"))
+            .files
+            .into_iter()
+            .map(|file| file.path)
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "tokenizer.json",
+                "weights/model.safetensors",
+                "LICENSE",
+                "docs/NOTICE.md"
+            ]
+        );
+        assert_eq!(report.notices, ["LICENSE", "docs/NOTICE.md"]);
+        assert_eq!(fs::read(out.join("model/2/LICENSE")).unwrap(), LICENSE);
+        assert_eq!(
+            fs::read(out.join("model/2/weights/model.safetensors")).unwrap(),
+            WEIGHTS
+        );
+    }
+
+    #[test]
+    fn added_file_that_collides_with_a_source_file_is_refused() {
+        let scratch = tempfile::tempdir().unwrap();
+        let source = scratch.path().join("snapshot");
+        write(&source, "LICENSE", LICENSE);
+        let added = [format!("LICENSE={}", source.join("LICENSE").display())
+            .parse::<PackageFile>()
+            .unwrap()];
+        let out = scratch.path().join("out");
+        let plan = plan_directory(&source).unwrap().with_files(&added);
+        let err = write_package(&plan, &out, "model", "1").unwrap_err();
+        assert!(err.to_string().contains("duplicate manifest path"), "{err}");
+        assert!("LICENSE".parse::<PackageFile>().is_err());
+        assert!("=file".parse::<PackageFile>().is_err());
+    }
+
+    #[test]
+    fn directory_package_refuses_paths_fetch_would_reject_before_copying() {
+        let scratch = tempfile::tempdir().unwrap();
+        for (path, diagnostic) in [
+            ("manifest.json", "invalid manifest path"),
+            ("has space", "invalid manifest path"),
+        ] {
+            let source = scratch.path().join(format!("source-{}", path.len()));
+            write(&source, path, WEIGHTS);
+            let out = scratch.path().join(format!("out-{}", path.len()));
+            let err =
+                write_package(&plan_directory(&source).unwrap(), &out, "model", "1").unwrap_err();
+            assert!(err.to_string().contains(diagnostic), "{path}: {err}");
+            assert!(!out.join("model/1").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_package_refuses_symlinks() {
+        let scratch = tempfile::tempdir().unwrap();
+        let source = scratch.path().join("snapshot");
+        write(&source, "tokenizer.json", TOKENIZER);
+        write(scratch.path(), "outside", WEIGHTS);
+        std::os::unix::fs::symlink(scratch.path().join("outside"), source.join("weights")).unwrap();
+        let err = plan_directory(&source).err().unwrap();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+    }
+
+    #[test]
+    fn package_refuses_a_nonempty_version_and_replaces_an_empty_one() {
+        let scratch = tempfile::tempdir().unwrap();
+        let source = scratch.path().join("snapshot");
+        write(&source, "tokenizer.json", TOKENIZER);
+        let out = scratch.path().join("out");
+        fs::create_dir_all(out.join("model/1")).unwrap();
+        write_package(&plan_directory(&source).unwrap(), &out, "model", "1").unwrap();
+
+        write(&source, "tokenizer.json", WEIGHTS);
+        let err = write_package(&plan_directory(&source).unwrap(), &out, "model", "1").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+        assert_eq!(
+            fs::read(out.join("model/1/tokenizer.json")).unwrap(),
+            TOKENIZER
+        );
+        assert_eq!(entries(&out.join("model")), ["1"]);
+    }
+}
