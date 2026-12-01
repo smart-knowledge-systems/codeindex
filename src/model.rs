@@ -318,6 +318,19 @@ pub(crate) fn device_name(device: gemlet::QqiDevice) -> &'static str {
     }
 }
 
+/// The backend every light index records. Indexes are keyed on it, so a gemlet that reports
+/// another one is refused rather than allowed to re-key them.
+const QQI_BACKEND: &str = "qqi/f32";
+
+fn qqi_backend(reported: &str) -> io::Result<&'static str> {
+    if reported == QQI_BACKEND {
+        return Ok(QQI_BACKEND);
+    }
+    Err(io::Error::other(format!(
+        "gemlet reports the light model's backend as {reported:?}, but this cidx stores light indexes as {QQI_BACKEND:?} and refuses to load a model that would change it"
+    )))
+}
+
 fn load_qqi(model: &ModelRef, path: &Path) -> Result<(Engine, IndexIdentity), Box<dyn Error>> {
     let device = light_device(qqi_device()?.value).map_err(io::Error::other)?;
     let qqi = gemlet::Qqi::load(Some(path), device, true)?;
@@ -327,7 +340,7 @@ fn load_qqi(model: &ModelRef, path: &Path) -> Result<(Engine, IndexIdentity), Bo
     let identity = IndexIdentity {
         // Every QQI device computes in f32 within the tolerance gemlet's golden vectors check,
         // so the identity names the precision and never the device.
-        backend: metadata.backend.clone(),
+        backend: qqi_backend(&metadata.backend)?.to_owned(),
         fingerprint: metadata.fingerprint.clone(),
         dimensions: DIMENSIONS,
         source: format!(
@@ -399,6 +412,16 @@ fn device_identity(backend: FullBackend) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn light_indexes_stay_keyed_on_qqi_f32() {
+        assert_eq!(gemlet::Qqi::BACKEND, QQI_BACKEND);
+        assert_eq!(qqi_backend("qqi/f32").unwrap(), "qqi/f32");
+        for reported in ["qqi/cpu/aarch64", "qqi/bf16", ""] {
+            let error = qqi_backend(reported).unwrap_err().to_string();
+            assert!(error.contains(&format!("{reported:?}")), "{error}");
+        }
+    }
 
     /// A vector that differs for every text, so a vector in the wrong place shows.
     fn embed_texts(texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
