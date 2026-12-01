@@ -63,7 +63,7 @@ cidx model package --from ollama:embeddinggemma-2:270m-bf16-text \
 )
 ```
 
-This packages the QQI light model from a directory in the layout gemlet loads, `models/v64k-e8-l6.cemb` and `vocab-65536/tokenizer.bin`, and declares that it can query indexes written by the full model. Use the `model_fingerprint` that `cidx index` reports for the full model.
+This packages the QQI light model from a directory in the layout gemlet loads, `models/v64k-e8-l6.cemb` and `vocab-65536/tokenizer.bin`, which `--backend qqi` requires, and declares that it can query indexes written by the full model. Use the `model_fingerprint` that `cidx index` reports for the full model.
 
 ```sh
 cidx model package --from qqi-model --name embeddinggemma-2-qqi --version v64k-e8-l6-1 \

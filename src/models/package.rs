@@ -13,8 +13,8 @@ use sha2::{Digest, Sha256};
 use tempfile::Builder;
 
 use super::{
-    Check, DEFAULT_MAX_MODEL_BYTES, MANIFEST_FILE, MAX_MANIFEST_BYTES, Manifest, ModelFile,
-    ModelMetadata, check_paths, invalid, open_optional_dir, open_regular, sync_dir,
+    Check, DEFAULT_MAX_MODEL_BYTES, MANIFEST_FILE, MAX_MANIFEST_BYTES, Manifest, ModelBackend,
+    ModelFile, ModelMetadata, check_paths, invalid, open_optional_dir, open_regular, sync_dir,
     sync_dir_handle, valid_id, valid_path_component, verify_entries,
 };
 
@@ -25,6 +25,8 @@ const OLLAMA_LICENSE_MEDIA_TYPE: &str = "application/vnd.ollama.image.license";
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 const NOTICE_STEMS: [&str; 4] = ["licence", "license", "notice", "copying"];
 const NOTICE_VARIANT_PREFIXES: [&str; 2] = ["licence-", "license-"];
+/// The files gemlet's `Qqi::load` reads from a package directory.
+const QQI_LAYOUT: [&str; 2] = ["models/v64k-e8-l6.cemb", "vocab-65536/tokenizer.bin"];
 
 /// Where `cidx model package` reads the model it publishes.
 #[derive(Clone, Debug, PartialEq)]
@@ -190,6 +192,15 @@ pub(crate) fn package(
         metadata,
         ..plan.with_files(files)
     };
+    if plan.metadata.backend == Some(ModelBackend::Qqi)
+        && let Some(missing) = QQI_LAYOUT
+            .into_iter()
+            .find(|path| !plan.files.iter().any(|file| file.path == *path))
+    {
+        return Err(invalid(format!(
+            "a qqi package needs {missing}, which the QQI runtime loads; add it with --file {missing}=<path>"
+        )));
+    }
     write_package(&plan, out, name, version)
 }
 

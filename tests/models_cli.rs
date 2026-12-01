@@ -647,14 +647,27 @@ fn package_records_light_model_metadata_that_fetch_keeps_and_config_reports() {
         String::from_utf8_lossy(&refused.stderr).contains("64 lowercase hexadecimal"),
         "{refused:?}"
     );
-    let output = package(&[
+    let qqi = [
         "--backend",
         "qqi",
         "--max-tokens",
         "512",
         "--query-compatible-with",
         &compatible,
-    ]);
+    ];
+    let tokenizer = source.join("vocab-65536/tokenizer.bin");
+    let aside = scratch.path().join("tokenizer.bin");
+    fs::rename(&tokenizer, &aside).unwrap();
+    let incomplete = package(&qqi);
+    assert!(!incomplete.status.success());
+    assert!(
+        String::from_utf8_lossy(&incomplete.stderr)
+            .contains("a qqi package needs vocab-65536/tokenizer.bin"),
+        "{incomplete:?}"
+    );
+    assert!(!out.exists());
+    fs::rename(&aside, &tokenizer).unwrap();
+    let output = package(&qqi);
     assert!(output.status.success(), "{output:?}");
     let version = out.join("embeddinggemma-2-qqi/v64k-e8-l6-1");
     let manifest: Value =
