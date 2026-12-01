@@ -251,6 +251,10 @@ cargo run --locked -- eval --dataset eval/codeindex-0732641.json --results ranke
 - `reindex --budget/--workers`.
 - `setup --scan/--single/--store/--skip-doctor`.
 - `serve --transport/--port` for SSE.
+- `mcp-config --transport/--port`. The snippet always configures stdio.
+- `cloud <sub>`.
+- `reindex --scope all --force`. Rust names the command `index`, which rewrites one directory's whole snapshot and takes `--repo` for one registered repository.
+- `check --quality/--dataset/--baseline`. Use `eval` to measure retrieval on a labeled dataset.
 - `resolve` and `cache`.
 - `--read-only`.
 
