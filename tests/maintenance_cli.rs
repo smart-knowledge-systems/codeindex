@@ -482,7 +482,18 @@ fn prunes_only_the_selected_root_unless_all_roots_are_named() {
     let db = fixture.db.to_str().unwrap();
     let named = json(&cidx(&["prune", gone, "--db", db, "--json"]));
     assert_eq!(named["roots"], serde_json::json!([gone]), "{named}");
-    let clean = fixture.run("prune", &["--all-roots", "--include-unregistered"]);
+    let rejected = fixture.run("prune", &["--all-roots", "--include-unregistered"]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("requires --force"));
+    let clean = fixture.run(
+        "prune",
+        &[
+            "--all-roots",
+            "--include-unregistered",
+            "--include-other-hosts",
+            "--force",
+        ],
+    );
     let text = String::from_utf8_lossy(&clean.stdout);
     assert!(text.starts_with("Nothing to prune.\n"), "{text}");
     assert!(text.contains(unmounted), "{text}");

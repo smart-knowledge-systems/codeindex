@@ -203,14 +203,14 @@ enum Command {
         /// Prune every root in the index, removing those whose directory is gone.
         #[arg(long)]
         all_roots: bool,
-        /// Also prune snapshots that have no registry entry.
-        #[arg(long)]
+        /// Also examine snapshots that have no registry entry when using --all-roots.
+        #[arg(long, requires = "all_roots")]
         include_unregistered: bool,
         /// Also examine roots owned by other hosts. Paths are checked on this machine.
         #[arg(long)]
         include_other_hosts: bool,
-        /// Permit deletion for other-host roots when --include-other-hosts is set.
-        #[arg(long, requires = "include_other_hosts")]
+        /// Permit deletion when including unregistered or other-host roots.
+        #[arg(long)]
         force: bool,
         /// Report what would be removed without removing it.
         #[arg(long)]
@@ -1085,10 +1085,21 @@ fn run() -> Result<(), Box<dyn Error>> {
             dry_run,
             json,
         } => {
-            if include_other_hosts && !dry_run && !force {
+            if force && !(include_unregistered || include_other_hosts) {
                 return Err(io::Error::other(
-                    "prune --include-other-hosts requires --force unless --dry-run is set; paths are checked on this machine",
-                ).into());
+                    "prune --force requires --include-unregistered or --include-other-hosts",
+                )
+                .into());
+            }
+            if !dry_run && !force && (include_other_hosts || include_unregistered) {
+                let flag = if include_other_hosts {
+                    "--include-other-hosts"
+                } else {
+                    "--include-unregistered"
+                };
+                return Err(io::Error::other(format!(
+                    "prune {flag} requires --force unless --dry-run is set because paths are checked on this machine"
+                )).into());
             }
             let key = prune_key(&path)?;
             let db = store
