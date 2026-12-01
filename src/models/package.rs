@@ -463,26 +463,45 @@ fn refuse_nonempty(model: &Dir, version: &str, path: &Path) -> io::Result<()> {
 
 fn open_source(plan: &Plan, file: &PlannedFile) -> io::Result<cap_std::fs::File> {
     let path = file.path.as_str();
-    let opened = match &file.origin {
+    match &file.origin {
         Origin::Root => open_regular(
             plan.root.as_ref().expect("root files come with a root"),
-            Path::new(&file.path),
-        ),
-        Origin::File(source) => {
-            let name = source
-                .file_name()
-                .ok_or_else(|| invalid(format!("{} names no file", source.display())))?;
-            let parent = source
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            open_regular(
-                &Dir::open_ambient_dir(parent, ambient_authority())?,
-                Path::new(name),
+            Path::new(path),
+        )
+        .map_err(|err| io::Error::new(err.kind(), format!("could not open {path}: {err}"))),
+        Origin::File(source) => open_added(source).map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("could not add --file {path}={}: {err}", source.display()),
             )
-        }
-    };
-    opened.map_err(|err| io::Error::new(err.kind(), format!("could not open {path}: {err}")))
+        }),
+    }
+}
+
+fn open_added(source: &Path) -> io::Result<cap_std::fs::File> {
+    let kind = fs::symlink_metadata(source)?.file_type();
+    if kind.is_symlink() {
+        return Err(invalid(
+            "the source is a symlink; pass the file it points to",
+        ));
+    }
+    if kind.is_dir() {
+        return Err(invalid("the source is a directory; pass a single file"));
+    }
+    if !kind.is_file() {
+        return Err(invalid("the source is not a regular file"));
+    }
+    let name = source
+        .file_name()
+        .ok_or_else(|| invalid("the source names no file"))?;
+    let parent = source
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    open_regular(
+        &Dir::open_ambient_dir(parent, ambient_authority())?,
+        Path::new(name),
+    )
 }
 
 fn copy_file(plan: &Plan, file: &PlannedFile, stage: &Path) -> io::Result<ModelFile> {
@@ -948,6 +967,32 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.to_string().contains("not a regular file"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn added_symlink_or_directory_is_refused_with_its_source_path() {
+        let scratch = tempfile::tempdir().unwrap();
+        write(scratch.path(), "license.txt", LICENSE);
+        let link = scratch.path().join("LICENSE-link");
+        std::os::unix::fs::symlink(scratch.path().join("license.txt"), &link).unwrap();
+        let missing = scratch.path().join("absent");
+        for (source, reason) in [
+            (link, "is a symlink"),
+            (scratch.path().to_path_buf(), "is a directory"),
+            (missing, "No such file"),
+        ] {
+            let added = [format!("LICENSE={}", source.display())
+                .parse::<PackageFile>()
+                .unwrap()];
+            let out = scratch.path().join("out");
+            let err =
+                write_package(&Plan::default().with_files(&added), &out, "model", "1").unwrap_err();
+            let message = err.to_string();
+            assert!(message.contains(&source.display().to_string()), "{message}");
+            assert!(message.contains(reason), "{message}");
+            assert!(!out.exists());
+        }
     }
 
     #[test]
