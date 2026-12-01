@@ -736,7 +736,12 @@ mod mcp {
             assert_eq!(rejected["isError"], true, "{path}: {rejected}");
             assert_eq!(
                 rejected["content"][0]["text"],
-                format!("{path} is not an indexed Markdown file in this repository")
+                format!(
+                    "{path} is not an indexed Markdown file in this repository. \
+                     Run cidx update after creating or changing it; \
+                     MCP drift reads only indexed regular Markdown files \
+                     (symlinks are not indexed)."
+                )
             );
         }
         for (name, arguments, message) in [
