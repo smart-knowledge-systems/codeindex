@@ -221,6 +221,23 @@ fn config_reports_sources_and_reads_schema_without_creating_an_index() {
     assert_eq!(report["schema_error"], "CIDX_DATABASE_URL is not set");
 }
 
+#[cfg(unix)]
+#[test]
+fn config_names_a_path_that_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let scratch = TempDir::new().unwrap();
+    let output = cidx(scratch.path(), &["config", "--json", "--model-dir"])
+        .arg(std::ffi::OsStr::from_bytes(b"model-\xff"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("config cannot report model_dir"), "{error}");
+    assert!(error.contains("not valid UTF-8"), "{error}");
+}
+
 #[test]
 fn config_keeps_credentials_out_of_json_and_text() {
     let scratch = TempDir::new().unwrap();

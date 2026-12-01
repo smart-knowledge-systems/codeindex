@@ -114,10 +114,10 @@ impl<T> Setting<T> {
 #[derive(Serialize)]
 struct ConfigReport {
     database_backend: Setting<&'static str>,
-    database_path: Option<Setting<PathBuf>>,
+    database_path: Option<Setting<String>>,
     database_url_present: Setting<bool>,
-    default_sqlite_path: Setting<PathBuf>,
-    model_dir: Setting<Option<PathBuf>>,
+    default_sqlite_path: Setting<String>,
+    model_dir: Setting<Option<String>>,
     model_id: Setting<String>,
     model_base_url: Setting<String>,
     schema_version: Option<i32>,
@@ -159,15 +159,18 @@ impl Config {
                 .map_err(|error| format!("could not read the index schema: {error}"));
             (
                 Setting::new("sqlite", source),
-                Some(Setting::new(db, source)),
+                Some(Setting::new(utf8_path("database_path", &db)?, source)),
                 schema,
             )
         };
         let model_dir = match self.local.model_dir {
-            Some(dir) => Setting::new(Some(path::absolute(dir)?), "--model-dir"),
+            Some(dir) => Setting::new(
+                Some(utf8_path("model_dir", &path::absolute(dir)?)?),
+                "--model-dir",
+            ),
             None => match models::CachedModel::find() {
                 Some(cached) => Setting::new(
-                    Some(cached.path().to_owned()),
+                    Some(utf8_path("model_dir", cached.path())?),
                     if env::var_os("CIDX_DATA_DIR").is_some() {
                         "CIDX_DATA_DIR"
                     } else {
@@ -195,7 +198,10 @@ impl Config {
             database_backend,
             database_path,
             database_url_present,
-            default_sqlite_path: Setting::new(default_sqlite_path, "default"),
+            default_sqlite_path: Setting::new(
+                utf8_path("default_sqlite_path", &default_sqlite_path)?,
+                "default",
+            ),
             model_dir,
             model_id: Setting::new(
                 format!("{}/{}", models::DEFAULT_NAME, models::DEFAULT_VERSION),
@@ -211,6 +217,15 @@ impl Config {
             report.write_text()
         }
     }
+}
+
+fn utf8_path(field: &str, path: &path::Path) -> io::Result<String> {
+    path.to_str().map(str::to_owned).ok_or_else(|| {
+        io::Error::other(format!(
+            "config cannot report {field} {} because it is not valid UTF-8",
+            path.display()
+        ))
+    })
 }
 
 fn read_schema(target: storage::Target<'_>, key: &str) -> Result<Option<i32>, Box<dyn Error>> {
