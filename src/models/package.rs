@@ -14,8 +14,8 @@ use tempfile::Builder;
 
 use super::{
     Check, DEFAULT_MAX_MODEL_BYTES, MANIFEST_FILE, MAX_MANIFEST_BYTES, Manifest, ModelFile,
-    check_paths, invalid, open_optional_dir, open_or_create_dir, open_regular, sync_dir,
-    sync_dir_handle, valid_id, valid_path_component, verify_entries,
+    check_paths, invalid, open_optional_dir, open_regular, sync_dir, sync_dir_handle, valid_id,
+    valid_path_component, verify_entries,
 };
 
 const STAGING_PREFIX: &str = ".package-";
@@ -345,7 +345,7 @@ fn is_notice(path: &str) -> bool {
             .any(|prefix| stem.len() > prefix.len() && stem.starts_with(prefix))
 }
 
-/// Copies the plan into a staging directory and renames it to `<out>/<name>/<version>`.
+/// Checks the plan and publishes it as `<out>/<name>/<version>`.
 fn write_package(plan: &Plan, out: &Path, name: &str, version: &str) -> io::Result<PackageReport> {
     if plan.files.is_empty() {
         return Err(invalid("model source has no files"));
@@ -360,14 +360,48 @@ fn write_package(plan: &Plan, out: &Path, name: &str, version: &str) -> io::Resu
     fetchable(&planned_manifest(plan)?)?;
     fs::create_dir_all(out)?;
     let out = std::path::absolute(out)?;
-    let model = open_or_create_dir(&Dir::open_ambient_dir(&out, ambient_authority())?, name)?;
+    let out_dir = Dir::open_ambient_dir(&out, ambient_authority())?;
+    let created = match out_dir.create_dir(name) {
+        Ok(()) => {
+            sync_dir_handle(&out_dir)?;
+            true
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(err) => return Err(err),
+    };
     let model_path = out.join(name);
     let path = model_path.join(version);
-    refuse_nonempty(&model, version, &path)?;
+    let published = out_dir
+        .open_dir_nofollow(name)
+        .and_then(|model| publish(plan, &model, &model_path, version, &path));
+    if published.is_err() && created {
+        // remove_dir leaves a directory that a concurrent run has started to fill.
+        let _ = out_dir.remove_dir(name);
+    }
+    let (manifest, total) = published?;
+    Ok(PackageReport {
+        name: name.to_owned(),
+        version: version.to_owned(),
+        path,
+        files: manifest.files.len(),
+        bytes: total,
+        notices,
+        skipped: plan.skipped.clone(),
+    })
+}
 
+/// Copies the plan into a staging directory and renames it to `version` below `model`.
+fn publish(
+    plan: &Plan,
+    model: &Dir,
+    model_path: &Path,
+    version: &str,
+    path: &Path,
+) -> io::Result<(Manifest, u64)> {
+    refuse_nonempty(model, version, path)?;
     let stage = Builder::new()
         .prefix(STAGING_PREFIX)
-        .tempdir_in(&model_path)?;
+        .tempdir_in(model_path)?;
     let files = plan
         .files
         .iter()
@@ -399,17 +433,9 @@ fn write_package(plan: &Plan, out: &Path, name: &str, version: &str) -> io::Resu
     sync_dir(stage.path())?;
 
     // rename(2) replaces only an empty directory, so a concurrent package cannot be overwritten.
-    model.rename(stage_name, &model, version)?;
-    sync_dir_handle(&model)?;
-    Ok(PackageReport {
-        name: name.to_owned(),
-        version: version.to_owned(),
-        path,
-        files: manifest.files.len(),
-        bytes: total,
-        notices,
-        skipped: plan.skipped.clone(),
-    })
+    model.rename(stage_name, model, version)?;
+    sync_dir_handle(model)?;
+    Ok((manifest, total))
 }
 
 /// The manifest the plan would produce, from each source's current size and a placeholder
@@ -724,7 +750,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("Ollama digest"), "{err}");
-        assert!(entries(&out.join("model")).is_empty());
+        assert!(!out.join("model").exists());
     }
 
     #[test]
@@ -1005,7 +1031,7 @@ mod tests {
         let err =
             write_package(&Plan::default().with_files(&added), &out, "model", "1").unwrap_err();
         assert!(err.to_string().contains("fetch verification"), "{err}");
-        assert!(entries(&out.join("model")).is_empty());
+        assert!(!out.join("model").exists());
     }
 
     #[test]
