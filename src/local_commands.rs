@@ -15,6 +15,8 @@ use serde_json::json;
 use crate::{StoreArgs, location, models, storage, walker, write_report};
 #[cfg(feature = "inference")]
 use crate::{index_input, write_text};
+#[cfg(feature = "inference")]
+use gemlet::FullEmbedder;
 use gemlet::FullTokenizer;
 
 pub(crate) const AGENT_GUIDE: &str = include_str!("../llm.txt");
@@ -252,14 +254,61 @@ pub(crate) struct Setup {
     /// Token budget per chunk. Reuse the recorded budget, or default to 2048 for a new index.
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=FullTokenizer::MAX_TOKENS as i64))]
     max_tokens: Option<u16>,
+    /// Rebuild a snapshot that a different model wrote, replacing its stored model identity.
+    #[arg(long)]
+    replace_model: bool,
+}
+
+/// The stored snapshot that setup planned against.
+#[cfg(feature = "inference")]
+struct PlannedSnapshot {
+    identity: storage::StoredIdentity,
+    generation: i64,
+    /// The snapshot records a token budget, the current chunker and both search routes, so an
+    /// update can bring it up to date.
+    updatable: bool,
+}
+
+/// How setup writes the index.
+#[cfg(feature = "inference")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum IndexStep {
+    /// No snapshot exists yet.
+    Build,
+    /// Re-embed only the files that changed since the snapshot.
+    Update,
+    /// Rewrite the whole snapshot under this policy.
+    Rebuild(storage::ModelPolicy),
 }
 
 #[cfg(feature = "inference")]
 struct SetupPlan {
     fetch_model: bool,
     max_tokens: usize,
-    update: Option<storage::StoredIdentity>,
-    snapshot_generation: Option<i64>,
+    snapshot: Option<PlannedSnapshot>,
+    /// `None` when the model that decides the step is fetched during setup.
+    step: Option<IndexStep>,
+    model: Option<(FullEmbedder, storage::IndexIdentity)>,
+}
+
+/// Chooses how to bring an existing snapshot up to date with the selected model. A model change
+/// needs `--replace-model`, as it does for `cidx index`.
+#[cfg(feature = "inference")]
+fn index_step(
+    snapshot: &PlannedSnapshot,
+    identity: &storage::IndexIdentity,
+    replace_model: bool,
+) -> io::Result<IndexStep> {
+    let same_model = identity.require_stored(&snapshot.identity).is_ok();
+    match (same_model, snapshot.updatable, replace_model) {
+        (true, true, _) => Ok(IndexStep::Update),
+        (true, false, _) => Ok(IndexStep::Rebuild(storage::ModelPolicy::RequireMatch)),
+        (false, _, true) => Ok(IndexStep::Rebuild(storage::ModelPolicy::Replace)),
+        (false, _, false) => Err(io::Error::other(format!(
+            "the index snapshot needs a rebuild because a different model wrote it, and setup loaded {}. Pass --replace-model to rebuild it with this model, or --model-dir to select the model that built it",
+            identity.source
+        ))),
+    }
 }
 
 impl Setup {
@@ -288,7 +337,7 @@ impl Setup {
             if !self.yes {
                 confirm_on_terminal()?;
             }
-            self.apply(&location, &plan)
+            self.apply(&location, plan)
         }
     }
 
@@ -304,15 +353,16 @@ impl Setup {
             Some(stored) => index_input::require_token_budget(usize::try_from(stored)?, requested)?,
             None => requested.unwrap_or(FullTokenizer::MAX_TOKENS),
         };
-        let snapshot_generation = snapshot.as_ref().map(|snapshot| snapshot.generation);
-        let update = snapshot
-            .filter(|snapshot| snapshot.lexical && snapshot.vectors)
-            .and_then(|snapshot| {
-                let coverage = snapshot.coverage?;
-                (coverage.max_tokens.is_some()
-                    && coverage.chunker_version == Some(crate::chunks::CHUNKER_VERSION))
-                .then_some(snapshot.identity)
-            });
+        let snapshot = snapshot.map(|snapshot| PlannedSnapshot {
+            updatable: snapshot.lexical
+                && snapshot.vectors
+                && snapshot.coverage.as_ref().is_some_and(|coverage| {
+                    coverage.max_tokens.is_some()
+                        && coverage.chunker_version == Some(crate::chunks::CHUNKER_VERSION)
+                }),
+            identity: snapshot.identity,
+            generation: snapshot.generation,
+        });
         let cached = self.local.model_dir.is_none() && models::CachedModel::find().is_some();
         let fetch_model = match crate::describe_model(self.local.model_dir.clone()) {
             Ok(_) => false,
@@ -332,11 +382,36 @@ impl Setup {
             }
             Err(_) => true,
         };
+        // Only an existing snapshot needs the model's identity before any write.
+        let model = match (&snapshot, fetch_model) {
+            (Some(_), false) => Some(self.load_model()?),
+            _ => None,
+        };
+        let step = match (&snapshot, &model) {
+            (None, _) => Some(IndexStep::Build),
+            (Some(snapshot), Some((_, identity))) => {
+                Some(index_step(snapshot, identity, self.replace_model)?)
+            }
+            (Some(_), None) => None,
+        };
         Ok(SetupPlan {
             fetch_model,
             max_tokens,
-            update,
-            snapshot_generation,
+            snapshot,
+            step,
+            model,
+        })
+    }
+
+    #[cfg(feature = "inference")]
+    fn load_model(&self) -> Result<(FullEmbedder, storage::IndexIdentity), Box<dyn Error>> {
+        let model_dir = self.local.model_dir.as_deref();
+        crate::model::load(model_dir).map_err(|error| {
+            if model_dir.is_some() {
+                io::Error::other(format!("setup could not use the selected model: {error}")).into()
+            } else {
+                error
+            }
         })
     }
 
@@ -361,12 +436,21 @@ impl Setup {
             let _ = writeln!(text, "  model directory {}", model.display());
         }
         let _ = writeln!(text, "  init ({database})");
-        let action = if plan.update.is_some() {
-            "update if the model matches, otherwise rebuild the index with the selected model"
-        } else if plan.snapshot_generation.is_some() {
-            "index (rebuild the snapshot with the selected model)"
-        } else {
-            "index"
+        let action = match plan.step {
+            Some(IndexStep::Build) => "index",
+            Some(IndexStep::Update) => "update",
+            Some(IndexStep::Rebuild(storage::ModelPolicy::RequireMatch)) => {
+                "index (rebuild the snapshot, which an earlier cidx format wrote)"
+            }
+            Some(IndexStep::Rebuild(storage::ModelPolicy::Replace)) => {
+                "index (rebuild the snapshot with the selected model, replacing the model that wrote it)"
+            }
+            None if self.replace_model => {
+                "update if the fetched model wrote the snapshot, otherwise rebuild it with that model"
+            }
+            None => {
+                "update if the fetched model wrote the snapshot, otherwise stop before indexing. Pass --replace-model to rebuild it instead"
+            }
         };
         let _ = writeln!(text, "  {action} ({} tokens per chunk)", plan.max_tokens);
         if self.install_hook {
@@ -376,7 +460,7 @@ impl Setup {
     }
 
     #[cfg(feature = "inference")]
-    fn apply(&self, location: &location::Location, plan: &SetupPlan) -> Result<(), Box<dyn Error>> {
+    fn apply(&self, location: &location::Location, plan: SetupPlan) -> Result<(), Box<dyn Error>> {
         let model_dir = self.local.model_dir.as_deref();
         if plan.fetch_model {
             models::Cache::from_env()?.fetch(
@@ -387,49 +471,29 @@ impl Setup {
             )?;
             write_text("Fetched the default model.\n")?;
         }
-        let (model, identity) = crate::model::load(model_dir).map_err(|error| {
-            if model_dir.is_some() {
-                io::Error::other(format!("setup could not use the selected model: {error}")).into()
-            } else {
-                error
-            }
-        })?;
+        let (model, identity) = match plan.model {
+            Some(loaded) => loaded,
+            None => self.load_model()?,
+        };
+        let step = match (plan.step, &plan.snapshot) {
+            (Some(step), _) => step,
+            (None, Some(snapshot)) => index_step(snapshot, &identity, self.replace_model)?,
+            (None, None) => unreachable!("setup chooses Build when no snapshot exists"),
+        };
         location.root.ensure_current()?;
         crate::initialize(location.target())?;
-        if plan
-            .update
+        let generation = plan
+            .snapshot
             .as_ref()
-            .is_some_and(|stored| identity.require_stored(stored).is_ok())
-        {
-            let request = index_input::UpdateRequest {
-                max_tokens: Some(plan.max_tokens),
-                ..Default::default()
-            };
-            index_input::update(
-                location,
-                &model,
-                &identity,
-                &request,
-                crate::timestamp::now_ms(),
-            )?;
-            write_text("Updated the index.\n")?;
-        } else {
-            let policy = if plan.snapshot_generation.is_some() {
-                storage::ModelPolicy::Replace
-            } else {
-                storage::ModelPolicy::RequireMatch
-            };
-            index_input::persist_with(
-                location,
-                &model,
-                &identity,
-                plan.max_tokens,
-                policy,
-                Some(plan.snapshot_generation.unwrap_or_default()),
-                crate::timestamp::now_ms(),
-            )?;
-            write_text("Built the index.\n")?;
-        }
+            .map_or(0, |snapshot| snapshot.generation);
+        write_text(&write_index(
+            location,
+            step,
+            generation,
+            plan.max_tokens,
+            &model,
+            &identity,
+        )?)?;
         if self.install_hook {
             let (paths, spec) = crate::prepare_hook(location, &self.local.store, model_dir)?;
             crate::hooks::install(&paths, &spec, false)?;
@@ -437,6 +501,47 @@ impl Setup {
         }
         Ok(())
     }
+}
+
+/// Writes the index as `step` directs and returns a line for the user. A rebuild refuses to
+/// run when a write landed after setup read `generation`.
+#[cfg(feature = "inference")]
+fn write_index(
+    location: &location::Location,
+    step: IndexStep,
+    generation: i64,
+    max_tokens: usize,
+    model: &impl index_input::DocumentModel,
+    identity: &storage::IndexIdentity,
+) -> Result<String, Box<dyn Error>> {
+    let policy = match step {
+        IndexStep::Update => {
+            let request = index_input::UpdateRequest {
+                max_tokens: Some(max_tokens),
+                ..Default::default()
+            };
+            index_input::update(
+                location,
+                model,
+                identity,
+                &request,
+                crate::timestamp::now_ms(),
+            )?;
+            return Ok("Updated the index.\n".to_owned());
+        }
+        IndexStep::Build => storage::ModelPolicy::RequireMatch,
+        IndexStep::Rebuild(policy) => policy,
+    };
+    index_input::persist_with(
+        location,
+        model,
+        identity,
+        max_tokens,
+        policy,
+        Some(generation),
+        crate::timestamp::now_ms(),
+    )?;
+    Ok("Built the index.\n".to_owned())
 }
 
 #[cfg(feature = "inference")]
@@ -488,6 +593,49 @@ mod tests {
         crate::Cli::command()
             .try_get_matches_from(std::iter::once("cidx").chain(args.iter().map(String::as_str)))
             .unwrap();
+    }
+
+    #[cfg(feature = "inference")]
+    fn planned(fingerprint: &str, updatable: bool) -> PlannedSnapshot {
+        let identity = storage::shared_checks::identity(fingerprint);
+        PlannedSnapshot {
+            identity: storage::StoredIdentity {
+                backend: identity.backend,
+                fingerprint: identity.fingerprint,
+                dimensions: i32::try_from(identity.dimensions).unwrap(),
+            },
+            generation: 3,
+            updatable,
+        }
+    }
+
+    #[cfg(feature = "inference")]
+    #[test]
+    fn setup_updates_only_a_current_snapshot_from_the_same_model() {
+        use storage::ModelPolicy::{Replace, RequireMatch};
+
+        let loaded = storage::shared_checks::identity("one");
+        for replace_model in [false, true] {
+            assert_eq!(
+                index_step(&planned("one", true), &loaded, replace_model).unwrap(),
+                IndexStep::Update
+            );
+            assert_eq!(
+                index_step(&planned("one", false), &loaded, replace_model).unwrap(),
+                IndexStep::Rebuild(RequireMatch)
+            );
+        }
+        for updatable in [false, true] {
+            assert_eq!(
+                index_step(&planned("two", updatable), &loaded, true).unwrap(),
+                IndexStep::Rebuild(Replace)
+            );
+            let refusal = index_step(&planned("two", updatable), &loaded, false)
+                .unwrap_err()
+                .to_string();
+            assert!(refusal.contains("needs a rebuild"), "{refusal}");
+            assert!(refusal.contains("Pass --replace-model"), "{refusal}");
+        }
     }
 
     #[cfg(feature = "inference")]

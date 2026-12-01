@@ -379,8 +379,15 @@ fn setup_preserves_the_snapshot_token_budget() {
 
     let output = setup(&root, &["--dry-run"]).output().unwrap();
     let plan = stdout(&output);
-    assert!(plan.contains("update if the model matches"));
+    assert!(plan.contains("update if the fetched model wrote the snapshot, otherwise stop"));
+    assert!(plan.contains("Pass --replace-model"));
     assert!(plan.contains("512 tokens per chunk"));
+    let output = setup(&root, &["--dry-run", "--replace-model"])
+        .output()
+        .unwrap();
+    assert!(
+        stdout(&output).contains("otherwise rebuild it with that model (512 tokens per chunk)")
+    );
     let output = setup(&root, &["--dry-run", "--max-tokens", "1024"])
         .output()
         .unwrap();
