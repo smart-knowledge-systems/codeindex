@@ -196,7 +196,8 @@ pub(crate) struct ModelSettings {
 impl ModelSettings {
     /// Resolves flags over environment variables, and within each, an explicit model over the
     /// level's preset. A query model that nothing chose follows an explicitly chosen index model,
-    /// so switching the index model alone keeps search working. Every command that takes these
+    /// so switching the index model alone keeps search working. A flag-chosen index model also
+    /// outranks the query variables, which would otherwise pair it with a lower-tier choice. Every command that takes these
     /// flags also takes `--model-dir`, which replaces both models with the full model in that
     /// directory; clap refuses the flags beside it, and this refuses a variable that selects a
     /// different model.
@@ -296,19 +297,24 @@ impl ModelSettings {
             .or(index_env)
             .or_else(|| preset(&level_env, ModelLevel::index))
             .unwrap_or_else(|| default(ModelLevel::index));
-        let query_model = flag(flags.query_model.as_ref(), QUERY_FLAG)
-            .or_else(|| preset(&level_flag, ModelLevel::query))
-            .or(query_env)
-            .or_else(|| preset(&level_env, ModelLevel::query))
-            .unwrap_or_else(|| match index_model.source {
-                Origin::Flag(name) | Origin::Env(name) => Setting {
-                    value: index_model.value.clone(),
-                    source: Origin::FollowsIndex(name),
-                },
-                Origin::FollowsIndex(_) | Origin::ModelDir | Origin::Models | Origin::Default => {
-                    default(ModelLevel::query)
-                }
-            });
+        let query_flag = flag(flags.query_model.as_ref(), QUERY_FLAG)
+            .or_else(|| preset(&level_flag, ModelLevel::query));
+        let query_from_env = || query_env.or_else(|| preset(&level_env, ModelLevel::query));
+        let follow_index = |name| Setting {
+            value: index_model.value.clone(),
+            source: Origin::FollowsIndex(name),
+        };
+        let query_model = match index_model.source {
+            Origin::Flag(name) => query_flag.unwrap_or_else(|| follow_index(name)),
+            Origin::Env(name) => query_flag
+                .or_else(query_from_env)
+                .unwrap_or_else(|| follow_index(name)),
+            Origin::FollowsIndex(_) | Origin::ModelDir | Origin::Models | Origin::Default => {
+                query_flag
+                    .or_else(query_from_env)
+                    .unwrap_or_else(|| default(ModelLevel::query))
+            }
+        };
         let level = Setting {
             value: ModelLevel::ALL
                 .into_iter()
@@ -347,12 +353,14 @@ impl ModelSettings {
         self.index_model.value != self.query_model.value
     }
 
-    /// Launch arguments that pin each model a flag or variable chose, so a server started in
-    /// another environment uses the same models.
+    /// Launch arguments that pin each model a flag or variable chose, including a query model that
+    /// follows the index model, so the client's environment cannot pair it with another.
     #[cfg(any(feature = "inference", test))]
     pub(crate) fn launch_args(&self) -> Vec<String> {
         let mut args = self.index_args();
-        if self.query_model.source.is_explicit() {
+        if self.query_model.source.is_explicit()
+            || matches!(self.query_model.source, Origin::FollowsIndex(_))
+        {
             args.extend([QUERY_FLAG.to_owned(), self.query_model.value.to_string()]);
         }
         args
@@ -430,7 +438,11 @@ mod tests {
             index_model: Some(LIGHT.parse().unwrap()),
             ..ModelFlags::default()
         };
-        let cases: [(&ModelFlags, &[(&'static str, &str)], _); 10] = [
+        let light_index_full_query = ModelFlags {
+            query_model: Some(FULL.parse().unwrap()),
+            ..light_index.clone()
+        };
+        let cases: [(&ModelFlags, &[(&'static str, &str)], _); 13] = [
             (
                 &none,
                 &[],
@@ -486,8 +498,8 @@ mod tests {
                 (
                     "other/2",
                     Origin::Flag(INDEX_FLAG),
-                    LIGHT,
-                    Origin::Env(LEVEL_ENV),
+                    "other/2",
+                    Origin::FollowsIndex(INDEX_FLAG),
                     "custom",
                 ),
             ),
@@ -524,6 +536,39 @@ mod tests {
                 (
                     LIGHT,
                     Origin::Flag(INDEX_FLAG),
+                    LIGHT,
+                    Origin::FollowsIndex(INDEX_FLAG),
+                    "light",
+                ),
+            ),
+            (
+                &light_index,
+                &[(LEVEL_ENV, "full")],
+                (
+                    LIGHT,
+                    Origin::Flag(INDEX_FLAG),
+                    LIGHT,
+                    Origin::FollowsIndex(INDEX_FLAG),
+                    "light",
+                ),
+            ),
+            (
+                &light_index_full_query,
+                &[(LEVEL_ENV, "light")],
+                (
+                    LIGHT,
+                    Origin::Flag(INDEX_FLAG),
+                    FULL,
+                    Origin::Flag(QUERY_FLAG),
+                    "custom",
+                ),
+            ),
+            (
+                &none,
+                &[(INDEX_ENV, LIGHT), (QUERY_ENV, FULL)],
+                (
+                    LIGHT,
+                    Origin::Env(INDEX_ENV),
                     FULL,
                     Origin::Env(QUERY_ENV),
                     "custom",
@@ -609,7 +654,11 @@ mod tests {
         assert_eq!(query_only.launch_args(), [QUERY_FLAG, LIGHT]);
         assert!(query_only.index_args().is_empty());
         let index_only = resolve(&ModelFlags::default(), &[(INDEX_ENV, LIGHT)]).unwrap();
-        assert_eq!(index_only.launch_args(), [INDEX_FLAG, LIGHT]);
+        assert_eq!(
+            index_only.launch_args(),
+            [INDEX_FLAG, LIGHT, QUERY_FLAG, LIGHT]
+        );
+        assert_eq!(index_only.index_args(), [INDEX_FLAG, LIGHT]);
         assert!(!index_only.is_split());
         let default = resolve(&ModelFlags::default(), &[]).unwrap();
         assert!(default.launch_args().is_empty());

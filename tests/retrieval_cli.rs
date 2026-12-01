@@ -581,8 +581,24 @@ fn mcp_config_pins_the_models_a_flag_or_variable_chose() {
         args(&["--query-model", "other/1"], &[]),
         json!(["mcp", "--path", root, "--query-model", "other/1"])
     );
+    let following = json!([
+        "mcp",
+        "--path",
+        root,
+        "--index-model",
+        "other/2",
+        "--query-model",
+        "other/2"
+    ]);
+    assert_eq!(args(&[], &[("CIDX_INDEX_MODEL", "other/2")]), following);
     assert_eq!(
-        args(&[], &[("CIDX_INDEX_MODEL", "other/2")]),
-        json!(["mcp", "--path", root, "--index-model", "other/2"])
+        args(
+            &["--index-model", "other/2"],
+            &[
+                ("CIDX_QUERY_MODEL", "other/1"),
+                ("CIDX_MODEL_LEVEL", "full")
+            ]
+        ),
+        following
     );
 }

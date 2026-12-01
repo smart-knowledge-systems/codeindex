@@ -757,4 +757,14 @@ fn package_records_light_model_metadata_that_fetch_keeps_and_config_reports() {
         index_only["model_id"],
         json!({"value": "embeddinggemma-2-qqi/v64k-e8-l6-1", "source": "CIDX_INDEX_MODEL"})
     );
+
+    let index_flag = config(
+        &["--index-model", "embeddinggemma-2-qqi/v64k-e8-l6-1"],
+        &[("CIDX_MODEL_LEVEL", "full"), ("CIDX_QUERY_MODEL", VERSION)],
+    );
+    assert_eq!(
+        index_flag["query_model"]["value"],
+        "embeddinggemma-2-qqi/v64k-e8-l6-1"
+    );
+    assert_eq!(index_flag["query_model"]["source"], "follows --index-model");
 }
