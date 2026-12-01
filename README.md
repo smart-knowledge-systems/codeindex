@@ -20,6 +20,7 @@ Gemlet uses the tokenizer from the verified cidx cache or a local Ollama or Hugg
 cidx model fetch [--name NAME] [--version VERSION] [--base-url URL] [--max-bytes BYTES]
 cidx model status
 cidx model verify
+cidx model package [--from ollama:NAME:TAG | --from DIR] [--file PATH=FILE]... --out DIR [--name NAME] [--version VERSION]
 ```
 
 `fetch` defaults to `embeddinggemma-2/1` and requests `https://cdn.fugl.dev/models/<name>/<version>/manifest.json`. Set `--base-url` or `CIDX_MODEL_BASE_URL` to the URL prefix before `<name>/<version>`. The flag takes precedence. Use HTTPS or an HTTP loopback address for a local fixture. Weights are pending publication and the default CDN hostname is not live yet.
@@ -33,6 +34,29 @@ The manifest is a JSON object with a nonempty `files` array. Each entry gives th
 ```
 
 Serve files relative to the manifest, using an Ollama store or Hugging Face snapshot layout that Gemlet can load. The manifest is limited to 1 MiB and each path to 1024 bytes. Its files may total at most 32 GiB. Set `--max-bytes` or `CIDX_MODEL_MAX_BYTES` to change that limit, and the flag takes precedence. Fetch refuses to start when the cache's file system has less free space than the manifest total, or when the platform cannot report free space. Path components use ASCII letters, digits, periods, underscores, or hyphens and cannot be `.` or `..`. Names and versions begin with a lowercase ASCII letter or digit and use the same character set in lowercase. The root names `manifest.json` and `.verified` are reserved in any letter case, and two paths or parent directories cannot differ only in letter case.
+
+### Publishing a model
+
+`package` writes `<out>/<name>/<version>/manifest.json` and the files it lists, with the same defaults for `--name` and `--version` as `fetch`. `--from ollama:NAME:TAG` reads a library model from the Ollama store in `OLLAMA_MODELS` or `~/.ollama/models` and keeps the store layout, its manifest under `manifests/registry.ollama.ai/library/` and every blob it lists under `blobs/`. Each blob must match the digest and size the Ollama manifest records. The store path may be a symlink, but packaging refuses a `blobs/` symlink that leads outside the store. Package from a store whose `manifests/` and `blobs/` are real directories side by side. `--from DIR` packages every file below the directory at the same relative path. It skips every entry whose name begins with a period at any depth, such as `.git`, `.DS_Store` or an interrupted run's `.package-*` directory, and skips `--out` when it already exists inside the source. It refuses an `--out` that is the source directory itself. `--file PATH=FILE` adds one file at `PATH`, such as a license or modification notice the source lacks, or places a file where its loader expects it, and can be repeated or used without `--from`. It can add a file whose name begins with a period. Packaging opens source files without following symlinks and refuses a symlink or special file inside a source directory, so copy a Hugging Face cache snapshot, whose files are symlinks, with resolved links first. It checks every path against the fetch rules above before copying. It copies into a staging directory beside the version's final name and records each file's size and SHA-256 as it copies. The manifest must fit the 1 MiB limit and its files the default 32 GiB total that fetch applies without `--max-bytes`, checked from the source sizes before anything is copied and again after copying. Before the manifest is written, it runs fetch's verification over the staged tree, hashing every listed file again and refusing an unlisted entry or a missing file. It then renames the staged version into place. It refuses a version directory that already holds files and leaves the cidx cache alone. Packaging refuses to start unless at least one packaged file carries license or notice text, either from the source or from `--file`. A file counts when its name is `LICENSE`, `LICENCE`, `NOTICE` or `COPYING` in any letter case with an optional extension, such as `LICENSE.txt` or `NOTICE.md`, or begins with `LICENSE-` or `LICENCE-`, or when the Ollama manifest gives it the license media type. Add the terms with `--file LICENSE=<path>` when the source lacks them. The JSON report gives the file count, total bytes, `skipped`, the source entries left out with a trailing `/` on directories, and `notices`, the packaged files counted as license or notice text.
+
+This packages the default model from Ollama with its license and notice, and checks the result through a loopback server before upload. The subshell waits for the server to answer and stops it on exit.
+
+```sh
+cidx model package --from ollama:embeddinggemma-2:270m-bf16-text \
+  --file LICENSE=Apache-2.0.txt --file NOTICE.md=NOTICE.md --out publish
+(
+  python3 -m http.server --bind 127.0.0.1 8000 --directory publish >/dev/null 2>&1 &
+  server=$!
+  trap 'kill "$server"' EXIT
+  for _ in $(seq 50); do
+    curl -fs -o /dev/null http://127.0.0.1:8000/embeddinggemma-2/1/manifest.json && break
+    sleep 0.1
+  done
+  CIDX_DATA_DIR=$(mktemp -d) sh -c 'cidx model fetch --base-url http://127.0.0.1:8000 && cidx model verify'
+)
+```
+
+To publish, upload the contents of `<out>` unchanged so that `<base>/<name>/<version>/manifest.json` and each listed file resolve over HTTPS without redirects, and leave out any `.package-*` directory an interrupted run left behind. Treat a published version as immutable and package a changed model under a new version, because caches that already fetched a version never fetch it again. The default base URL works only once `cdn.fugl.dev` resolves and serves the files. Whether a model may be redistributed is the publisher's decision under the model's terms.
 
 Verified versions are cached under `<data-dir>/models/<name>/<version>`. The data directory defaults to `$XDG_DATA_HOME/cidx` or `~/.local/share/cidx` on Linux and `~/Library/Application Support/cidx` on macOS. Set `CIDX_DATA_DIR` to override it. `status` and `verify` report each cached version's path and integrity as JSON. `verify` also exits unsuccessfully if any cached version fails its checks or no version is cached. Every entry in a version directory must be listed in its manifest, so an extra file such as a Finder `.DS_Store` fails verification. Remove the directory of a corrupt version reported by `status` and run `fetch` again to recover it. `status` also lists `.fetch-*` staging directories with `"staging": true`. One left by a killed fetch can be removed once all fetches have stopped. `verify` does not count staging directories as failures.
 

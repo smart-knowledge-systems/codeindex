@@ -581,6 +581,22 @@ enum ModelCommand {
     Status,
     /// Verify all cached versions and fail if any is invalid.
     Verify,
+    /// Write a local model as <out>/<name>/<version>/ with a manifest that fetch accepts.
+    Package {
+        /// `ollama:NAME:TAG` for an Ollama library model, or a directory whose visible files are packaged.
+        #[arg(long, value_name = "SOURCE", required_unless_present = "files")]
+        from: Option<models::PackageSource>,
+        /// Add FILE at PATH inside the package. Repeat for each file.
+        #[arg(long = "file", id = "files", value_name = "PATH=FILE")]
+        files: Vec<models::PackageFile>,
+        /// Directory that receives <name>/<version>/.
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value = models::DEFAULT_NAME)]
+        name: String,
+        #[arg(long, default_value = models::DEFAULT_VERSION)]
+        version: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1440,17 +1456,30 @@ fn write_search_text(
 }
 
 fn run_model(command: ModelCommand) -> Result<(), Box<dyn Error>> {
-    let cache = models::Cache::from_env()?;
+    let cache = models::Cache::from_env;
     match command {
         ModelCommand::Fetch {
             name,
             version,
             base_url,
             max_bytes,
-        } => write_report(&cache.fetch(&name, &version, base_url, max_bytes)?),
-        ModelCommand::Status => write_report(&cache.status()?),
+        } => write_report(&cache()?.fetch(&name, &version, base_url, max_bytes)?),
+        ModelCommand::Status => write_report(&cache()?.status()?),
+        ModelCommand::Package {
+            from,
+            files,
+            out,
+            name,
+            version,
+        } => write_report(&models::package(
+            from.as_ref(),
+            &files,
+            &out,
+            &name,
+            &version,
+        )?),
         ModelCommand::Verify => {
-            let reports = cache.status()?;
+            let reports = cache()?.status()?;
             write_report(&reports)?;
             if reports.iter().all(|report| report.staging) {
                 return Err(io::Error::other(

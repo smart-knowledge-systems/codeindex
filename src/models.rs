@@ -20,6 +20,10 @@ use ureq::{
     http::{StatusCode, Uri},
 };
 
+mod package;
+
+pub(crate) use package::{PackageFile, PackageSource, package};
+
 pub(crate) const DEFAULT_NAME: &str = "embeddinggemma-2";
 pub(crate) const DEFAULT_VERSION: &str = "1";
 pub(crate) const DEFAULT_BASE_URL: &str = "https://cdn.fugl.dev/models";
@@ -518,53 +522,61 @@ impl Manifest {
         if manifest.files.is_empty() {
             return Err(invalid("model manifest has no files"));
         }
-        let mut paths = BTreeSet::new();
-        for file in &manifest.files {
-            let mut components = file.path.split('/');
-            let first = components.next().unwrap_or_default();
-            if file.path.len() > 1024
-                || !valid_path_component(first)
-                || [VERIFIED_MARKER, MANIFEST_FILE]
-                    .iter()
-                    .any(|name| first.eq_ignore_ascii_case(name))
-                || !components.all(valid_path_component)
-            {
-                return Err(invalid(format!("invalid manifest path {:?}", file.path)));
-            }
-            if !paths.insert(file.path.as_str()) {
-                return Err(invalid(format!("duplicate manifest path {:?}", file.path)));
-            }
-            if file.sha256.len() != 64 || !file.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(invalid(format!("invalid SHA-256 for {}", file.path)));
-            }
-        }
-        for path in &paths {
-            if Path::new(path)
-                .ancestors()
-                .skip(1)
-                .any(|parent| parent.to_str().is_some_and(|parent| paths.contains(parent)))
-            {
-                return Err(invalid(format!(
-                    "manifest file has a file as its parent: {path}"
-                )));
-            }
-        }
-        // Case-insensitive file systems would merge these entries and fail every verification.
-        let mut spellings = BTreeMap::new();
-        for entry in paths.iter().flat_map(|path| Path::new(path).ancestors()) {
-            let Some(entry) = entry.to_str().filter(|entry| !entry.is_empty()) else {
-                continue;
-            };
-            if let Some(other) = spellings.insert(entry.to_ascii_lowercase(), entry)
-                && other != entry
-            {
-                return Err(invalid(format!(
-                    "manifest paths {other:?} and {entry:?} differ only in letter case"
-                )));
-            }
+        check_paths(manifest.files.iter().map(|file| file.path.as_str()))?;
+        if let Some(file) = manifest.files.iter().find(|file| {
+            file.sha256.len() != 64 || !file.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        }) {
+            return Err(invalid(format!("invalid SHA-256 for {}", file.path)));
         }
         Ok(manifest)
     }
+}
+
+/// The path rules every manifest must satisfy, shared by fetch, the marker and packaging.
+fn check_paths<'a>(files: impl IntoIterator<Item = &'a str>) -> io::Result<()> {
+    let mut paths = BTreeSet::new();
+    for path in files {
+        let mut components = path.split('/');
+        let first = components.next().unwrap_or_default();
+        if path.len() > 1024
+            || !valid_path_component(first)
+            || [VERIFIED_MARKER, MANIFEST_FILE]
+                .iter()
+                .any(|name| first.eq_ignore_ascii_case(name))
+            || !components.all(valid_path_component)
+        {
+            return Err(invalid(format!("invalid manifest path {path:?}")));
+        }
+        if !paths.insert(path) {
+            return Err(invalid(format!("duplicate manifest path {path:?}")));
+        }
+    }
+    for path in &paths {
+        if Path::new(path)
+            .ancestors()
+            .skip(1)
+            .any(|parent| parent.to_str().is_some_and(|parent| paths.contains(parent)))
+        {
+            return Err(invalid(format!(
+                "manifest file has a file as its parent: {path}"
+            )));
+        }
+    }
+    // Case-insensitive file systems would merge these entries and fail every verification.
+    let mut spellings = BTreeMap::new();
+    for entry in paths.iter().flat_map(|path| Path::new(path).ancestors()) {
+        let Some(entry) = entry.to_str().filter(|entry| !entry.is_empty()) else {
+            continue;
+        };
+        if let Some(other) = spellings.insert(entry.to_ascii_lowercase(), entry)
+            && other != entry
+        {
+            return Err(invalid(format!(
+                "manifest paths {other:?} and {entry:?} differ only in letter case"
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl ModelFile {
@@ -632,6 +644,25 @@ fn read_marker(root: &Dir) -> io::Result<Manifest> {
 /// matching file whose time had changed.
 fn verify_dir(root: &Dir, mode: Check) -> io::Result<Option<Manifest>> {
     let mut manifest = read_marker(root)?;
+    let mut refreshed = verify_entries(root, &manifest, mode)?;
+    if refreshed.is_empty() {
+        return Ok(None);
+    }
+    for file in &mut manifest.files {
+        if let Some(modified) = refreshed.remove(&file.path) {
+            file.modified_ns = Some(modified);
+        }
+    }
+    Ok(Some(manifest))
+}
+
+/// Checks that `root` holds exactly the files `manifest` lists, apart from the marker, and
+/// returns the new modification times of files a recorded check hashed.
+fn verify_entries(
+    root: &Dir,
+    manifest: &Manifest,
+    mode: Check,
+) -> io::Result<BTreeMap<String, u64>> {
     let mut refreshed = BTreeMap::new();
     let mut files: BTreeMap<_, _> = manifest
         .files
@@ -673,15 +704,7 @@ fn verify_dir(root: &Dir, mode: Check) -> io::Result<Option<Manifest>> {
             path.display()
         )));
     }
-    if refreshed.is_empty() {
-        return Ok(None);
-    }
-    for file in &mut manifest.files {
-        if let Some(modified) = refreshed.remove(&file.path) {
-            file.modified_ns = Some(modified);
-        }
-    }
-    Ok(Some(manifest))
+    Ok(refreshed)
 }
 
 /// An interrupted marker rewrite can leave `.verified.tmp-<pid>-<nanos>`. The exact digit
