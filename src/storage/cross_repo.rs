@@ -51,6 +51,23 @@ fn declaration_sql(schema: &str, symbols: &str) -> String {
 
 fn reference_sql(schema: &str, symbol: &str, root: &str, backslash: &str) -> String {
     let terminal = format!("rtrim(e.target, '/:.' || {backslash})");
+    let declaration_match = |symbol: &str| {
+        format!(
+            "CASE WHEN e.kind = 'import' THEN {symbol} != '*' AND (
+                e.qualifier = {symbol} OR (
+                    {symbol} != '' AND substr({terminal}, length({terminal}) - length({symbol}) + 1) = {symbol}
+                    AND {symbol} = replace(replace(replace(replace({symbol}, '/', ''), ':', ''), '.', ''), {backslash}, '')
+                    AND (length({terminal}) = length({symbol}) OR (
+                        length({terminal}) > length({symbol})
+                        AND substr({terminal}, length({terminal}) - length({symbol}), 1)
+                            IN ('/', ':', '.', {backslash})
+                    ))
+                )
+            ) ELSE e.target = {symbol} END"
+        )
+    };
+    let cross_declaration = declaration_match("d.symbol");
+    let symbol_match = declaration_match(symbol);
     let cross_candidate = "e.resolution IN ('name', 'unresolved')
         AND (e.kind != 'import' OR substr(e.target, 1, 1) NOT IN ('.', '/'))";
     format!(
@@ -62,15 +79,16 @@ fn reference_sql(schema: &str, symbol: &str, root: &str, backslash: &str) -> Str
          WHERE r.graph
            AND ({root} IS NULL OR rr.root = {root})
            AND (({cross_candidate}) OR ({symbol} IS NOT NULL AND e.to_path IS NOT NULL))
-           AND ({symbol} IS NULL OR CASE WHEN e.kind = 'import' THEN
-               e.qualifier = {symbol}
-               OR substr({terminal}, length({terminal}) - length({symbol}) + 1) = {symbol}
-               OR EXISTS (
-                   SELECT 1 FROM {schema}embeddings d
-                   WHERE d.root = e.root AND d.kind = 'chunk' AND d.key = e.to_path
-                     AND d.symbol = {symbol}
-               )
-               ELSE e.target = {symbol} END)"
+           AND CASE WHEN {symbol} IS NULL THEN EXISTS (
+               SELECT 1 FROM {schema}embeddings d
+               JOIN {schema}repository_registry other ON other.root = d.root
+               WHERE d.root != e.root AND d.kind = 'chunk' AND d.symbol IS NOT NULL
+                 AND {cross_declaration}
+           ) ELSE {symbol_match} OR (e.kind = 'import' AND EXISTS (
+               SELECT 1 FROM {schema}embeddings d
+               WHERE d.root = e.root AND d.kind = 'chunk' AND d.key = e.to_path
+                 AND d.symbol = {symbol}
+           )) END"
     )
 }
 

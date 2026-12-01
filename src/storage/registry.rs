@@ -499,15 +499,25 @@ pub(super) mod tests {
             shared_checks::chunk("client.rs", 0, "fn client() { helper(); }"),
             shared_checks::commit("fixture-commit"),
         ]);
+        use crate::graph::EdgeKind::{Call, Import};
         consumer.references = vec![(
             "client.rs".into(),
-            vec![crate::graph::Reference {
-                kind: crate::graph::EdgeKind::Call,
+            [
+                (Call, "helper", None),
+                (Call, "absent", None),
+                (Import, "pkg::helper", None),
+                (Import, "pkg::another", Some("helper")),
+                (Import, "pkg::nothelper", None),
+            ]
+            .into_iter()
+            .map(|(kind, target, qualifier)| crate::graph::Reference {
+                kind,
                 from_symbol: Some("client".into()),
                 line: 1,
-                target: "helper".into(),
-                qualifier: None,
-            }],
+                target: target.into(),
+                qualifier: qualifier.map(str::to_owned),
+            })
+            .collect(),
         )];
         shared_checks::write(
             target,
@@ -578,8 +588,15 @@ pub(super) mod tests {
                     .report(target, Some(&host), include_status);
             assert_eq!(own["root"], local.root);
         }
+        let inventory = storage::cross_repo::inventory(target, None, None).unwrap();
+        let candidates: std::collections::BTreeSet<_> = inventory
+            .references
+            .iter()
+            .map(|reference| reference.target.as_str())
+            .collect();
+        assert_eq!(candidates, ["helper", "pkg::another", "pkg::helper"].into());
         let edges = crate::cross_repo::report(target, 1, None).unwrap();
-        assert_eq!(edges["total"], 1);
+        assert_eq!(edges["total"], 3);
         assert_eq!(edges["edges"][0]["target_repo"], "registry-remote");
         assert_eq!(edges["edges"][0]["provenance"], "cross_repo");
         let scoped = |root, in_project| {
@@ -593,7 +610,7 @@ pub(super) mod tests {
                 }),
             )
         };
-        assert_eq!(scoped(root, true).unwrap()["total"], 1);
+        assert_eq!(scoped(root, true).unwrap()["total"], 3);
         assert_eq!(scoped(unregistered, true).unwrap()["total"], 0);
         let missing = scoped(unregistered, false).unwrap_err().to_string();
         assert_eq!(scoped(foreign, false).unwrap_err().to_string(), missing);
