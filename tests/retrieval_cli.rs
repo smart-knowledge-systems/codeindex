@@ -514,6 +514,14 @@ fn cli_and_mcp_resolve_the_same_query_model_from_flags_and_environment() {
         reader.join().unwrap();
     }
 
+    let listing = cidx_with_models(&data, &[("CIDX_INDEX_MODEL", "no-version")])
+        .args(["search", "--changed-since", "7d", "--path"])
+        .arg(&repository)
+        .output()
+        .unwrap();
+    let diagnostic = String::from_utf8_lossy(&listing.stderr);
+    assert!(!diagnostic.contains("CIDX_INDEX_MODEL"), "{diagnostic}");
+
     for command in ["search", "mcp"] {
         let invalid = cidx_with_models(&data, &[])
             .args([command, "--model-level", "tiny"])

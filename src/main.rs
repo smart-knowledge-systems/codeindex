@@ -912,6 +912,21 @@ impl SearchFlags {
 }
 
 #[cfg(feature = "inference")]
+impl retrieval::SearchScope {
+    /// A scope that lists changed files, which needs no model, so the model flags and variables
+    /// go unread.
+    fn without_model(args: SearchArgs) -> Self {
+        Self {
+            models: ModelSettings::unused(),
+            path: args.path,
+            db: args.db,
+            postgres: args.postgres,
+            model_dir: args.model_dir,
+        }
+    }
+}
+
+#[cfg(feature = "inference")]
 impl TryFrom<SearchArgs> for retrieval::SearchScope {
     type Error = io::Error;
 
@@ -1461,7 +1476,12 @@ fn run_search(
         )
         .into());
     }
-    let scope = retrieval::SearchScope::try_from(scope)?.resolve()?;
+    let scope = if query.is_some() {
+        retrieval::SearchScope::try_from(scope)?
+    } else {
+        retrieval::SearchScope::without_model(scope)
+    }
+    .resolve()?;
     let roots = scope.roots(&options)?;
     let Some(query) = query else {
         let report = scope.changed(&roots, &options)?;

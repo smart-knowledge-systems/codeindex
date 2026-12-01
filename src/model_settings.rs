@@ -209,6 +209,13 @@ impl ModelSettings {
         .with_model_dir(model_dir.is_some())
     }
 
+    /// The defaults, for an operation that loads no model and so reads no model variable.
+    #[cfg(feature = "inference")]
+    pub(crate) fn unused() -> Self {
+        Self::resolve_with(&ModelFlags::default(), |_| Ok(None))
+            .expect("the default settings resolve without variables")
+    }
+
     fn with_model_dir(self, model_dir: bool) -> io::Result<Self> {
         if !model_dir {
             return Ok(self);
