@@ -1129,12 +1129,12 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
             models,
             json,
         } => {
-            let models = ModelSettings::resolve(&models, model_dir.as_deref())?;
             let location = store.locate(&path)?;
             let status = health::status(&location)?;
             let model = if skip_model {
                 health::ModelCheck::Skipped("--skip-model was passed")
             } else {
+                let models = ModelSettings::resolve(&models, model_dir.as_deref())?;
                 model_check(&status, &models, model_dir.as_deref())
             };
             let options = health::CheckOptions { max_stale_files };

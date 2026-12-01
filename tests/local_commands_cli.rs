@@ -239,6 +239,21 @@ fn options_that_load_no_model_refuse_the_model_flags() {
         stderr.contains("cannot preview index model other/1 from CIDX_INDEX_MODEL"),
         "{stderr}"
     );
+    let skipped = cidx(root, &["check", ".", "--skip-model", "--json"])
+        .env("CIDX_INDEX_MODEL", "not a model")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&skipped.stderr);
+    assert!(!stderr.contains("CIDX_INDEX_MODEL"), "{stderr}");
+    let report: Value = serde_json::from_slice(&skipped.stdout).unwrap();
+    let model = report["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|result| result["policy"] == "model")
+        .cloned()
+        .unwrap();
+    assert_eq!(model["outcome"], "skip", "{model}");
 }
 
 #[test]
