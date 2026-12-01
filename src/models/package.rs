@@ -85,6 +85,8 @@ pub(crate) struct PackageReport {
     bytes: u64,
     /// Packaged files that carry license or terms text. Empty when the source had none.
     notices: Vec<String>,
+    /// Source entries left out: hidden names and an output tree inside the source.
+    skipped: Vec<String>,
 }
 
 #[derive(Default)]
@@ -95,6 +97,7 @@ struct Plan {
     expected: BTreeMap<String, Expected>,
     /// Files the source marks as license text even though their names do not say so.
     notices: Vec<String>,
+    skipped: Vec<String>,
 }
 
 struct PlannedFile {
@@ -174,7 +177,7 @@ pub(crate) fn package(
     }
     let plan = match source {
         Some(PackageSource::Ollama { model, tag }) => plan_ollama(&ollama_store()?, model, tag)?,
-        Some(PackageSource::Directory(path)) => plan_directory(path)?,
+        Some(PackageSource::Directory(path)) => plan_directory(path, out)?,
         None => Plan::default(),
     };
     write_package(&plan.with_files(files), out, name, version)
@@ -243,6 +246,7 @@ fn plan_ollama(store: &Path, model: &str, tag: &str) -> io::Result<Plan> {
         files,
         expected,
         notices,
+        ..Plan::default()
     })
 }
 
@@ -261,10 +265,14 @@ fn ollama_blob(blob: &OllamaBlob) -> io::Result<(String, Expected)> {
     ))
 }
 
-/// Lists every regular file below `path` and refuses symlinks and special files.
-fn plan_directory(path: &Path) -> io::Result<Plan> {
+/// Lists every regular file below `path` and refuses symlinks and special files. Hidden
+/// entries, such as `.git` or an interrupted run's `.package-*`, are skipped at any depth, and
+/// so is `out` when it already exists inside the source.
+fn plan_directory(path: &Path, out: &Path) -> io::Result<Plan> {
+    let nested_out = nested_out(path, out)?;
     let root = Dir::open_ambient_dir(path, ambient_authority())?;
     let mut files = Vec::new();
+    let mut skipped = Vec::new();
     let mut pending = vec![(String::new(), root.try_clone()?)];
     while let Some((prefix, dir)) = pending.pop() {
         for entry in dir.entries()? {
@@ -275,7 +283,13 @@ fn plan_directory(path: &Path) -> io::Result<Plan> {
                 .map_err(|name| invalid(format!("source path {prefix}{name:?} is not UTF-8")))?;
             let relative = format!("{prefix}{name}");
             let kind = entry.file_type()?;
-            if kind.is_dir() {
+            if name.starts_with('.') || nested_out.as_deref() == Some(relative.as_str()) {
+                skipped.push(if kind.is_dir() {
+                    format!("{relative}/")
+                } else {
+                    relative
+                });
+            } else if kind.is_dir() {
                 pending.push((format!("{relative}/"), dir.open_dir_nofollow(&name)?));
             } else if kind.is_file() {
                 files.push(relative);
@@ -287,11 +301,33 @@ fn plan_directory(path: &Path) -> io::Result<Plan> {
         }
     }
     files.sort_unstable();
+    skipped.sort_unstable();
     Ok(Plan {
         root: Some(root),
         files: root_files(files),
+        skipped,
         ..Plan::default()
     })
+}
+
+/// The path of an existing `out` below `source`, joined with `/`.
+fn nested_out(source: &Path, out: &Path) -> io::Result<Option<String>> {
+    let Ok(out) = out.canonicalize() else {
+        return Ok(None);
+    };
+    let Ok(relative) = out.strip_prefix(source.canonicalize()?) else {
+        return Ok(None);
+    };
+    if relative.as_os_str().is_empty() {
+        return Err(invalid(
+            "--out is the --from directory; write the package outside the source",
+        ));
+    }
+    Ok(relative
+        .components()
+        .map(|component| component.as_os_str().to_str())
+        .collect::<Option<Vec<_>>>()
+        .map(|components| components.join("/")))
 }
 
 fn is_notice(path: &str) -> bool {
@@ -350,6 +386,7 @@ fn write_package(plan: &Plan, out: &Path, name: &str, version: &str) -> io::Resu
         files: manifest.files.len(),
         bytes: total,
         notices: plan.notices(),
+        skipped: plan.skipped.clone(),
     })
 }
 
@@ -616,7 +653,7 @@ mod tests {
         .map(|spec| spec.parse().unwrap())
         .collect();
         let out = scratch.path().join("out");
-        let plan = plan_directory(&source).unwrap().with_files(&added);
+        let plan = plan_directory(&source, &out).unwrap().with_files(&added);
         let report = write_package(&plan, &out, "model", "2").unwrap();
 
         let paths: Vec<_> = read_manifest(&out.join("model/2"))
@@ -642,6 +679,56 @@ mod tests {
     }
 
     #[test]
+    fn directory_package_skips_hidden_entries_and_a_nested_output_tree() {
+        let scratch = tempfile::tempdir().unwrap();
+        let source = scratch.path().join("snapshot");
+        write(&source, "tokenizer.json", TOKENIZER);
+        write(&source, ".git/HEAD", b"ref: refs/heads/main");
+        write(&source, ".package-abc/partial", WEIGHTS);
+        write(&source, ".verified.tmp-1-2", b"{}");
+        write(&source, "weights/.DS_Store", b"finder");
+        write(&source, "weights/model.safetensors", WEIGHTS);
+        write(&source, "publish/model/1/tokenizer.json", TOKENIZER);
+        write(scratch.path(), "attributes", b"* binary");
+        let out = source.join("publish");
+        let added = [format!(
+            ".gitattributes={}",
+            scratch.path().join("attributes").display()
+        )
+        .parse::<PackageFile>()
+        .unwrap()];
+        let plan = plan_directory(&source, &out).unwrap().with_files(&added);
+        let report = write_package(&plan, &out, "model", "2").unwrap();
+
+        assert_eq!(
+            report.skipped,
+            [
+                ".git/",
+                ".package-abc/",
+                ".verified.tmp-1-2",
+                "publish/",
+                "weights/.DS_Store"
+            ]
+        );
+        let paths: Vec<_> = read_manifest(&out.join("model/2"))
+            .files
+            .into_iter()
+            .map(|file| file.path)
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "tokenizer.json",
+                "weights/model.safetensors",
+                ".gitattributes"
+            ]
+        );
+
+        let err = plan_directory(&source, &source).err().unwrap();
+        assert!(err.to_string().contains("--out is the --from"), "{err}");
+    }
+
+    #[test]
     fn added_file_that_collides_with_a_source_file_is_refused() {
         let scratch = tempfile::tempdir().unwrap();
         let source = scratch.path().join("snapshot");
@@ -650,7 +737,7 @@ mod tests {
             .parse::<PackageFile>()
             .unwrap()];
         let out = scratch.path().join("out");
-        let plan = plan_directory(&source).unwrap().with_files(&added);
+        let plan = plan_directory(&source, &out).unwrap().with_files(&added);
         let err = write_package(&plan, &out, "model", "1").unwrap_err();
         assert!(err.to_string().contains("duplicate manifest path"), "{err}");
         assert!("LICENSE".parse::<PackageFile>().is_err());
@@ -667,8 +754,8 @@ mod tests {
             let source = scratch.path().join(format!("source-{}", path.len()));
             write(&source, path, WEIGHTS);
             let out = scratch.path().join(format!("out-{}", path.len()));
-            let err =
-                write_package(&plan_directory(&source).unwrap(), &out, "model", "1").unwrap_err();
+            let err = write_package(&plan_directory(&source, &out).unwrap(), &out, "model", "1")
+                .unwrap_err();
             assert!(err.to_string().contains(diagnostic), "{path}: {err}");
             assert!(!out.join("model/1").exists());
         }
@@ -682,7 +769,9 @@ mod tests {
         write(&source, "tokenizer.json", TOKENIZER);
         write(scratch.path(), "outside", WEIGHTS);
         std::os::unix::fs::symlink(scratch.path().join("outside"), source.join("weights")).unwrap();
-        let err = plan_directory(&source).err().unwrap();
+        let err = plan_directory(&source, &scratch.path().join("out"))
+            .err()
+            .unwrap();
         assert!(err.to_string().contains("not a regular file"), "{err}");
     }
 
@@ -693,10 +782,11 @@ mod tests {
         write(&source, "tokenizer.json", TOKENIZER);
         let out = scratch.path().join("out");
         fs::create_dir_all(out.join("model/1")).unwrap();
-        write_package(&plan_directory(&source).unwrap(), &out, "model", "1").unwrap();
+        write_package(&plan_directory(&source, &out).unwrap(), &out, "model", "1").unwrap();
 
         write(&source, "tokenizer.json", WEIGHTS);
-        let err = write_package(&plan_directory(&source).unwrap(), &out, "model", "1").unwrap_err();
+        let err =
+            write_package(&plan_directory(&source, &out).unwrap(), &out, "model", "1").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
         assert_eq!(
             fs::read(out.join("model/1/tokenizer.json")).unwrap(),
