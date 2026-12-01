@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
     io,
+    ops::Range,
     path::Path,
 };
 
@@ -44,6 +45,14 @@ pub(crate) trait DocumentModel {
     /// The longest input the model embeds, prompt and special tokens included.
     fn max_tokens(&self) -> usize;
     fn embed(&self, inputs: &[Input<'_>]) -> Result<Vec<Vec<f32>>, Box<dyn Error>>;
+    /// Embeds each batch as one call and returns every input's vector in input order.
+    fn embed_batches(&self, batches: &[Vec<Input<'_>>]) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
+        let mut vectors = Vec::new();
+        for inputs in batches {
+            vectors.extend(self.embed(inputs)?);
+        }
+        Ok(vectors)
+    }
 }
 
 impl DocumentModel for Embedder {
@@ -57,6 +66,63 @@ impl DocumentModel for Embedder {
 
     fn embed(&self, inputs: &[Input<'_>]) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
         Embedder::embed(self, inputs)
+    }
+}
+
+/// Rows that wait for their vectors, gathered so that one pass embeds a whole write.
+#[derive(Default)]
+struct Unembedded {
+    /// Rows whose `embedding` stays empty until [`Unembedded::embed`].
+    rows: Vec<IndexedEmbedding>,
+    /// Row ranges embedded in one call each. A batch never spans two files, so the full model,
+    /// whose vectors can depend on what shares their batch, sees the batches it always saw.
+    batches: Vec<Range<usize>>,
+}
+
+impl Unembedded {
+    /// Adds one file's chunks, or the commit subjects, as batches of [`BATCH_SIZE`] rows.
+    fn push(&mut self, rows: Vec<IndexedEmbedding>) {
+        let start = self.rows.len();
+        self.rows.extend(rows);
+        let end = self.rows.len();
+        self.batches.extend(
+            (start..end)
+                .step_by(BATCH_SIZE)
+                .map(|first| first..(first + BATCH_SIZE).min(end)),
+        );
+    }
+
+    fn embed(self, model: &impl DocumentModel) -> Result<Vec<IndexedEmbedding>, Box<dyn Error>> {
+        let Self { mut rows, batches } = self;
+        let inputs: Vec<Vec<Input<'_>>> = batches
+            .iter()
+            .map(|batch| rows[batch.clone()].iter().map(document_input).collect())
+            .collect();
+        let vectors = model.embed_batches(&inputs)?;
+        if vectors.len() != rows.len() {
+            return Err(io::Error::other(
+                "the model returned a different number of vectors than rows",
+            )
+            .into());
+        }
+        for (row, embedding) in rows.iter_mut().zip(vectors) {
+            row.embedding = embedding;
+        }
+        Ok(rows)
+    }
+}
+
+/// The model input a row was made from: a chunk's text under its title, or a commit subject.
+fn document_input(row: &IndexedEmbedding) -> Input<'_> {
+    match row.kind {
+        "commit" => Input::Document {
+            text: &row.title,
+            title: None,
+        },
+        _ => Input::Document {
+            text: &row.content,
+            title: Some(&row.title),
+        },
     }
 }
 
@@ -74,8 +140,8 @@ pub(crate) fn index_budget(requested: Option<usize>, limit: usize) -> io::Result
     }
 }
 
-/// Chunks and embeds one checked source and returns its rows and graph references.
-fn embed_source(
+/// Chunks one checked source and returns its rows, still without vectors, and graph references.
+fn chunk_source(
     model: &impl DocumentModel,
     path: &str,
     source: &str,
@@ -88,41 +154,34 @@ fn embed_source(
         })
     })
     .map_err(|error| io::Error::other(format!("could not chunk {path}: {error}")))?;
-    let mut rows = Vec::with_capacity(report.chunks.len());
-    for (batch_index, windows) in report.chunks.chunks(BATCH_SIZE).enumerate() {
-        let inputs: Vec<_> = windows
-            .iter()
-            .map(|window| Input::Document {
-                text: &source[window.start_byte..window.end_byte],
-                title: Some(&window.document_title),
-            })
-            .collect();
-        let embeddings = model.embed(&inputs)?;
-        for (index, (window, embedding)) in windows.iter().zip(embeddings).enumerate() {
-            rows.push(IndexedEmbedding {
-                kind: "chunk",
-                key: path.to_owned(),
-                ordinal: batch_index * BATCH_SIZE + index,
-                title: window.document_title.clone(),
-                start_line: Some(window.start_line),
-                end_line: Some(window.end_line),
-                symbol: window.symbol().map(str::to_owned),
-                content: source[window.start_byte..window.end_byte].to_owned(),
-                committed_at: None,
-                embedding,
-            });
-        }
-    }
+    let rows = report
+        .chunks
+        .iter()
+        .enumerate()
+        .map(|(ordinal, window)| IndexedEmbedding {
+            kind: "chunk",
+            key: path.to_owned(),
+            ordinal,
+            title: window.document_title.clone(),
+            start_line: Some(window.start_line),
+            end_line: Some(window.end_line),
+            symbol: window.symbol().map(str::to_owned),
+            content: source[window.start_byte..window.end_byte].to_owned(),
+            committed_at: None,
+            embedding: Vec::new(),
+        })
+        .collect();
     Ok((rows, report.references))
 }
 
-/// Embeds the redacted subjects that fit the model and returns their rows and the skipped count.
-fn embed_commits(
+/// The rows, still without vectors, of the redacted subjects that fit the model, and the skipped
+/// count.
+fn subject_rows(
     model: &impl DocumentModel,
     commits: Vec<commits::CommitSubject>,
 ) -> Result<(Vec<IndexedEmbedding>, usize), Box<dyn Error>> {
     let retrieved = commits.len();
-    let mut subjects = Vec::with_capacity(retrieved);
+    let mut rows = Vec::with_capacity(retrieved);
     for commit in commits {
         let (hash, subject, committed_at) = commit.into_redacted();
         if !subject.is_empty()
@@ -131,34 +190,22 @@ fn embed_commits(
                 title: None,
             })? <= model.max_tokens()
         {
-            subjects.push((hash, subject, committed_at));
-        }
-    }
-    let mut rows = Vec::with_capacity(subjects.len());
-    for batch in subjects.chunks(BATCH_SIZE) {
-        let inputs: Vec<_> = batch
-            .iter()
-            .map(|(_, subject, _)| Input::Document {
-                text: subject,
-                title: None,
-            })
-            .collect();
-        for ((hash, subject, committed_at), embedding) in batch.iter().zip(model.embed(&inputs)?) {
             rows.push(IndexedEmbedding {
                 kind: "commit",
-                key: hash.clone(),
+                key: hash,
                 ordinal: 0,
-                title: subject.clone(),
+                title: subject,
                 start_line: None,
                 end_line: None,
                 symbol: None,
                 content: String::new(),
-                committed_at: Some(*committed_at),
-                embedding,
+                committed_at: Some(committed_at),
+                embedding: Vec::new(),
             });
         }
     }
-    Ok((rows, retrieved - subjects.len()))
+    let skipped = retrieved - rows.len();
+    Ok((rows, skipped))
 }
 
 fn coverage(revision: Option<String>, sources: &walker::ScanReport, max_tokens: usize) -> Coverage {
@@ -258,25 +305,26 @@ pub(crate) fn persist_with(
     }
     let root = &location.root;
     let revision = commits::head_pinned(root)?;
-    let mut rows = Vec::new();
+    let mut unembedded = Unembedded::default();
     let mut files = Vec::new();
     let mut references = Vec::new();
     let sources = root.visit(|path, source| {
-        let (chunks, found) = embed_source(model, path, source, max_tokens)?;
+        let (chunks, found) = chunk_source(model, path, source, max_tokens)?;
         files.push(FileState {
             path: path.to_owned(),
             sha256: sha256_hex(source.as_bytes()),
             chunks: chunks.len(),
         });
-        rows.extend(chunks);
+        unembedded.push(chunks);
         references.push((path.to_owned(), found));
         Ok(())
     })?;
-    let chunks_embedded = rows.len();
+    let chunks_embedded = unembedded.rows.len();
     let (commit_rows, skipped_commit_subjects) =
-        embed_commits(model, commits::recent_pinned(root, super::RECENT_COMMITS)?)?;
+        subject_rows(model, commits::recent_pinned(root, super::RECENT_COMMITS)?)?;
     let commit_subjects_embedded = commit_rows.len();
-    rows.extend(commit_rows);
+    unembedded.push(commit_rows);
+    let rows = unembedded.embed(model)?;
     let write_set = WriteSet {
         full: true,
         files,
@@ -519,19 +567,19 @@ pub(crate) fn update(
     // An unselected file's references must come from the content its stored hash and
     // declarations describe, so a file that changed since is left for a later update.
     let backfill = !state.graph;
-    let mut rows = Vec::new();
+    let mut unembedded = Unembedded::default();
     let mut files = Vec::new();
     let mut references = Vec::new();
     if !wanted.is_empty() || backfill {
         root.visit(|path, source| {
             if wanted.contains(path) {
-                let (chunks, found) = embed_source(model, path, source, max_tokens)?;
+                let (chunks, found) = chunk_source(model, path, source, max_tokens)?;
                 files.push(FileState {
                     path: path.to_owned(),
                     sha256: sha256_hex(source.as_bytes()),
                     chunks: chunks.len(),
                 });
-                rows.extend(chunks);
+                unembedded.push(chunks);
                 references.push((path.to_owned(), found));
             } else if backfill
                 && state
@@ -590,7 +638,7 @@ pub(crate) fn update(
         0
     };
     let references_complete = backfill && graph_pending == 0;
-    let chunks_embedded = rows.len();
+    let chunks_embedded = unembedded.rows.len();
 
     let recent = commits::recent_pinned(root, super::RECENT_COMMITS)?;
     let stored_commits: BTreeSet<&str> = state.commits.iter().map(String::as_str).collect();
@@ -608,9 +656,10 @@ pub(crate) fn update(
         .into_iter()
         .filter(|commit| !stored_commits.contains(commit.hash()))
         .collect();
-    let (commit_rows, skipped_commit_subjects) = embed_commits(model, new_commits)?;
+    let (commit_rows, skipped_commit_subjects) = subject_rows(model, new_commits)?;
     let commit_subjects_embedded = commit_rows.len();
-    rows.extend(commit_rows);
+    unembedded.push(commit_rows);
+    let rows = unembedded.embed(model)?;
 
     let report = UpdateReport {
         files_embedded: files.iter().map(|file| file.path.clone()).collect(),
@@ -690,6 +739,84 @@ mod tests {
 
     use super::*;
     use crate::{health, storage::shared_checks};
+
+    /// Embeds each input as a vector of its prompt's parts, so a vector on the wrong row shows.
+    struct TextModel;
+
+    impl DocumentModel for TextModel {
+        fn token_count(&self, _: Input<'_>) -> gemlet::Result<usize> {
+            Ok(1)
+        }
+
+        fn max_tokens(&self) -> usize {
+            FullTokenizer::MAX_TOKENS
+        }
+
+        fn embed(&self, inputs: &[Input<'_>]) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
+            Ok(inputs.iter().map(|input| text_vector(*input)).collect())
+        }
+    }
+
+    fn text_vector(input: Input<'_>) -> Vec<f32> {
+        let Input::Document { text, title } = input else {
+            panic!("index writes embed documents");
+        };
+        let text = format!("{}|{text}", title.unwrap_or("<none>"));
+        sha256_hex(text.as_bytes())
+            .bytes()
+            .take(4)
+            .map(f32::from)
+            .collect()
+    }
+
+    fn unembedded_row(kind: &'static str, key: &str, ordinal: usize) -> IndexedEmbedding {
+        IndexedEmbedding {
+            kind,
+            key: key.to_owned(),
+            ordinal,
+            title: format!("{key} title {ordinal}"),
+            start_line: None,
+            end_line: None,
+            symbol: None,
+            content: format!("{key} content {ordinal}"),
+            committed_at: (kind == "commit").then_some(0),
+            embedding: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn pooled_rows_keep_per_file_batches_and_receive_their_own_vectors() {
+        let mut unembedded = Unembedded::default();
+        unembedded.push(
+            (0..6)
+                .map(|ordinal| unembedded_row("chunk", "a.rs", ordinal))
+                .collect(),
+        );
+        unembedded.push(vec![unembedded_row("chunk", "b.rs", 0)]);
+        unembedded.push(Vec::new());
+        unembedded.push(
+            (0..5)
+                .map(|hash| unembedded_row("commit", &format!("commit-{hash}"), 0))
+                .collect(),
+        );
+        assert_eq!(unembedded.batches, [0..4, 4..6, 6..7, 7..11, 11..12]);
+
+        let rows = unembedded.embed(&TextModel).unwrap();
+        assert_eq!(rows.len(), 12);
+        for row in &rows {
+            let expected = match row.kind {
+                "commit" => text_vector(Input::Document {
+                    text: &format!("{} title 0", row.key),
+                    title: None,
+                }),
+                _ => text_vector(Input::Document {
+                    text: &format!("{} content {}", row.key, row.ordinal),
+                    title: Some(&format!("{} title {}", row.key, row.ordinal)),
+                }),
+            };
+            assert_eq!(row.embedding, expected, "{} {}", row.key, row.ordinal);
+        }
+    }
 
     #[test]
     fn full_index_budget_defaults_to_the_model_limit_and_refuses_more() {
