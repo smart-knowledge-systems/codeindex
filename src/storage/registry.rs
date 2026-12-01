@@ -5,8 +5,8 @@ use rusqlite::TransactionBehavior;
 use serde::Serialize;
 
 use super::{
-    POSTGRES_FORMAT_ID, SCHEMA_VERSION, SqliteState, Target, check_version, checkpoint,
-    connect_postgres, migrate_sqlite, open_existing_sqlite, open_sqlite, require_current_version,
+    POSTGRES_FORMAT_ID, SCHEMA_VERSION, SqliteState, Target, checkpoint, connect_postgres,
+    migrate_sqlite, open_existing_sqlite, open_sqlite, require_current_version,
     resolve_sqlite_search_path, sqlite_state,
 };
 
@@ -359,7 +359,21 @@ pub(crate) enum Removal {
 }
 
 fn unregistered() -> io::Error {
-    io::Error::other("repository is not registered on this machine")
+    io::Error::other("repository is not registered")
+}
+
+pub(crate) fn host_prefix(host: &str) -> &str {
+    host.get(..12).unwrap_or(host)
+}
+
+fn allow_removal(owner: &str, local: &str, other_host: bool) -> io::Result<()> {
+    if owner != local && !other_host {
+        return Err(io::Error::other(format!(
+            "repository is owned by host {}. Use --other-host to remove it",
+            host_prefix(owner)
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn remove(
@@ -367,7 +381,8 @@ pub(crate) fn remove(
     name: &str,
     host: &str,
     action: Removal,
-) -> Result<String, Box<dyn Error>> {
+    other_host: bool,
+) -> Result<(String, String), Box<dyn Error>> {
     validate_name(name)?;
     match target {
         Target::Sqlite(path) => {
@@ -379,35 +394,48 @@ pub(crate) fn remove(
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             match sqlite_state(&tx)? {
                 SqliteState::Empty => return Err(unregistered().into()),
-                SqliteState::Owned(version) => check_version("SQLite", version)?,
+                SqliteState::Owned(version) => require_current_version("SQLite", version)?,
             }
             use rusqlite::OptionalExtension;
-            let root: String = tx
+            let (root, owner): (String, String) = tx
                 .query_row(
-                    "DELETE FROM repository_registry WHERE lower(name) = lower(?1) AND host = ?2 RETURNING root",
-                    [name, host],
-                    |row| row.get(0),
+                    "SELECT root, host FROM repository_registry WHERE lower(name) = lower(?1)",
+                    [name],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?
                 .ok_or_else(unregistered)?;
+            allow_removal(&owner, host, other_host)?;
+            tx.execute("DELETE FROM repository_registry WHERE root = ?1", [&root])?;
             if matches!(action, Removal::Purge) {
                 tx.execute("DELETE FROM embedding_terms WHERE root = ?1", [&root])?;
                 tx.execute("DELETE FROM repositories WHERE root = ?1", [&root])?;
             }
             tx.commit()?;
             checkpoint(&connection)?;
-            Ok(root)
+            Ok((root, owner))
         }
         Target::Postgres(connection) => {
             let mut client = connect_postgres(connection)?;
             let mut tx = client.transaction()?;
             tx.batch_execute("SET LOCAL search_path = pg_catalog")?;
             let version = pg_version(&mut tx)?.ok_or_else(unregistered)?;
-            check_version("PostgreSQL", version)?;
-            let root: String = tx.query_opt(
-                "DELETE FROM cidx_rust.repository_registry WHERE lower(name COLLATE \"C\") = lower($1 COLLATE \"C\") AND host = $2 RETURNING root",
-                &[&name, &host],
-            )?.ok_or_else(unregistered)?.try_get(0)?;
+            require_current_version("PostgreSQL", version)?;
+            tx.batch_execute("LOCK TABLE cidx_rust.repository_registry IN ROW EXCLUSIVE MODE")?;
+            let row = tx
+                .query_opt(
+                    "SELECT root, host FROM cidx_rust.repository_registry
+                 WHERE lower(name COLLATE \"C\") = lower($1 COLLATE \"C\") FOR UPDATE",
+                    &[&name],
+                )?
+                .ok_or_else(unregistered)?;
+            let root: String = row.try_get(0)?;
+            let owner: String = row.try_get(1)?;
+            allow_removal(&owner, host, other_host)?;
+            tx.execute(
+                "DELETE FROM cidx_rust.repository_registry WHERE root = $1",
+                &[&root],
+            )?;
             if matches!(action, Removal::Purge) {
                 tx.execute(
                     "DELETE FROM cidx_rust.repositories WHERE root = $1",
@@ -415,7 +443,7 @@ pub(crate) fn remove(
                 )?;
             }
             tx.commit()?;
-            Ok(root)
+            Ok((root, owner))
         }
     }
 }
@@ -501,7 +529,7 @@ pub(super) mod tests {
             )
             .unwrap();
         }
-        let host = host().unwrap();
+        let host = String::from("test-local-host");
         let local = Repository {
             name: "registry-local".into(),
             root: root.into(),
@@ -610,7 +638,10 @@ pub(super) mod tests {
                 .indexed
         );
         assert!(named(target, &local.name).unwrap().indexed);
-        assert!(remove(target, &remote.name, &host, Removal::Purge).is_err());
+        for action in [Removal::Unregister, Removal::Purge] {
+            let error = remove(target, &remote.name, &host, action, false).unwrap_err();
+            assert!(error.to_string().contains("host foreign. Use --other-host"));
+        }
         assert!(
             shared_checks::write(
                 target,
@@ -635,11 +666,11 @@ pub(super) mod tests {
         )
         .unwrap();
         assert_eq!(preview.roots, [root]);
-        remove(target, &local.name, &host, Removal::Unregister).unwrap();
+        remove(target, &local.name, &host, Removal::Unregister, false).unwrap();
         assert!(named(target, &local.name).is_err());
         let snapshot = |root| read_state(target, root).unwrap().unwrap().snapshot;
         assert!(snapshot(root).is_some());
-        assert!(remove(target, &local.name, &host, Removal::Purge).is_err());
+        assert!(remove(target, &local.name, &host, Removal::Purge, false).is_err());
         assert!(snapshot(root).is_some());
 
         register(target, &local, true).unwrap();
@@ -681,10 +712,59 @@ pub(super) mod tests {
             .unwrap();
         assert_eq!(bytes, [0_f32, 1.0].map(f32::to_le_bytes).concat());
 
-        remove(target, &local.name, &host, Removal::Purge).unwrap();
+        remove(target, &local.name, &host, Removal::Purge, false).unwrap();
         assert!(snapshot(root).is_none());
         assert!(snapshot(foreign).is_some());
         assert!(snapshot(unregistered).is_some());
+        assert_eq!(
+            remove(target, &remote.name, &host, Removal::Unregister, true).unwrap(),
+            (remote.root.clone(), remote.host.clone())
+        );
+        assert!(named(target, &remote.name).is_err());
+        assert!(snapshot(foreign).is_some());
+        register(target, &remote, true).unwrap();
+        assert_eq!(
+            remove(target, &remote.name, &host, Removal::Purge, true).unwrap(),
+            (remote.root.clone(), remote.host.clone())
+        );
+        assert!(named(target, &remote.name).is_err());
+        assert!(snapshot(foreign).is_none());
+        register(target, &remote, true).unwrap();
+        shared_checks::write(
+            target,
+            foreign,
+            &identity,
+            ModelPolicy::RequireMatch,
+            &full_write(vec![shared_checks::commit("overwrite")]),
+        )
+        .unwrap_err();
+        remove(target, &remote.name, &host, Removal::Unregister, true).unwrap();
+        shared_checks::write(
+            target,
+            foreign,
+            &identity,
+            ModelPolicy::RequireMatch,
+            &full_write(vec![shared_checks::commit("replacement")]),
+        )
+        .unwrap();
+        register(target, &remote, true).unwrap();
+        for dry_run in [true, false] {
+            let report = storage::prune(
+                target,
+                PruneScope {
+                    root: Some(foreign),
+                    host: &|| Ok(host.clone()),
+                    include_unregistered: false,
+                    include_other_hosts: true,
+                },
+                dry_run,
+                |_| RootPresence::Missing,
+            )
+            .unwrap();
+            assert_eq!(report.roots, [foreign]);
+            assert_eq!(named(target, &remote.name).is_ok(), dry_run);
+            assert_eq!(snapshot(foreign).is_some(), dry_run);
+        }
         if let Target::Sqlite(path) = target {
             let db = rusqlite::Connection::open(path).unwrap();
             let count: i64 = db

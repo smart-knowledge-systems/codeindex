@@ -2258,6 +2258,13 @@ pub(crate) mod shared_checks {
                 .unwrap_err()
                 .is::<UpgradeRequired>()
         );
+        for action in [registry::Removal::Unregister, registry::Removal::Purge] {
+            assert!(
+                registry::remove(target, "fixture", "fixture-host", action, false)
+                    .unwrap_err()
+                    .is::<UpgradeRequired>()
+            );
+        }
         upgrade();
         let state = stored();
         assert_eq!(state.schema_version, 7);

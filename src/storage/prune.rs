@@ -215,6 +215,12 @@ fn prune_sqlite(
         "DELETE FROM repositories WHERE root IN (SELECT root FROM temp.dead_roots)",
         [],
     )?;
+    if scope.include_other_hosts {
+        transaction.execute(
+            "DELETE FROM repository_registry WHERE root IN (SELECT root FROM temp.dead_roots)",
+            [],
+        )?;
+    }
     let keyword_rows = transaction.execute(
         "DELETE FROM embedding_terms WHERE rowid IN (
              SELECT t.rowid FROM embedding_terms t
@@ -273,7 +279,12 @@ fn prune_postgres(
     }
     require_current_version("PostgreSQL", metadata.try_get(1)?)?;
     let all = scope.root.is_none();
-    transaction.batch_execute("LOCK TABLE cidx_rust.repository_registry IN SHARE MODE")?;
+    let registry_lock = if scope.include_other_hosts {
+        "LOCK TABLE cidx_rust.repository_registry IN SHARE ROW EXCLUSIVE MODE"
+    } else {
+        "LOCK TABLE cidx_rust.repository_registry IN SHARE MODE"
+    };
+    transaction.batch_execute(registry_lock)?;
     let candidates = transaction
         .query(
             "SELECT candidates.root, rr.host FROM (
@@ -290,6 +301,14 @@ fn prune_postgres(
         .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
         .collect::<Result<_, postgres::Error>>()?;
     let (scoped, skipped_unregistered) = select_roots(scope, candidates)?;
+    if scope.include_other_hosts {
+        // Index writes lock the registration before the snapshot.
+        transaction.query(
+            "SELECT root FROM cidx_rust.repository_registry WHERE root = ANY($1)
+             ORDER BY root COLLATE \"C\" FOR UPDATE",
+            &[&scoped],
+        )?;
+    }
     let roots: Vec<String> = transaction
         .query(
             "SELECT root FROM cidx_rust.repositories WHERE root = ANY($1)
@@ -330,6 +349,12 @@ fn prune_postgres(
         "DELETE FROM cidx_rust.repositories WHERE root = ANY($1)",
         &[&dead],
     )?;
+    if scope.include_other_hosts {
+        transaction.execute(
+            "DELETE FROM cidx_rust.repository_registry WHERE root = ANY($1)",
+            &[&dead],
+        )?;
+    }
     if dry_run {
         transaction.rollback()?;
     } else {

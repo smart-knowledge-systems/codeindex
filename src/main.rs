@@ -576,6 +576,9 @@ enum RepoCommand {
     },
     Remove {
         name: String,
+        /// Permit removal of a registration owned by another host.
+        #[arg(long)]
+        other_host: bool,
     },
     List,
     Status {
@@ -585,6 +588,9 @@ enum RepoCommand {
         name: String,
         #[arg(long)]
         force: bool,
+        /// Permit deletion of a registration and snapshot owned by another host.
+        #[arg(long)]
+        other_host: bool,
     },
 }
 
@@ -707,16 +713,30 @@ fn run_repo(target: storage::Target<'_>, command: RepoCommand) -> Result<(), Box
         RepoCommand::Purge { force: false, .. } => {
             Err(io::Error::other("repo purge requires --force").into())
         }
-        RepoCommand::Remove { name } => {
-            let root = registry::remove(target, &name, &registry::host()?, Removal::Unregister)?;
-            write_report(&serde_json::json!({ "name": name, "root": root }))
+        RepoCommand::Remove { name, other_host } => {
+            report_repo_removal(target, &name, Removal::Unregister, other_host)
         }
-        RepoCommand::Purge { name, force: true } => {
-            let action = Removal::Purge;
-            let root = registry::remove(target, &name, &registry::host()?, action)?;
-            write_report(&serde_json::json!({ "name": name, "root": root }))
-        }
+        RepoCommand::Purge {
+            name,
+            force: true,
+            other_host,
+        } => report_repo_removal(target, &name, Removal::Purge, other_host),
     }
+}
+
+fn report_repo_removal(
+    target: storage::Target<'_>,
+    name: &str,
+    action: storage::registry::Removal,
+    other_host: bool,
+) -> Result<(), Box<dyn Error>> {
+    use storage::registry;
+    let (root, host) = registry::remove(target, name, &registry::host()?, action, other_host)?;
+    write_report(&serde_json::json!({
+        "name": name,
+        "root": root,
+        "host_prefix": registry::host_prefix(&host),
+    }))
 }
 
 #[cfg(feature = "inference")]
