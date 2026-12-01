@@ -400,18 +400,20 @@ mod tests {
     }
 
     #[test]
-    fn parallel_batches_return_the_sequential_vectors_in_input_order() {
+    fn independent_inputs_get_the_same_vectors_in_input_order_at_any_worker_count() {
+        let cores = thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
         for sizes in [&[1][..], &[4, 1, 3, 4, 2, 4, 4, 1, 3][..], &[2; 17][..]] {
             let batches = batches(sizes);
-            let sequential: Vec<_> = batches
+            let one_at_a_time: Vec<_> = batches
                 .iter()
-                .map(|texts| embed_texts(texts).unwrap())
+                .flatten()
+                .flat_map(|text| embed_texts(std::slice::from_ref(text)).unwrap())
                 .collect();
-            for workers in [1, 2, 3, 8, 64] {
+            for workers in [1, 2, 3, 8, 64, cores] {
                 let parallel = in_parallel(&batches, workers, |texts| embed_texts(texts));
                 assert_eq!(
-                    parallel,
-                    Ok(sequential.clone()),
+                    parallel.map(|vectors| vectors.concat()),
+                    Ok(one_at_a_time.clone()),
                     "sizes {sizes:?}, {workers} workers"
                 );
             }
@@ -473,5 +475,22 @@ mod tests {
                 Err("input 3".to_owned())
             );
         }
+    }
+
+    #[test]
+    fn no_batch_starts_after_a_failure() {
+        let batches = batches(&[1; 12]);
+        let started = AtomicUsize::new(0);
+        let failing = |texts: &Vec<String>| {
+            started.fetch_add(1, Ordering::Relaxed);
+            match texts[0].as_str() {
+                "input 3" => Err(texts[0].clone()),
+                _ => embed_texts(texts),
+            }
+        };
+        // Concurrent workers may finish batches they claimed before the failure, so only one
+        // worker gives an exact count.
+        assert_eq!(in_parallel(&batches, 1, failing), Err("input 3".to_owned()));
+        assert_eq!(started.into_inner(), 3);
     }
 }

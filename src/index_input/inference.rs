@@ -822,6 +822,134 @@ mod tests {
         }
     }
 
+    /// Counts tokens like [`TextModel`] and fails its one embedding pass.
+    enum Broken {
+        Fails,
+        DropsAVector,
+    }
+
+    impl DocumentModel for Broken {
+        fn token_count(&self, input: Input<'_>) -> gemlet::Result<usize> {
+            TextModel.token_count(input)
+        }
+
+        fn max_tokens(&self) -> usize {
+            TextModel.max_tokens()
+        }
+
+        fn embed(&self, _: &[Input<'_>]) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
+            unreachable!("index writes embed through embed_batches")
+        }
+
+        fn embed_batches(
+            &self,
+            batches: &[Vec<Input<'_>>],
+        ) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
+            match self {
+                Self::Fails => Err("fixture embedding failure".into()),
+                Self::DropsAVector => {
+                    let mut vectors = TextModel.embed_batches(batches)?;
+                    vectors.pop();
+                    Ok(vectors)
+                }
+            }
+        }
+    }
+
+    const COUNT_MISMATCH: &str = "the model returned a different number of vectors than rows";
+
+    #[test]
+    fn pooled_rows_refuse_a_vector_count_that_differs_from_the_rows() {
+        let mut unembedded = Unembedded::default();
+        unembedded.push(
+            (0..5)
+                .map(|ordinal| unembedded_row("chunk", "a.rs", ordinal))
+                .collect(),
+        );
+        let Err(error) = unembedded.embed(&Broken::DropsAVector) else {
+            panic!("a missing vector must fail the pass");
+        };
+        assert_eq!(error.to_string(), COUNT_MISMATCH);
+    }
+
+    fn embedding_rows(db: &Path) -> i64 {
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .query_row("SELECT count(*) FROM embeddings", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_failed_embedding_pass_writes_no_snapshot_or_rows() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repository = scratch.path().join("repo");
+        std::fs::create_dir(&repository).unwrap();
+        git(&repository, &["init", "-q"]);
+        std::fs::write(repository.join("a.rs"), "fn a() {}\n").unwrap();
+        git(&repository, &["add", "."]);
+        git(&repository, &["commit", "-qm", "initial"]);
+        let db = scratch.path().join("index.db");
+        let location = Location::open(&repository, Some(&db), false).unwrap();
+        let identity = shared_checks::identity("one");
+        let Err(error) = persist_with(
+            &location,
+            &Broken::Fails,
+            &identity,
+            64,
+            ModelPolicy::RequireMatch,
+            None,
+            1_000,
+        ) else {
+            panic!("a failed embedding pass must not index");
+        };
+        assert_eq!(error.to_string(), "fixture embedding failure");
+        let state = storage::read_state(location.target(), &location.key).unwrap();
+        assert!(state.and_then(|state| state.snapshot).is_none());
+        assert!(
+            !db.exists(),
+            "a failed first index must not create the database"
+        );
+
+        let Indexed {
+            scratch,
+            repository,
+            location,
+            identity,
+            ..
+        } = indexed();
+        let db = scratch.path().join("index.db");
+        let before = storage::read_state(location.target(), &location.key)
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .unwrap();
+        let rows = embedding_rows(&db);
+        std::fs::write(repository.join("a.rs"), "fn changed() {}\n").unwrap();
+        git(&repository, &["commit", "-qam", "change"]);
+        let request = UpdateRequest {
+            commit: Some("HEAD".into()),
+            ..UpdateRequest::default()
+        };
+        for (model, message) in [
+            (Broken::Fails, "fixture embedding failure"),
+            (Broken::DropsAVector, COUNT_MISMATCH),
+        ] {
+            let Err(error) = update(&location, &model, &identity, &request, 2_000) else {
+                panic!("a failed embedding pass must not update");
+            };
+            assert_eq!(error.to_string(), message);
+            let after = storage::read_state(location.target(), &location.key)
+                .unwrap()
+                .unwrap()
+                .snapshot
+                .unwrap();
+            assert_eq!(after.generation, before.generation);
+            assert_eq!(after.files["a.rs"].sha256, before.files["a.rs"].sha256);
+            assert_eq!(after.commits, before.commits);
+            assert_eq!(embedding_rows(&db), rows);
+        }
+    }
+
     #[test]
     fn only_an_update_naming_a_commit_embeds_as_the_post_commit_hook() {
         use crate::model_settings::WriteLoad;
