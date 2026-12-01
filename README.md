@@ -94,11 +94,12 @@ cargo run -- init --postgres
 ```sh
 cidx setup [DIR] [--yes] [--dry-run] [--install-hook] [--db PATH | --postgres] [--model-dir PATH]
 cidx config [DIR] [--json] [--db PATH | --postgres] [--model-dir PATH]
+cidx --llm
 ```
 
 `setup` prints its plan, checks the environment with `doctor`, initializes the index database, fetches the default model if no local model is found, and builds a full index. Pass `--install-hook` to add the post-commit update hook after indexing. Use `--dry-run` to preview the plan or `--yes` to approve it in a script. Otherwise setup prompts on a terminal. Setup requires `mlx` or `inference`. PostgreSQL setup uses the existing local database and pgvector installation configured in `CIDX_DATABASE_URL`.
 
-`config` reports where the database and model settings come from and reads the schema version if an index exists. For PostgreSQL it reports whether `CIDX_DATABASE_URL` is set. Use `--json` for scripts.
+`config` reports where the database and model settings come from and reads the schema version if an index exists. For PostgreSQL it reports whether `CIDX_DATABASE_URL` is set. Use `--json` for scripts. `cidx --llm` prints the embedded CLI and MCP guide.
 
 ## Search
 

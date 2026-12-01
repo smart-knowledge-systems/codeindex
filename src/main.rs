@@ -38,10 +38,18 @@ use gemlet::FullTokenizer;
 use serde::Serialize;
 
 #[derive(Parser)]
-#[command(version, about = "Search tooling for codebases")]
+#[command(
+    version,
+    about = "Search tooling for codebases",
+    arg_required_else_help = true,
+    args_conflicts_with_subcommands = true
+)]
 struct Cli {
+    /// Print the agent usage guide.
+    #[arg(long)]
+    llm: bool,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -653,7 +661,11 @@ struct ChunkOutput<'a> {
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
-    match Cli::parse().command {
+    let cli = Cli::parse();
+    if cli.llm {
+        return write_text(local_commands::AGENT_GUIDE);
+    }
+    match cli.command.expect("clap requires a command or --llm") {
         Command::Chunks { path, tokenizer } => {
             if source::SourceKind::for_path(&path).is_none() {
                 return Err(io::Error::other(

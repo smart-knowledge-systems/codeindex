@@ -187,6 +187,13 @@ fn config_keeps_credentials_out_of_json_and_text() {
 }
 
 #[test]
+fn llm_prints_the_embedded_agent_guide() {
+    let scratch = TempDir::new().unwrap();
+    let output = cidx(scratch.path(), &["--llm"]).output().unwrap();
+    assert_eq!(stdout(&output), include_str!("../llm.txt"));
+}
+
+#[test]
 fn setup_previews_and_requires_noninteractive_approval() {
     let scratch = TempDir::new().unwrap();
     let root = scratch.path();

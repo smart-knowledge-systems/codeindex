@@ -1,0 +1,23 @@
+# cidx agent guide
+
+cidx searches source, documentation and recent Git commit subjects in a local index. Use it to find where a behavior is implemented, then read the cited lines in the working tree. Check freshness before relying on a stored snippet or graph edge.
+
+## CLI
+
+- `cidx search "authentication middleware" .` ranks by embeddings, keywords and exact declarations. JSON is the default. Use `--top-n` to bound results, `--lang` and `--dir` to filter, and `--include-snippet`, `--include-summary` or `--explain` when you need more context.
+- `cidx search --changed-since 7d` lists files whose current content was indexed in that period. Adding a query ranks only those files.
+- `cidx status . --json` compares the stored snapshot with the working tree. `cidx check .` applies health policies. `cidx health .` reads stored counts and timestamps. `cidx doctor .` checks the environment. `cidx config . --json` shows effective settings and their sources.
+- `cidx callers SYMBOL` and `cidx implementors NAME` find references to declarations. `cidx dependents FILE` and `cidx dependencies FILE` list incoming and outgoing edges. `cidx trace FILE` follows imports. `cidx impact SUBJECT` follows incoming edges up to a depth limit. These commands select the indexed directory with `--path`. Treat name-only matches as leads to verify.
+- `cidx intent` prints AGENTS.md sections derived from stored directory summaries. `cidx drift` compares an AGENTS.md with those summaries. Both accept `--path`.
+- `cidx setup . --dry-run` previews initial indexing and optional hook installation. Use `cidx setup . --yes` to perform setup without prompting. `cidx index .` builds a full snapshot. `cidx update .` refreshes changed files. Use `cidx install-hook .` and `cidx uninstall-hook .` to manage the cidx post-commit hook.
+
+Search, indexing and the MCP server require a build with `mlx` or `inference`. Use the same directory, database and model for writing and reading the index. SQLite defaults to `.cidx-rust.db` under the indexed directory. Pass `--db PATH` for a custom SQLite index or `--postgres` with a local socket configured in `CIDX_DATABASE_URL`. Use `--model-dir PATH` to select a model directory explicitly.
+
+## MCP
+
+Run `cidx mcp-config .` for an agent settings snippet. It launches `cidx mcp .` (alias `cidx serve .`) over stdio for the selected directory. Include the database and model flags that the index uses. For PostgreSQL, supply `CIDX_DATABASE_URL` in the agent's environment and replace the snippet's placeholder if the client expects an explicit value.
+
+- `search`, `batchSearch` and `searchChanged` retrieve results from the configured index. Use `limit`, `lang`, `dir`, `include_snippet`, `include_summary` and `explain` to focus searches.
+- `getImporters`, `getDependencies`, `traceImportChain`, `findCallers`, `findImplementors` and `impact` navigate indexed edges.
+- `status`, `check` and `health` inspect the index. `intent` renders Markdown and `drift` compares an indexed Markdown file with stored summaries.
+- `reindexFiles` updates named files in the configured index.

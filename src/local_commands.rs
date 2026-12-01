@@ -9,6 +9,8 @@ use serde_json::json;
 
 use crate::{StoreArgs, health, location, models, storage, walker, write_report, write_text};
 
+pub(crate) const AGENT_GUIDE: &str = include_str!("../llm.txt");
+
 #[derive(Args)]
 struct LocalArgs {
     /// Repository directory that the index covers.
@@ -335,5 +337,33 @@ fn confirm() -> io::Result<()> {
     match answer.trim().to_ascii_lowercase().as_str() {
         "y" | "yes" => Ok(()),
         _ => Err(io::Error::other("setup cancelled")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    #[test]
+    fn agent_guide_names_valid_commands() {
+        let cli = crate::Cli::command();
+        let mut count = 0;
+        for example in AGENT_GUIDE.split('`').skip(1).step_by(2) {
+            let Some(invocation) = example.strip_prefix("cidx ") else {
+                continue;
+            };
+            let name = invocation.split_whitespace().next().unwrap();
+            if !cfg!(feature = "inference") && matches!(name, "search" | "mcp" | "serve") {
+                continue;
+            }
+            assert!(
+                cli.find_subcommand(name).is_some(),
+                "unknown command {name}"
+            );
+            count += 1;
+        }
+        assert!(count > 0, "the guide must include CLI examples");
     }
 }
