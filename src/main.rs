@@ -914,16 +914,24 @@ impl SearchFlags {
 
 #[cfg(feature = "inference")]
 impl retrieval::SearchScope {
-    /// A scope that lists changed files, which needs no model, so the model flags and variables
-    /// go unread.
-    fn without_model(args: SearchArgs) -> Self {
-        Self {
+    /// A scope that lists changed files, which needs no model, so the model variables go unread
+    /// and the model flags are refused.
+    fn without_model(args: SearchArgs) -> io::Result<Self> {
+        if let Some(flag) = args.models.first_given() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "the argument '{flag}' cannot be used with '--changed-since' without a query, which loads no model"
+                ),
+            ));
+        }
+        Ok(Self {
             models: ModelSettings::unused(),
             path: args.path,
             db: args.db,
             postgres: args.postgres,
             model_dir: args.model_dir,
-        }
+        })
     }
 }
 
@@ -1481,7 +1489,7 @@ fn run_search(
     let scope = if query.is_some() {
         retrieval::SearchScope::try_from(scope)?
     } else {
-        retrieval::SearchScope::without_model(scope)
+        retrieval::SearchScope::without_model(scope)?
     }
     .resolve()?;
     let roots = scope.roots(&options)?;

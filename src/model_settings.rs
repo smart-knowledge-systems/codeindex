@@ -184,6 +184,20 @@ pub(crate) struct ModelFlags {
     pub(crate) query_model: Option<ModelRef>,
 }
 
+impl ModelFlags {
+    /// The first model flag given, for an operation that loads no model and refuses them.
+    #[cfg(feature = "inference")]
+    pub(crate) fn first_given(&self) -> Option<&'static str> {
+        [
+            (self.model_level.is_some(), LEVEL_FLAG),
+            (self.index_model.is_some(), INDEX_FLAG),
+            (self.query_model.is_some(), QUERY_FLAG),
+        ]
+        .into_iter()
+        .find_map(|(given, flag)| given.then_some(flag))
+    }
+}
+
 /// The resolved index and query models.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct ModelSettings {

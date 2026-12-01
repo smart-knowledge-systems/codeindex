@@ -521,6 +521,20 @@ fn cli_and_mcp_resolve_the_same_query_model_from_flags_and_environment() {
         .unwrap();
     let diagnostic = String::from_utf8_lossy(&listing.stderr);
     assert!(!diagnostic.contains("CIDX_INDEX_MODEL"), "{diagnostic}");
+    for command in ["search", "search-changed"] {
+        let flagged = cidx_with_models(&data, &[])
+            .args([command, "--changed-since", "7d", "--query-model", "other/1"])
+            .arg("--path")
+            .arg(&repository)
+            .output()
+            .unwrap();
+        assert!(!flagged.status.success(), "{command}");
+        let diagnostic = String::from_utf8_lossy(&flagged.stderr);
+        assert!(
+            diagnostic.contains("'--query-model' cannot be used with '--changed-since'"),
+            "{command}: {diagnostic}"
+        );
+    }
 
     for command in ["search", "mcp"] {
         let invalid = cidx_with_models(&data, &[])
