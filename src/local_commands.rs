@@ -279,7 +279,7 @@ pub(crate) struct Setup {
     #[arg(long)]
     install_hook: bool,
     /// Token budget per chunk. Reuse the recorded budget, or default to the index model's limit
-    /// for a new index.
+    /// for a new index or a rebuild with --replace-model.
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=FullTokenizer::MAX_TOKENS as i64))]
     max_tokens: Option<u16>,
     /// Rebuild a snapshot that a different model wrote, replacing its stored model identity.
@@ -313,14 +313,41 @@ enum IndexStep {
 struct SetupPlan {
     /// Configured models that setup fetches before indexing.
     fetch: Vec<ModelRef>,
-    /// The recorded or requested chunk budget. `None` uses the index model's limit.
-    max_tokens: Option<usize>,
-    /// The budget the plan shows, from the installed manifest when the model is not loaded.
-    planned_tokens: usize,
+    /// The chunk budget the snapshot recorded.
+    stored_tokens: Option<usize>,
+    budget: PlannedBudget,
     snapshot: Option<PlannedSnapshot>,
     /// `None` when the model that decides the step is fetched during setup.
     step: Option<IndexStep>,
     model: Option<(Embedder, storage::IndexIdentity)>,
+}
+
+/// The chunk budget the plan shows.
+#[cfg(feature = "inference")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PlannedBudget {
+    Tokens(usize),
+    /// The budget depends on a model that setup fetches first.
+    AfterFetch,
+}
+
+/// The chunk budget a step writes with. Updating or rebuilding a snapshot under its own model
+/// keeps the recorded budget, which a request may only repeat. A new snapshot, or one rebuilt
+/// with a replacement model, takes the requested budget or else the index model's limit.
+#[cfg(feature = "inference")]
+fn chunk_budget(
+    step: IndexStep,
+    stored: Option<usize>,
+    requested: Option<usize>,
+    limit: usize,
+) -> io::Result<usize> {
+    match (step, stored) {
+        (
+            IndexStep::Update | IndexStep::Rebuild(storage::ModelPolicy::RequireMatch),
+            Some(stored),
+        ) => index_input::require_token_budget(stored, requested),
+        _ => index_input::index_budget(requested, limit),
+    }
 }
 
 /// Chooses how to bring an existing snapshot up to date with the selected model. A model change
@@ -387,19 +414,10 @@ impl Setup {
             Some(_) => None,
             None => models::CachedModel::open(index)?,
         };
-        let limit = match &installed_index {
-            Some(cached) => crate::model::token_limit(&cached.metadata()?),
-            None => FullTokenizer::MAX_TOKENS,
-        };
-        let requested = self.max_tokens.map(usize::from);
-        let max_tokens = match coverage.and_then(|coverage| coverage.max_tokens) {
-            Some(stored) => Some(index_input::require_token_budget(
-                usize::try_from(stored)?,
-                requested,
-            )?),
-            None => requested,
-        };
-        let planned_tokens = max_tokens.unwrap_or(limit);
+        let stored_tokens = coverage
+            .and_then(|coverage| coverage.max_tokens)
+            .map(usize::try_from)
+            .transpose()?;
         let snapshot = snapshot.map(|snapshot| PlannedSnapshot {
             updatable: snapshot.lexical
                 && snapshot.vectors
@@ -449,10 +467,28 @@ impl Setup {
             }
             (Some(_), None) => None,
         };
+        let limit = match (&model, &installed_index) {
+            _ if fetch_index => None,
+            (Some((model, _)), _) => Some(model.max_tokens()),
+            (None, Some(cached)) => Some(crate::model::token_limit(&cached.metadata()?)),
+            (None, None) => Some(crate::model::token_limit(&models::ModelMetadata::default())),
+        };
+        let requested = self.max_tokens.map(usize::from);
+        // Without a known step and limit, only a snapshot that setup may not replace keeps a
+        // budget it can name before the fetch.
+        let budget = match (step, limit, stored_tokens) {
+            (Some(step), Some(limit), _) => {
+                PlannedBudget::Tokens(chunk_budget(step, stored_tokens, requested, limit)?)
+            }
+            (None, _, Some(stored)) if !self.replace_model => {
+                PlannedBudget::Tokens(index_input::require_token_budget(stored, requested)?)
+            }
+            _ => requested.map_or(PlannedBudget::AfterFetch, PlannedBudget::Tokens),
+        };
         Ok(SetupPlan {
             fetch,
-            max_tokens,
-            planned_tokens,
+            stored_tokens,
+            budget,
             snapshot,
             step,
             model,
@@ -504,11 +540,11 @@ impl Setup {
                 "update if the fetched model wrote the snapshot, otherwise stop before indexing. Pass --replace-model to rebuild it instead"
             }
         };
-        let _ = writeln!(
-            text,
-            "  {action} ({} tokens per chunk)",
-            plan.planned_tokens
-        );
+        let budget = match plan.budget {
+            PlannedBudget::Tokens(tokens) => format!("{tokens} tokens per chunk"),
+            PlannedBudget::AfterFetch => "chunk budget decided after the fetch".to_owned(),
+        };
+        let _ = writeln!(text, "  {action} ({budget})");
         if self.install_hook {
             text.push_str("  install-hook\n");
         }
@@ -538,7 +574,12 @@ impl Setup {
             .snapshot
             .as_ref()
             .map_or(0, |snapshot| snapshot.generation);
-        let max_tokens = index_input::index_budget(plan.max_tokens, model.max_tokens())?;
+        let max_tokens = chunk_budget(
+            step,
+            plan.stored_tokens,
+            self.max_tokens.map(usize::from),
+            model.max_tokens(),
+        )?;
         self.index_and_install_hook(location, step, generation, max_tokens, &model, &identity)
     }
 
@@ -680,6 +721,39 @@ mod tests {
             generation: 3,
             updatable,
         }
+    }
+
+    #[cfg(feature = "inference")]
+    #[test]
+    fn setup_budget_follows_a_replacement_model_and_keeps_the_recorded_one_otherwise() {
+        use IndexStep::{Build, Rebuild, Update};
+        use storage::ModelPolicy::{Replace, RequireMatch};
+
+        let full_to_light = Rebuild(Replace);
+        assert_eq!(
+            chunk_budget(full_to_light, Some(2048), None, 512).unwrap(),
+            512
+        );
+        assert_eq!(
+            chunk_budget(full_to_light, Some(2048), Some(256), 512).unwrap(),
+            256
+        );
+        let refusal = chunk_budget(full_to_light, Some(2048), Some(1024), 512).unwrap_err();
+        assert!(refusal.to_string().contains("limit of 512"), "{refusal}");
+        assert_eq!(
+            chunk_budget(Rebuild(Replace), Some(512), None, 2048).unwrap(),
+            2048
+        );
+        assert_eq!(chunk_budget(Build, None, None, 512).unwrap(), 512);
+        for step in [Update, Rebuild(RequireMatch)] {
+            assert_eq!(chunk_budget(step, Some(512), None, 2048).unwrap(), 512);
+            let refusal = chunk_budget(step, Some(512), Some(256), 2048).unwrap_err();
+            assert!(refusal.to_string().contains("differs"), "{refusal}");
+        }
+        assert_eq!(
+            chunk_budget(Rebuild(RequireMatch), None, None, 512).unwrap(),
+            512
+        );
     }
 
     #[cfg(feature = "inference")]
