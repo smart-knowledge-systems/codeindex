@@ -690,31 +690,25 @@ impl Models {
     fn compare(
         &mut self,
         scope: &ResolvedScope,
-        stored: &crate::storage::StoredIdentity,
-        split: bool,
-    ) -> Result<health::ModelCheck, health::ModelCheck> {
-        self.index(scope).map_err(health::ModelCheck::Unavailable)?;
-        if split {
-            self.session(scope)
-                .map_err(health::ModelCheck::Unavailable)?;
+        stored: &storage::StoredIdentity,
+    ) -> health::ModelCheck {
+        let split = scope.models().is_split();
+        if let Err(error) = self.index(scope) {
+            return health::ModelCheck::Unavailable(error);
         }
-        let index = match &self.index {
-            Some((_, identity)) => identity,
-            None => self
-                .query
-                .as_ref()
-                .expect("index model was loaded")
-                .identity(),
+        if split && let Err(error) = self.session(scope) {
+            return health::ModelCheck::Unavailable(error);
+        }
+        let query = self.query.as_ref().map(SearchSession::identity);
+        let index = self.index.as_ref().map(|(_, identity)| identity);
+        let (index, query) = match (index, query) {
+            (Some(index), query) => (index, query),
+            (None, Some(shared)) => (shared, None),
+            (None, None) => unreachable!("the index model was loaded"),
         };
-        let query = split.then(|| {
-            self.query
-                .as_ref()
-                .expect("query model was loaded")
-                .identity()
-        });
-        Ok(health::ModelCheck::compare(stored, index, query, |error| {
+        health::ModelCheck::compare(stored, index, query, |error| {
             search_diagnostic(error, "the loaded model differs from the index")
-        }))
+        })
     }
 
     /// The model that writes the index, shared with queries unless the settings split them.
@@ -789,12 +783,7 @@ fn run(
         Work::Check(options) => health::status(location).and_then(|status| {
             let model = match &status.model {
                 None => health::ModelCheck::Skipped("no stored model to compare"),
-                Some(stored) => {
-                    let split = scope.models().is_split();
-                    match active.compare(scope, stored, split) {
-                        Ok(check) | Err(check) => check,
-                    }
-                }
+                Some(stored) => active.compare(scope, stored),
             };
             json(health::evaluate(
                 &status,
