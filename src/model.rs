@@ -2,7 +2,6 @@ use std::{
     any::Any,
     error::Error,
     io,
-    num::NonZeroUsize,
     panic::{self, AssertUnwindSafe},
     path::Path,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -12,7 +11,7 @@ use std::{
 use gemlet::{BatchOptions, Embeddings, FullBackend, FullEmbedder, FullOptions, Input};
 
 use crate::{
-    model_settings::{ModelRef, ModelSettings},
+    model_settings::{ModelRef, ModelSettings, WriteLoad, embed_threads},
     models::{CachedModel, ModelBackend, ModelMetadata, NotInstalled},
     storage::{IndexIdentity, QueryPairing},
 };
@@ -28,6 +27,7 @@ const OPTIONS: BatchOptions = BatchOptions {
 pub(crate) struct Embedder {
     engine: Engine,
     max_tokens: usize,
+    load: WriteLoad,
 }
 
 enum Engine {
@@ -77,15 +77,21 @@ impl Embedder {
         Ok(vectors(inputs.len(), result)?)
     }
 
+    /// The model for a write of this kind, which sets its default embedding threads.
+    pub(crate) fn with_load(self, load: WriteLoad) -> Self {
+        Self { load, ..self }
+    }
+
     /// Embeds each batch as one model call and returns every input's vector in input order. QQI
-    /// embeds each input on its own, so its batches run on every core without changing a vector;
-    /// the other engines run them one after another.
+    /// embeds each input on its own, so its batches run on [`embed_threads`] threads without
+    /// changing a vector; the other engines run them one after another.
     pub(crate) fn embed_batches(
         &self,
         batches: &[Vec<Input<'_>>],
     ) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
+        let threads = embed_threads(self.load)?.value.get();
         let embedded = match &self.engine {
-            Engine::Qqi(model) => in_parallel(batches, worker_count(), |inputs| {
+            Engine::Qqi(model) => in_parallel(batches, threads, |inputs| {
                 Ok::<_, Box<dyn Error + Send + Sync>>(vectors(
                     inputs.len(),
                     model.embed(inputs, OPTIONS)?,
@@ -108,10 +114,6 @@ fn vectors(inputs: usize, result: Embeddings) -> io::Result<Vec<Vec<f32>>> {
         ));
     }
     Ok(result.embeddings)
-}
-
-fn worker_count() -> usize {
-    thread::available_parallelism().map_or(1, NonZeroUsize::get)
 }
 
 /// Runs `run` on every item across up to `workers` threads, each taking the next unclaimed item,
@@ -239,6 +241,7 @@ fn loaded(
     let embedder = Embedder {
         engine,
         max_tokens: token_limit(&metadata),
+        load: WriteLoad::Foreground,
     };
     (embedder, identity, metadata)
 }

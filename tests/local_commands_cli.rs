@@ -343,10 +343,15 @@ fn config_reports_sources_and_reads_schema_without_creating_an_index() {
         ],
     )
     .env("CIDX_MODEL_BASE_URL", "https://models.example.invalid")
+    .env("CIDX_EMBED_THREADS", "3")
     .output()
     .unwrap();
     let report = json(&output);
     assert_eq!(report["schema_version"], schema);
+    assert_eq!(
+        report["embed_threads"],
+        serde_json::json!({"value": 3, "source": "CIDX_EMBED_THREADS", "post_commit": 3})
+    );
     assert_eq!(report["database_backend"]["source"], "--db");
     assert_eq!(
         report["default_sqlite_path"]["value"],
@@ -379,6 +384,27 @@ fn config_reports_sources_and_reads_schema_without_creating_an_index() {
         "https://models.example.invalid"
     );
     assert_eq!(fs::read(&db).unwrap(), before);
+
+    let output = cidx(&root, &["config", "--json"])
+        .env_remove("CIDX_EMBED_THREADS")
+        .output()
+        .unwrap();
+    let threads = &json(&output)["embed_threads"];
+    let every = threads["value"].as_u64().unwrap();
+    assert_eq!(threads["source"], "default");
+    assert_eq!(threads["post_commit"], (every / 2).max(1));
+    let output = cidx(&root, &["config", "--json"])
+        .env("CIDX_EMBED_THREADS", "0")
+        .output()
+        .unwrap();
+    assert_eq!(
+        json(&output)["embed_threads"],
+        serde_json::json!({
+            "value": null,
+            "source": "CIDX_EMBED_THREADS",
+            "error": "CIDX_EMBED_THREADS: expected a whole number of threads from 1, got \"0\"",
+        })
+    );
 
     fs::write(root.join("notes.db"), "not a database").unwrap();
     let output = cidx(&root, &["config", "--json", "--db", "notes.db"])

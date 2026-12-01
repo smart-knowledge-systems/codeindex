@@ -18,6 +18,18 @@ pub(crate) struct UpdateRequest {
     pub(crate) max_tokens: Option<usize>,
 }
 
+#[cfg(feature = "inference")]
+impl UpdateRequest {
+    /// The post-commit hook is the caller that names a commit, so such an update embeds as a
+    /// background write.
+    pub(crate) fn load(&self) -> crate::model_settings::WriteLoad {
+        match self.commit {
+            Some(_) => crate::model_settings::WriteLoad::PostCommit,
+            None => crate::model_settings::WriteLoad::Foreground,
+        }
+    }
+}
+
 use std::{error::Error, io, path::Path};
 
 use gemlet::FullTokenizer;

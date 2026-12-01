@@ -823,6 +823,17 @@ mod tests {
     }
 
     #[test]
+    fn only_an_update_naming_a_commit_embeds_as_the_post_commit_hook() {
+        use crate::model_settings::WriteLoad;
+        assert_eq!(named(&["a.rs"]).load(), WriteLoad::Foreground);
+        let hook = UpdateRequest {
+            commit: Some("HEAD".into()),
+            ..UpdateRequest::default()
+        };
+        assert_eq!(hook.load(), WriteLoad::PostCommit);
+    }
+
+    #[test]
     fn full_index_budget_defaults_to_the_model_limit_and_refuses_more() {
         assert_eq!(index_budget(None, 512).unwrap(), 512);
         assert_eq!(index_budget(Some(256), 512).unwrap(), 256);

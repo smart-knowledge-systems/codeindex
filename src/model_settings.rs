@@ -1,6 +1,6 @@
 //! Which installed model packages write the index and embed queries.
 
-use std::{env, fmt, io, path::Path, str::FromStr};
+use std::{env, fmt, io, num::NonZeroUsize, path::Path, str::FromStr};
 
 use clap::Args;
 use serde::{Serialize, Serializer};
@@ -13,6 +13,7 @@ const QUERY_FLAG: &str = "--query-model";
 const LEVEL_ENV: &str = "CIDX_MODEL_LEVEL";
 const INDEX_ENV: &str = "CIDX_INDEX_MODEL";
 const QUERY_ENV: &str = "CIDX_QUERY_MODEL";
+pub(crate) const THREADS_ENV: &str = "CIDX_EMBED_THREADS";
 const MODEL_DIR_FLAG: &str = "--model-dir";
 
 /// The light model the hybrid and light presets select.
@@ -410,6 +411,59 @@ impl ConfiguredModel {
     }
 }
 
+/// The kind of index write, which sets how many threads it embeds on by default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WriteLoad {
+    /// A write someone waits for, which uses every core.
+    #[default]
+    Foreground,
+    /// The post-commit hook's background update, which leaves half the cores to other work.
+    PostCommit,
+}
+
+/// The threads a light model embeds an index write on: `CIDX_EMBED_THREADS` when set, or else
+/// every core the system reports, or half of them for a post-commit update.
+pub(crate) fn embed_threads(load: WriteLoad) -> io::Result<Setting<NonZeroUsize>> {
+    let value = match env::var(THREADS_ENV) {
+        Ok(value) => Some(value),
+        Err(env::VarError::NotPresent) => None,
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err(invalid(format!("{THREADS_ENV} must use UTF-8")));
+        }
+    };
+    let cores = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
+    resolve_threads(value.as_deref(), cores, load)
+}
+
+fn resolve_threads(
+    value: Option<&str>,
+    cores: NonZeroUsize,
+    load: WriteLoad,
+) -> io::Result<Setting<NonZeroUsize>> {
+    match value.filter(|value| !value.is_empty()) {
+        Some(value) => value
+            .parse()
+            .map(|threads| Setting {
+                value: threads,
+                source: Origin::Env(THREADS_ENV),
+            })
+            .map_err(|_| {
+                invalid(format!(
+                    "{THREADS_ENV}: expected a whole number of threads from 1, got {value:?}"
+                ))
+            }),
+        None => Ok(Setting {
+            value: match load {
+                WriteLoad::Foreground => cores,
+                WriteLoad::PostCommit => {
+                    NonZeroUsize::new(cores.get() / 2).unwrap_or(NonZeroUsize::MIN)
+                }
+            },
+            source: Origin::Default,
+        }),
+    }
+}
+
 fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
@@ -678,5 +732,43 @@ mod tests {
         let default = resolve(&ModelFlags::default(), &[]).unwrap();
         assert!(default.launch_args().is_empty());
         assert!(!default.is_split());
+    }
+
+    #[test]
+    fn embed_threads_default_to_every_core_or_half_for_a_post_commit_update() {
+        let threads = |value, cores, load| {
+            let cores = NonZeroUsize::new(cores).unwrap();
+            resolve_threads(value, cores, load).map(|setting| (setting.value.get(), setting.source))
+        };
+        let default = Origin::Default;
+        for (cores, post_commit) in [(1, 1), (2, 1), (3, 1), (8, 4), (10, 5)] {
+            assert_eq!(
+                threads(None, cores, WriteLoad::Foreground).unwrap(),
+                (cores, default)
+            );
+            assert_eq!(
+                threads(Some(""), cores, WriteLoad::Foreground).unwrap(),
+                (cores, default)
+            );
+            assert_eq!(
+                threads(None, cores, WriteLoad::PostCommit).unwrap(),
+                (post_commit, default)
+            );
+        }
+        let chosen = Origin::Env(THREADS_ENV);
+        for load in [WriteLoad::Foreground, WriteLoad::PostCommit] {
+            assert_eq!(threads(Some("3"), 8, load).unwrap(), (3, chosen));
+            assert_eq!(threads(Some("12"), 8, load).unwrap(), (12, chosen));
+            for refused in ["0", "-1", "two", " 2", "2.5"] {
+                let error = threads(Some(refused), 8, load).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "CIDX_EMBED_THREADS: expected a whole number of threads from 1, got {refused:?}"
+                    )
+                );
+            }
+        }
     }
 }
