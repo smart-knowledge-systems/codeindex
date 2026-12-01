@@ -1,10 +1,11 @@
 use std::{collections::BTreeSet, error::Error};
 
 use postgres::IsolationLevel;
+use rusqlite::OptionalExtension;
 
 use crate::{
     cross_repo::{Declaration, Reference},
-    graph::EdgeKind,
+    graph::{EdgeKind, query::QueryError},
 };
 
 use super::{
@@ -16,6 +17,27 @@ pub(crate) struct Inventory {
     pub(crate) declarations: Vec<Declaration>,
     pub(crate) references: Vec<Reference>,
     pub(crate) incomplete_graph_repos: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SourceRoot<'a> {
+    pub(crate) root: &'a str,
+    pub(crate) host: &'a str,
+    pub(crate) in_project: bool,
+}
+
+pub(crate) fn invalid_source_root() -> QueryError {
+    QueryError("repoPath must resolve to the project root or a locally registered root".into())
+}
+
+impl SourceRoot<'_> {
+    fn require_access(self, owner: Option<&str>) -> Result<(), QueryError> {
+        if owner.map_or(self.in_project, |owner| owner == self.host) {
+            Ok(())
+        } else {
+            Err(invalid_source_root())
+        }
+    }
 }
 
 fn declaration_sql(schema: &str, symbols: &str) -> String {
@@ -77,8 +99,9 @@ fn declaration_symbols<'a>(
 pub(crate) fn inventory(
     target: Target<'_>,
     symbol: Option<&str>,
-    source_root: Option<&str>,
+    source: Option<SourceRoot<'_>>,
 ) -> Result<Inventory, Box<dyn Error>> {
+    let source_root = source.map(|source| source.root);
     let (mut declarations, mut references, mut incomplete_graph_repos) = match target {
         Target::Sqlite(path) => {
             let mut connection = open_existing_sqlite(path)?;
@@ -90,6 +113,16 @@ pub(crate) fn inventory(
                     );
                 }
                 SqliteState::Owned(version) => require_current_version("SQLite", version)?,
+            }
+            if let Some(source) = source {
+                let owner: Option<String> = tx
+                    .query_row(
+                        "SELECT host FROM repository_registry WHERE root = ?1",
+                        [source.root],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                source.require_access(owner.as_deref())?;
             }
             let mut references = tx.prepare(&reference_sql("", "?1", "?2", "char(92)"))?;
             let references = references
@@ -136,6 +169,13 @@ pub(crate) fn inventory(
             let version = registry::pg_version(&mut tx)?
                 .ok_or_else(|| std::io::Error::other("no cidx index in the PostgreSQL database"))?;
             require_current_version("PostgreSQL", version)?;
+            if let Some(source) = source {
+                let owner = tx.query_opt(
+                    "SELECT host FROM cidx_rust.repository_registry WHERE root = $1",
+                    &[&source.root],
+                )?;
+                source.require_access(owner.as_ref().map(|row| row.try_get(0)).transpose()?)?;
+            }
             let references = tx
                 .query(
                     &reference_sql("cidx_rust.", "$1::text", "$2::text", "chr(92)"),

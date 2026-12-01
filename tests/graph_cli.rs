@@ -614,6 +614,27 @@ mod mcp {
                 name,
             ]));
         }
+        let (_foreign, foreign) = repository(&[("lib.rs", "pub fn foreign() {}")]);
+        let db = rusqlite::Connection::open(&fixture.db).unwrap();
+        let foreign = foreign.to_str().unwrap();
+        db.execute(
+            "INSERT INTO repository_registry (name, root, host, added_at)
+             VALUES ('foreign', ?1, 'foreign-host', 1)",
+            [foreign],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO repositories (root, backend, fingerprint, dimensions)
+             VALUES (?1, 'fixture', 'one', 2)",
+            [foreign],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO embeddings (root, kind, key, ordinal, title, symbol, embedding)
+             VALUES (?1, 'chunk', 'lib.rs', 0, 'save', 'save', x'0000803f00000000')",
+            [foreign],
+        )
+        .unwrap();
         let mut child = McpChild(
             command(env!("CARGO_BIN_EXE_cidx"))
                 .env("CIDX_DATA_DIR", "/nonexistent/cidx-test-data")
@@ -772,15 +793,19 @@ mod mcp {
             repos["structuredContent"],
             json!({"repositories": [
                 {"name": "fixture", "in_project": true, "coverage": "covered"},
+                {"name": "foreign", "in_project": false, "coverage": "untracked"},
                 {"name": "outside", "in_project": false, "coverage": "not_indexed"}
             ]})
         );
         let report = cli_json(&cidx(&["cross-repo", "--db", fixture.db.to_str().unwrap()]));
         let unfiltered = tool(&mut child, &output, 14, "getCrossRepoEdges", json!({}));
         assert_eq!(unfiltered["structuredContent"], report);
-        for (id, path) in [
-            (15, outside.as_path()),
-            (16, std::path::Path::new("/unregistered")),
+        assert_eq!(report["incomplete_graph_repos"], json!(["foreign"]));
+        assert_eq!(report["total"], 1);
+        for (id, path, total) in [
+            (15, outside.to_str().unwrap(), 0),
+            (16, "", 1),
+            (17, "./", 1),
         ] {
             let filtered = tool(
                 &mut child,
@@ -790,12 +815,32 @@ mod mcp {
                 json!({"repoPath": path}),
             );
             assert_eq!(filtered["isError"], false);
-            assert_eq!(filtered["structuredContent"]["total"], 0);
+            assert_eq!(filtered["structuredContent"]["total"], total);
             assert_eq!(
                 filtered["structuredContent"]["incomplete_graph_repos"],
                 json!([])
             );
         }
+        let unregistered = tool(
+            &mut child,
+            &output,
+            18,
+            "getCrossRepoEdges",
+            json!({"repoPath": "/unregistered"}),
+        );
+        assert_eq!(unregistered["isError"], true);
+        assert_eq!(
+            unregistered["content"][0]["text"],
+            "repoPath must resolve to the project root or a locally registered root"
+        );
+        let foreign = tool(
+            &mut child,
+            &output,
+            19,
+            "getCrossRepoEdges",
+            json!({"repoPath": foreign}),
+        );
+        assert_eq!(foreign, unregistered);
         drop(child.0.stdin.take());
         assert!(child.0.wait().unwrap().success());
         reader.join().unwrap();

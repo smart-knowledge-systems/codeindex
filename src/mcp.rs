@@ -165,7 +165,8 @@ struct NoParameters {}
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct CrossRepoParameters {
-    /// Only include outgoing edges from this registered root path.
+    /// Only include outgoing edges from the project or a locally registered root.
+    /// Relative paths start at the project. An empty path selects the project.
     #[serde(rename = "repoPath", alias = "repo_path")]
     repo_path: Option<String>,
     /// Maximum edges to show, from 1 to 500.
@@ -754,7 +755,31 @@ fn run(
             .and_then(|graph| answer(&graph, work)),
         Work::CrossRepo(repo_path, limit) => (|| {
             scope.ensure_current()?;
-            crate::cross_repo::report(location.target(), limit, repo_path.as_deref())
+            let source = repo_path
+                .as_deref()
+                .map(|path| {
+                    let root = location
+                        .root
+                        .path()
+                        .join(path)
+                        .canonicalize()
+                        .map_err(|_| storage::cross_repo::invalid_source_root())?
+                        .into_os_string()
+                        .into_string()
+                        .map_err(|_| storage::cross_repo::invalid_source_root())?;
+                    let host = storage::registry::host()
+                        .map_err(|_| storage::cross_repo::invalid_source_root())?;
+                    Ok::<_, QueryError>((root, host))
+                })
+                .transpose()?;
+            let source = source
+                .as_ref()
+                .map(|(root, host)| storage::cross_repo::SourceRoot {
+                    root,
+                    host,
+                    in_project: root == &location.key,
+                });
+            crate::cross_repo::report(location.target(), limit, source)
         })(),
         Work::ListRepositories => (|| {
             scope.ensure_current()?;

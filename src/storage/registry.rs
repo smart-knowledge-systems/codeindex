@@ -582,14 +582,22 @@ pub(super) mod tests {
         assert_eq!(edges["total"], 1);
         assert_eq!(edges["edges"][0]["target_repo"], "registry-remote");
         assert_eq!(edges["edges"][0]["provenance"], "cross_repo");
-        assert_eq!(
-            crate::cross_repo::report(target, 1, Some(root)).unwrap()["total"],
-            1
-        );
-        assert_eq!(
-            crate::cross_repo::report(target, 1, Some(foreign)).unwrap()["total"],
-            0
-        );
+        let scoped = |root, in_project| {
+            crate::cross_repo::report(
+                target,
+                1,
+                Some(storage::cross_repo::SourceRoot {
+                    root,
+                    host: &host,
+                    in_project,
+                }),
+            )
+        };
+        assert_eq!(scoped(root, true).unwrap()["total"], 1);
+        assert_eq!(scoped(unregistered, true).unwrap()["total"], 0);
+        let missing = scoped(unregistered, false).unwrap_err().to_string();
+        assert_eq!(scoped(foreign, false).unwrap_err().to_string(), missing);
+        assert_eq!(scoped(foreign, true).unwrap_err().to_string(), missing);
         let xref = |symbol| {
             serde_json::from_str::<serde_json::Value>(
                 &crate::cross_repo::xref(target, symbol, 10, true).unwrap(),
