@@ -615,7 +615,7 @@ enum ModelCommand {
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         max_tokens: Option<u32>,
         /// Record an index model whose vectors this model can query, by name and the fingerprint
-        /// an index records for it. Repeat for each model.
+        /// an index records for it. cidx trusts this claim. Repeat for each model.
         #[arg(long, value_name = "MODEL=FINGERPRINT")]
         query_compatible_with: Vec<models::CompatibleModel>,
     },
