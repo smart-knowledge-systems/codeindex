@@ -555,6 +555,77 @@ fn prune_requires_force_to_delete_another_hosts_snapshot() {
     assert_eq!(json(&prune(&["--dry-run"]))["roots"], serde_json::json!([]));
 }
 
+#[test]
+fn remove_and_purge_require_matching_host_scope() {
+    for (subcommand, flags, keeps_snapshot) in [
+        ("remove", &[][..], true),
+        ("purge", &["--force"][..], false),
+    ] {
+        let fixture = Fixture::new();
+        fixture.store(&[("a.rs", "fn a() {}\n")], "rules");
+        let db_path = fixture.db.to_str().unwrap();
+        let root = fixture.repository.to_str().unwrap();
+        let add = cidx(&["repo", "add", root, "--db", db_path, "--name", "fixture"]);
+        assert!(
+            add.status.success(),
+            "{}",
+            String::from_utf8_lossy(&add.stderr)
+        );
+
+        let mut args = vec!["repo", subcommand, "fixture", "--db", db_path];
+        args.extend_from_slice(flags);
+        let with_other_host = [&args[..], &["--other-host"]].concat();
+        let rejected = cidx(&with_other_host);
+        assert!(!rejected.status.success(), "{subcommand}");
+        let diagnostic = String::from_utf8_lossy(&rejected.stderr);
+        assert!(
+            diagnostic.contains(&format!("repo {subcommand} fixture")),
+            "{diagnostic}"
+        );
+
+        let db = rusqlite::Connection::open(&fixture.db).unwrap();
+        db.execute(
+            "UPDATE repository_registry SET host = 'abcdef1234567890' WHERE name = 'fixture'",
+            [],
+        )
+        .unwrap();
+        let rejected = cidx(&args);
+        assert!(!rejected.status.success(), "{subcommand}");
+        let diagnostic = String::from_utf8_lossy(&rejected.stderr);
+        assert!(
+            diagnostic.contains("host abcdef123456") && diagnostic.contains("--other-host"),
+            "{diagnostic}"
+        );
+
+        let removed = cidx(&with_other_host);
+        assert!(
+            removed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&removed.stderr)
+        );
+        assert_eq!(
+            json(&removed),
+            serde_json::json!({"name": "fixture", "root": root, "host_prefix": "abcdef123456"})
+        );
+        assert!(
+            !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM repository_registry)",
+                [],
+                |row| row.get::<_, bool>(0)
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            db.query_row("SELECT EXISTS(SELECT 1 FROM repositories)", [], |row| row
+                .get::<_, bool>(
+                0
+            ))
+            .unwrap(),
+            keeps_snapshot
+        );
+    }
+}
+
 fn hook_check(fixture: &Fixture) -> Value {
     let doctor = json(&fixture.run("doctor", &["--json"]));
     doctor["checks"]

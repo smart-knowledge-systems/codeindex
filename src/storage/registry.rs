@@ -366,7 +366,22 @@ pub(crate) fn host_prefix(host: &str) -> &str {
     host.get(..12).unwrap_or(host)
 }
 
-fn allow_removal(owner: &str, local: &str, other_host: bool) -> io::Result<()> {
+fn allow_removal(
+    owner: &str,
+    local: &str,
+    name: &str,
+    action: Removal,
+    other_host: bool,
+) -> io::Result<()> {
+    if owner == local && other_host {
+        let command = match action {
+            Removal::Unregister => format!("repo remove {name}"),
+            Removal::Purge => format!("repo purge {name} --force"),
+        };
+        return Err(io::Error::other(format!(
+            "repository is owned by this machine. Use {command} without --other-host"
+        )));
+    }
     if owner != local && !other_host {
         return Err(io::Error::other(format!(
             "repository is owned by host {}. Use --other-host to remove it",
@@ -405,7 +420,7 @@ pub(crate) fn remove(
                 )
                 .optional()?
                 .ok_or_else(unregistered)?;
-            allow_removal(&owner, host, other_host)?;
+            allow_removal(&owner, host, name, action, other_host)?;
             tx.execute("DELETE FROM repository_registry WHERE root = ?1", [&root])?;
             if matches!(action, Removal::Purge) {
                 tx.execute("DELETE FROM embedding_terms WHERE root = ?1", [&root])?;
@@ -431,7 +446,7 @@ pub(crate) fn remove(
                 .ok_or_else(unregistered)?;
             let root: String = row.try_get(0)?;
             let owner: String = row.try_get(1)?;
-            allow_removal(&owner, host, other_host)?;
+            allow_removal(&owner, host, name, action, other_host)?;
             tx.execute(
                 "DELETE FROM cidx_rust.repository_registry WHERE root = $1",
                 &[&root],
