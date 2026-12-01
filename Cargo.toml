@@ -14,7 +14,7 @@ mlx = ["inference", "gemlet/mlx"]
 cap-fs-ext = "3.4"
 cap-std = "3.4"
 clap = { version = "4.6", features = ["derive"] }
-gemlet = { git = "ssh://git@git.fugl.dev/sks/gemlet", rev = "743642929ff7c662f70993e67d75c841f72002e4", default-features = false, features = ["tokenizer"] }
+gemlet = { git = "ssh://git@git.fugl.dev/sks/gemlet", rev = "20df0c70d655686ee44dcd3296f9dbddcae6f41b", default-features = false, features = ["tokenizer"] }
 ignore = "0.4"
 postgres = "0.19"
 regex = "1"
