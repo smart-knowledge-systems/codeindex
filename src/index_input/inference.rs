@@ -314,6 +314,26 @@ pub(crate) struct UpdateReport {
     revision: Option<String>,
 }
 
+impl UpdateReport {
+    /// One line for people, where `cidx update` prints the JSON report.
+    pub(crate) fn summary(&self) -> String {
+        let mut line = format!(
+            "Updated the index: {} files embedded, {} removed, {} unchanged, {} commit subjects embedded",
+            self.files_embedded.len(),
+            self.files_removed.len(),
+            self.files_unchanged,
+            self.commit_subjects_embedded
+        );
+        if self.unprocessed_files > 0 {
+            line += &format!(
+                ". {} eligible files still differ from the index",
+                self.unprocessed_files
+            );
+        }
+        line + ".\n"
+    }
+}
+
 /// The coverage an update leaves, from the file digests its write stores and removes and the
 /// walked files that did not vanish before they could be embedded.
 fn account_write(
@@ -814,9 +834,12 @@ mod tests {
             commit: Some("HEAD".into()),
             ..UpdateRequest::default()
         };
-        let report =
-            serde_json::to_value(update(&location, &model, &identity, &committed, 3_000).unwrap())
-                .unwrap();
+        let report = update(&location, &model, &identity, &committed, 3_000).unwrap();
+        assert_eq!(
+            report.summary(),
+            "Updated the index: 1 files embedded, 1 removed, 1 unchanged, 1 commit subjects embedded.\n"
+        );
+        let report = serde_json::to_value(report).unwrap();
         assert_eq!(report["files_embedded"], serde_json::json!(["c.rs"]));
         assert_eq!(report["files_removed"], serde_json::json!(["b.md"]));
         assert_eq!(report["commit_subjects_embedded"], 1);

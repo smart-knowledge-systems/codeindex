@@ -555,14 +555,14 @@ fn write_index(
                 max_tokens: Some(max_tokens),
                 ..Default::default()
             };
-            index_input::update(
+            let report = index_input::update(
                 location,
                 model,
                 identity,
                 &request,
                 crate::timestamp::now_ms(),
             )?;
-            return Ok("Updated the index.\n".to_owned());
+            return Ok(report.summary());
         }
         IndexStep::Build => storage::ModelPolicy::RequireMatch,
         IndexStep::Rebuild(policy) => policy,
