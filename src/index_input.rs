@@ -36,6 +36,7 @@ pub(super) struct IndexPreview<'a> {
     edges: crate::storage::EdgeCounts,
 }
 
+#[cfg(feature = "inference")]
 pub(crate) fn require_token_budget(stored: usize, requested: Option<usize>) -> io::Result<usize> {
     match requested {
         Some(requested) if requested != stored => Err(io::Error::other(format!(

@@ -320,6 +320,7 @@ pub(crate) fn require_default_hooks(
     }
 }
 
+#[cfg(feature = "inference")]
 pub(crate) fn require_replaceable_hook(paths: &HookPaths) -> Result<(), Box<dyn Error>> {
     if matches!(existing(&paths.hook)?, Existing::Foreign) {
         return Err(foreign_hook_error(&paths.hook).into());

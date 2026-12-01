@@ -3,7 +3,9 @@ use std::error::Error;
 #[cfg(feature = "inference")]
 use std::io::IsTerminal;
 use std::io::{self, Write};
-use std::path::{self, Path, PathBuf};
+#[cfg(feature = "inference")]
+use std::path::Path;
+use std::path::{self, PathBuf};
 
 use clap::Args;
 use serde::Serialize;
@@ -387,9 +389,9 @@ impl Setup {
         }
         let (model, identity) = crate::model::load(model_dir).map_err(|error| {
             if model_dir.is_some() {
-                io::Error::other(format!("setup could not use the selected model: {error}"))
+                io::Error::other(format!("setup could not use the selected model: {error}")).into()
             } else {
-                io::Error::other(error)
+                error
             }
         })?;
         location.root.ensure_current()?;
