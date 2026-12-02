@@ -11,6 +11,7 @@ readonly RUST_TARGET=aarch64-apple-darwin
 readonly VARIANTS=(mlx cpu)
 readonly IMMUTABLE_CACHE="public, max-age=31536000, immutable"
 readonly SHORT_CACHE="public, max-age=300"
+readonly VERSION_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
 readonly PACKAGE_ENTRIES="LICENSE README.md THIRD-PARTY-LICENSES.txt bin/ bin/cidx "
 # gemlet's build script links the MLX build against Ollama's runtime through this rpath.
 readonly OLLAMA_MLX_DIR=/Applications/Ollama.app/Contents/Resources/mlx_metal_v3
@@ -110,6 +111,10 @@ git_repo() {
 read_version() {
     cargo metadata --manifest-path "$repo/Cargo.toml" --no-deps --locked --format-version 1 |
         jq -r '.packages[] | select(.name == "cidx") | .version'
+}
+
+valid_version() {
+    [[ "$1" =~ $VERSION_PATTERN ]]
 }
 
 check_clean_tree() {
@@ -492,6 +497,7 @@ main() {
     check_host
     require_tools
     version=$(read_version)
+    valid_version "$version" || die "Cargo.toml version '$version' is not X.Y.Z or X.Y.Z-prerelease"
     commit=$(git_repo rev-parse HEAD)
     check_clean_tree
     if $allow_untagged; then
