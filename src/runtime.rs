@@ -22,10 +22,64 @@ use crate::{
 
 /// The package name under `<base>/` and `<data-dir>/runtimes/`.
 pub(crate) const NAME: &str = "mlx";
-/// The package this cidx fetches and loads from its data directory. It names the mlx-c release
-/// gemlet's bindings target, `SUPPORTED_MLX` in gemlet, and a package revision, so a rebuilt
-/// runtime for the same ABI gets a new version without changing the ABI it claims.
-pub(crate) const VERSION: &str = "mlx-c-0.8.0-1";
+
+/// What cidx knows about the one runtime it loads. Everything derived from it, the digests the
+/// loader checks, the package version fetch installs and the provenance in `NOTICE.md`, reads
+/// it from here. `packaging/mlx-runtime/README.md` describes how to change it.
+#[cfg_attr(
+    not(feature = "mlx"),
+    allow(
+        dead_code,
+        reason = "a build without mlx only names the package version"
+    )
+)]
+pub(crate) struct PinnedRuntime {
+    /// The package version. It names the mlx-c release gemlet's bindings target and a package
+    /// revision, so a rebuilt runtime for the same ABI gets a new version without changing the
+    /// ABI it claims.
+    pub(crate) version: &'static str,
+    /// Each runtime file and its SHA-256, in the order of gemlet's `FILES`.
+    pub(crate) files: [(&'static str, &'static str); 3],
+    /// What the runtime's `mlx_version` reports.
+    pub(crate) mlx_version: &'static str,
+    pub(crate) mlx_commit: &'static str,
+    pub(crate) mlx_c_commit: &'static str,
+    pub(crate) mlx_c_release: &'static str,
+    /// The Ollama release whose bundled runtime this is, and its directory under
+    /// `Ollama.app/Contents/Resources`.
+    pub(crate) ollama_version: &'static str,
+    pub(crate) ollama_dir: &'static str,
+}
+
+/// The runtime this cidx was tested with: Ollama 0.40.19's `mlx_metal_v3`, packaged unmodified.
+/// Changing a digest changes the native code every `mlx` build runs, so it needs a golden-test
+/// run on the new runtime and a new package version.
+pub(crate) const PINNED_RUNTIME: PinnedRuntime = PinnedRuntime {
+    version: "mlx-c-0.8.0-1",
+    files: [
+        (
+            "libmlxc.dylib",
+            "3ec7fb674c999690b173fa8d31e4974414810fe018bf755d035c83c7582fbf4a",
+        ),
+        (
+            "libmlx.dylib",
+            "ffa2fb098241fb229d1870b6c7bed2b88c15bb41e94cdb66b1548487cadd2d5e",
+        ),
+        (
+            "mlx.metallib",
+            "9a5196fef4f35497f0faceabfc47fe7188e78b0f2bb79fcd0349fdc640288977",
+        ),
+    ],
+    mlx_version: "0.32.4-82-gfc344c9",
+    mlx_commit: "fc344c986c4169d99f76b5d95ae6b4a58a359a63",
+    mlx_c_commit: "a26f2d584a14ec619ae8db9a09be03becd47598a",
+    mlx_c_release: "v0.8.0",
+    ollama_version: "0.40.19",
+    ollama_dir: "mlx_metal_v3",
+};
+
+/// The package this cidx fetches and loads from its data directory.
+pub(crate) const VERSION: &str = PINNED_RUNTIME.version;
 /// Names the one runtime directory to use, replacing every other location.
 #[cfg(feature = "mlx")]
 pub(crate) const DIR_ENV: &str = "CIDX_MLX_DIR";
@@ -34,27 +88,26 @@ pub(crate) const DEFAULT_BASE_URL: &str = "https://cdn.fugl.dev/runtimes";
 #[cfg(feature = "mlx")]
 pub(crate) const FETCH_HINT: &str = "Run cidx runtime fetch to install one";
 
-/// The runtime this cidx was tested with: Ollama 0.40.19's `mlx_metal_v3`, packaged unmodified
-/// as `mlx/mlx-c-0.8.0-1`. Changing a digest changes the native code every `mlx` build runs, so
-/// it needs a golden-test run on the new runtime and a new package version.
+/// [`PINNED_RUNTIME`]'s digests in the form gemlet checks.
 #[cfg(feature = "mlx")]
-pub(crate) const PINNED: [gemlet::mlx_runtime::PinnedFile<'static>; 3] = [
-    gemlet::mlx_runtime::PinnedFile {
-        file: "libmlxc.dylib",
-        sha256: "3ec7fb674c999690b173fa8d31e4974414810fe018bf755d035c83c7582fbf4a",
-    },
-    gemlet::mlx_runtime::PinnedFile {
-        file: "libmlx.dylib",
-        sha256: "ffa2fb098241fb229d1870b6c7bed2b88c15bb41e94cdb66b1548487cadd2d5e",
-    },
-    gemlet::mlx_runtime::PinnedFile {
-        file: "mlx.metallib",
-        sha256: "9a5196fef4f35497f0faceabfc47fe7188e78b0f2bb79fcd0349fdc640288977",
-    },
-];
-/// What the pinned runtime's `mlx_version` reports.
-#[cfg(feature = "mlx")]
-pub(crate) const PINNED_MLX_VERSION: &str = "0.32.4-82-gfc344c9";
+pub(crate) const PINNED: [gemlet::mlx_runtime::PinnedFile<'static>; 3] = {
+    use gemlet::mlx_runtime::PinnedFile;
+    let [(a, a_sha256), (b, b_sha256), (c, c_sha256)] = PINNED_RUNTIME.files;
+    [
+        PinnedFile {
+            file: a,
+            sha256: a_sha256,
+        },
+        PinnedFile {
+            file: b,
+            sha256: b_sha256,
+        },
+        PinnedFile {
+            file: c,
+            sha256: c_sha256,
+        },
+    ]
+};
 
 /// Where a runtime came from.
 #[cfg(feature = "mlx")]
@@ -436,9 +489,11 @@ fn package_files(
 /// known.
 #[cfg(feature = "mlx")]
 fn notice_text(ollama: Option<&str>) -> String {
+    let pinned = &PINNED_RUNTIME;
     let copied = match ollama {
         Some(version) => format!(
-            "the runtime bundled with Ollama {version} (`Ollama.app/Contents/Resources/mlx_metal_v3`)"
+            "the runtime bundled with Ollama {version} (`Ollama.app/Contents/Resources/{}`)",
+            pinned.ollama_dir
         ),
         None => "a local runtime directory whose files match those digests".to_owned(),
     };
@@ -446,20 +501,26 @@ fn notice_text(ollama: Option<&str>) -> String {
         .iter()
         .map(|notice| format!("- `{}`: {}.\n", notice.packaged, notice.covers))
         .collect();
-    let digests: String = PINNED
+    let digests: String = pinned
+        .files
         .iter()
-        .map(|pin| format!("- `{}`: `{}`\n", pin.file, pin.sha256))
+        .map(|(file, sha256)| format!("- `{file}`: `{sha256}`\n"))
         .collect();
     format!(
         "# MLX runtime for cidx\n\n\
          This package holds the MLX runtime that an `mlx` build of cidx loads at run time: `libmlxc.dylib` (mlx-c, the C API), `libmlx.dylib` and `mlx.metallib` (MLX and its Metal kernels). cidx loads these files only when their SHA-256 digests match the ones compiled into it:\n\n{digests}\n\
          ## Build\n\n\
-         - MLX `fc344c986c4169d99f76b5d95ae6b4a58a359a63`, which `mlx_version` reports as `{PINNED_MLX_VERSION}`, and mlx-c `a26f2d584a14ec619ae8db9a09be03becd47598a` (v0.8.0), as Ollama 0.40.19 pins them in `MLX_VERSION` and `MLX_C_VERSION`.\n\
+         - MLX `{mlx_commit}`, which `mlx_version` reports as `{mlx_version}`, and mlx-c `{mlx_c_commit}` ({mlx_c_release}), as Ollama {ollama_version} pins them in `MLX_VERSION` and `MLX_C_VERSION`.\n\
          - Copied unmodified from {copied}. The libraries are universal (x86_64 and arm64), as Ollama ships them.\n\
-         - C API the loading bindings target: {}.\n\n\
+         - C API the loading bindings target: {bindings}.\n\n\
          ## Licenses\n\n{licenses}\n\
          MLX's Metal `erf` follows code Norbert Juffa posted at <https://stackoverflow.com/a/35148199>. The CPU `exp`, `sin` and `cos` polynomials come from the Cephes Math Library by Stephen L. Moshier, through fastermath and simd_utils.\n",
-        gemlet::mlx_runtime::BINDINGS
+        mlx_commit = pinned.mlx_commit,
+        mlx_version = pinned.mlx_version,
+        mlx_c_commit = pinned.mlx_c_commit,
+        mlx_c_release = pinned.mlx_c_release,
+        ollama_version = pinned.ollama_version,
+        bindings = gemlet::mlx_runtime::BINDINGS,
     )
 }
 
@@ -494,8 +555,7 @@ mod resolution {
     use gemlet::mlx_runtime::{self, PinnedFile, RuntimeError, RuntimeInfo, RuntimeSource};
 
     use super::{
-        DIR_ENV, FETCH_HINT, NAME, PINNED, PINNED_MLX_VERSION, RuntimeOrigin, RuntimeReport,
-        VERSION,
+        DIR_ENV, FETCH_HINT, NAME, PINNED, PINNED_RUNTIME, RuntimeOrigin, RuntimeReport, VERSION,
     };
     use crate::models::Cache;
 
@@ -766,7 +826,7 @@ mod resolution {
                     source: candidate.origin.name().to_owned(),
                     verification: Some(if pinned { "sha256" } else { "unpinned" }),
                     loaded: Some(false),
-                    mlx_version: pinned.then(|| PINNED_MLX_VERSION.to_owned()),
+                    mlx_version: pinned.then(|| PINNED_RUNTIME.mlx_version.to_owned()),
                     package,
                     skipped: probe.skipped.clone(),
                     warning,
@@ -811,9 +871,52 @@ mod tests {
         }
     }
 
+    /// Every runtime package version cidx has pinned, with its digests in gemlet's `FILES`
+    /// order. A published version is immutable, so a row never changes: a different runtime
+    /// adds a row under a new version.
+    const RELEASED_RUNTIMES: &[(&str, [&str; 3])] = &[(
+        "mlx-c-0.8.0-1",
+        [
+            "3ec7fb674c999690b173fa8d31e4974414810fe018bf755d035c83c7582fbf4a",
+            "ffa2fb098241fb229d1870b6c7bed2b88c15bb41e94cdb66b1548487cadd2d5e",
+            "9a5196fef4f35497f0faceabfc47fe7188e78b0f2bb79fcd0349fdc640288977",
+        ],
+    )];
+
+    #[test]
+    fn the_pinned_digests_belong_to_the_pinned_version_alone() {
+        let files = PINNED_RUNTIME.files.map(|(file, _)| file);
+        assert_eq!(files, gemlet::mlx_runtime::FILES);
+        let digests = PINNED_RUNTIME.files.map(|(_, sha256)| sha256);
+        let Some((_, released)) = RELEASED_RUNTIMES
+            .iter()
+            .find(|(version, _)| *version == VERSION)
+        else {
+            panic!("add {VERSION} and its digests to RELEASED_RUNTIMES");
+        };
+        assert_eq!(
+            *released, digests,
+            "{VERSION} is published with other digests; pin a new runtime under a new version"
+        );
+        for (index, (version, digests)) in RELEASED_RUNTIMES.iter().enumerate() {
+            for (other, other_digests) in &RELEASED_RUNTIMES[index + 1..] {
+                assert_ne!(version, other, "{version} is listed twice");
+                assert_ne!(
+                    digests, other_digests,
+                    "{version} and {other} hold the same runtime"
+                );
+            }
+        }
+        assert_eq!(
+            PINNED.map(|pin| (pin.file, pin.sha256)),
+            PINNED_RUNTIME.files
+        );
+    }
+
     #[test]
     fn the_notice_lists_every_license_and_the_pinned_build() {
-        let notice = notice_text(Some("0.40.19"));
+        let pinned = &PINNED_RUNTIME;
+        let notice = notice_text(Some(pinned.ollama_version));
         for license in &NOTICES {
             assert!(
                 notice.contains(&format!("`{}`", license.packaged)),
@@ -821,13 +924,26 @@ mod tests {
                 license.packaged
             );
         }
-        for pin in PINNED {
-            assert!(notice.contains(pin.sha256));
+        for (file, sha256) in pinned.files {
+            assert!(notice.contains(&format!("- `{file}`: `{sha256}`")));
+        }
+        for fact in [
+            pinned.mlx_version,
+            pinned.mlx_commit,
+            pinned.mlx_c_commit,
+            pinned.mlx_c_release,
+        ] {
+            assert!(notice.contains(fact), "{fact}");
         }
         assert!(notice.contains("Copyright (c) 2023 ml-explore"));
-        assert!(notice.contains("fc344c986c4169d99f76b5d95ae6b4a58a359a63"));
-        assert!(notice.contains("a26f2d584a14ec619ae8db9a09be03becd47598a"));
-        assert!(notice.contains("Ollama 0.40.19 (`Ollama.app/Contents/Resources/mlx_metal_v3`)"));
+        assert!(notice.contains(&format!(
+            "as Ollama {} pins them in `MLX_VERSION`",
+            pinned.ollama_version
+        )));
+        assert!(notice.contains(&format!(
+            "Ollama {} (`Ollama.app/Contents/Resources/{}`)",
+            pinned.ollama_version, pinned.ollama_dir
+        )));
         assert!(notice_text(None).contains("a local runtime directory"));
     }
 
@@ -1142,7 +1258,7 @@ mod tests {
                 .found
                 .expect("the pinned runtime loads from a data dir");
             assert_eq!(info.dir, package);
-            assert_eq!(info.mlx_version, super::super::PINNED_MLX_VERSION);
+            assert_eq!(info.mlx_version, super::super::PINNED_RUNTIME.mlx_version);
             assert_eq!(mlx_runtime::loaded(), Some(info));
         }
     }

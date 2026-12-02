@@ -26,3 +26,13 @@ cidx runtime package "$@" --out "$OUT"
 ```
 
 The audit also found references that cite an algorithm or a document rather than copied code, which need no notice: VkFFT and Eric Bainville's page for the Metal FFT, CUB's merge sort for the Metal sort, JAX's PRNG design and the Random123 paper for Threefry, a TensorFlow gradient formula, and an OpenCV CMake file. MLX's Metal `erf` follows a Stack Overflow answer by Norbert Juffa, which `NOTICE.md` credits. mlx-c at `a26f2d584a14ec619ae8db9a09be03becd47598a` cites no third-party code. The runtime does not compile in gguflib: the binary reports that GGUF needs `MLX_BUILD_GGUF=ON`. Re-audit the MLX and mlx-c sources and run `strings` on all three files when the pinned runtime changes.
+
+## Changing the pinned runtime
+
+`PINNED_RUNTIME` in `src/runtime.rs` holds every fact about the runtime cidx loads: the package version, the three SHA-256 digests, what `mlx_version` reports, the MLX and mlx-c commits and the Ollama release it came from. The loader's digests, the version `cidx runtime fetch` installs and the provenance in `NOTICE.md` all read it. A published runtime version is immutable, so a different runtime always gets a new version.
+
+1. Take the new runtime directory, such as a newer Ollama's `mlx_metal_v3`, and read its MLX and mlx-c commits from that Ollama release's `MLX_VERSION` and `MLX_C_VERSION`.
+2. Re-audit the notices at those commits as described above, and update the files here and `NOTICES` in `src/runtime.rs` to match.
+3. Run gemlet's QQI golden test and cidx's light and full retrieval evals on the new runtime through `CIDX_MLX_DIR`, which loads a runtime without checking digests.
+4. In `PINNED_RUNTIME`, set a new `version`, `mlx-c-<release>-<revision>` with the revision bumped for the same mlx-c release, the digests, `mlx_version` and the provenance fields. Add the same version and digests as a new row of `RELEASED_RUNTIMES` in the `runtime` tests and leave every earlier row unchanged. The test fails when the pinned digests differ from the row for the pinned version, so changing the digests without a new version fails.
+5. Build the package with `cidx runtime package`, publish it as the `runtimes` sibling of the model base and confirm that a scratch `cidx runtime fetch` verifies it, before releasing a cidx that loads it.
