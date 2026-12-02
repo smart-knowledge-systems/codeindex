@@ -13,6 +13,8 @@ readonly WRANGLER_AUTH_VARIABLES="CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID"
 readonly IMMUTABLE_CACHE="public, max-age=31536000, immutable"
 readonly SHORT_CACHE="public, max-age=300"
 readonly VERSION_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+readonly NOTICE_SEPARATOR="================================================================"
+readonly REQUIRED_NOTICE_CRATES=(clap gemlet rusqlite serde tree-sitter)
 readonly PACKAGE_ENTRIES="LICENSE README.md THIRD-PARTY-LICENSES.txt bin/ bin/cidx "
 # gemlet's build script links the MLX build against Ollama's runtime through this rpath.
 readonly OLLAMA_MLX_DIR=/Applications/Ollama.app/Contents/Resources/mlx_metal_v3
@@ -176,13 +178,29 @@ expected_version_line() {
     printf 'cidx %s (commit %s, features %s)\n' "$version" "${commit:0:12}" "$(variant_features "$1")"
 }
 
+# Bash 3.2 clears errexit inside $(...), so a capture inside a function that may itself run in
+# $(...) ends with "|| exit"; the failing function has already printed its error.
+
+# Load commands of a binary; a failed otool must not read as an empty, passing list.
+load_commands() {
+    local commands
+    commands=$(otool -l "$1") || die "otool -l failed on $1"
+    [[ -n "$commands" ]] || die "otool -l printed nothing for $1"
+    printf '%s\n' "$commands"
+}
+
 minimum_macos() {
-    otool -l "$1" | awk '/cmd LC_BUILD_VERSION/ { found = 1 } found && $1 == "minos" { print $2; exit }'
+    local commands minos
+    commands=$(load_commands "$1") || exit
+    minos=$(awk '/cmd LC_BUILD_VERSION/ { found = 1 } found && $1 == "minos" { print $2; exit }' <<<"$commands")
+    [[ "$minos" =~ ^[0-9]+(\.[0-9]+)*$ ]] || die "$1 records no LC_BUILD_VERSION minimum macOS"
+    printf '%s\n' "$minos"
 }
 
 variant_requirements() {
-    local variant=$1 binary=$2
-    printf 'macOS %s or later on Apple Silicon (arm64)\n' "$(minimum_macos "$binary")"
+    local variant=$1 binary=$2 minos
+    minos=$(minimum_macos "$binary") || exit
+    printf 'macOS %s or later on Apple Silicon (arm64)\n' "$minos"
     if [[ "$variant" == mlx ]]; then
         printf 'Ollama installed as /Applications/Ollama.app; this build loads its MLX runtime (libmlxc) from %s\n' "$OLLAMA_MLX_DIR"
     fi
@@ -198,24 +216,32 @@ build_variant() {
 }
 
 dylib_dependencies() {
-    otool -L "$1" | tail -n +2 | awk '{ print $1 }'
+    local listing dependencies
+    listing=$(otool -L "$1") || die "otool -L failed on $1"
+    dependencies=$(tail -n +2 <<<"$listing" | awk '{ print $1 }') || exit
+    [[ -n "$dependencies" ]] || die "otool -L lists no libraries for $1; every macOS binary links libSystem"
+    printf '%s\n' "$dependencies"
 }
 
 binary_rpaths() {
-    otool -l "$1" | awk '/cmd LC_RPATH/ { found = 1 } found && $1 == "path" { print $2; found = 0 }'
+    local commands
+    commands=$(load_commands "$1") || exit
+    awk '/cmd LC_RPATH/ { found = 1 } found && $1 == "path" { print $2; found = 0 }' <<<"$commands"
 }
 
 check_linkage() {
-    local variant=$1 binary=$2 dependency
+    local variant=$1 binary=$2 dependency dependencies rpaths
+    dependencies=$(dylib_dependencies "$binary")
     while read -r dependency; do
         case "$dependency" in
         /usr/lib/* | /System/Library/*) ;;
         @rpath/libmlxc.dylib) [[ "$variant" == mlx ]] || die "$binary links $dependency" ;;
         *) die "$binary links an unexpected library: $dependency" ;;
         esac
-    done < <(dylib_dependencies "$binary")
+    done <<<"$dependencies"
     if [[ "$variant" == mlx ]]; then
-        [[ "$(binary_rpaths "$binary")" == "$OLLAMA_MLX_DIR" ]] ||
+        rpaths=$(binary_rpaths "$binary")
+        [[ "$rpaths" == "$OLLAMA_MLX_DIR" ]] ||
             die "$binary must have the single rpath $OLLAMA_MLX_DIR"
     fi
 }
@@ -235,11 +261,18 @@ check_binary() {
     check_binary_version "$variant" "$binary"
 }
 
-# One record per linked crate, fields separated by the ASCII unit separator so empty fields survive read.
-crate_notices_table() {
+write_variant_metadata() {
+    local variant=$1 output=$2
     cargo metadata --manifest-path "$repo/Cargo.toml" --locked --format-version 1 \
-        --filter-platform "$RUST_TARGET" --features "$(variant_features "$1")" |
-        jq -r '
+        --filter-platform "$RUST_TARGET" --features "$(variant_features "$variant")" >"$output" ||
+        die "cargo metadata failed for $(variant_target "$variant")"
+    [[ -s "$output" ]] || die "cargo metadata printed nothing for $(variant_target "$variant")"
+}
+
+# One record per linked crate from a cargo metadata file, fields separated by the ASCII unit
+# separator so empty fields survive read.
+crate_notices_table() {
+    jq -r '
           def normal_deps: [.deps[] | select(any(.dep_kinds[]; .kind == null)) | .pkg];
           def reach($graph; $frontier; $seen):
             if ($frontier | length) == 0 then $seen
@@ -253,7 +286,7 @@ crate_notices_table() {
           | [.name, .version, (.license // "unspecified"), (.manifest_path | rtrimstr("/Cargo.toml")),
              (if .authors == [] then "its authors" else .authors | join(", ") end),
              (.repository // "no repository listed")]
-          | join("\u001f")'
+          | join("\u001f")' "$1"
 }
 
 license_files() {
@@ -276,15 +309,16 @@ standard_license_for() {
 }
 
 print_crate_license() {
-    local name=$1 crate_version=$2 license=$3 dir=$4 authors=$5 repository=$6 file found=false id
-    printf '\n================================================================\n%s %s\nLicense: %s\n' \
-        "$name" "$crate_version" "$license"
+    local name=$1 crate_version=$2 license=$3 dir=$4 authors=$5 repository=$6 file files found=false id
+    [[ -d "$dir" ]] || die "$name $crate_version has no source directory at $dir"
+    files=$(license_files "$dir") || die "could not list the license files of $name $crate_version"
+    printf '\n%s\n%s %s\nLicense: %s\n' "$NOTICE_SEPARATOR" "$name" "$crate_version" "$license"
     while read -r file; do
         [[ -n "$file" ]] || continue
         found=true
         printf '\n--- %s ---\n\n' "$(basename "$file")"
         cat "$file"
-    done < <(license_files "$dir")
+    done <<<"$files"
     $found && return 0
     id=$(standard_license_for "$license") ||
         die "$name $crate_version ships no license file and declares '$license', which has no text in scripts/licenses"
@@ -294,7 +328,10 @@ print_crate_license() {
 }
 
 write_third_party_notices() {
-    local variant=$1 output=$2 name crate_version license dir authors repository id
+    local variant=$1 output=$2 metadata table name crate_version license dir authors repository id
+    metadata="$scratch/metadata-$variant.json"
+    write_variant_metadata "$variant" "$metadata"
+    table=$(crate_notices_table "$metadata") || die "could not read the crate graph from cargo metadata"
     : >"$scratch/standard-licenses"
     {
         printf 'Third-party licenses for cidx %s (%s)\n\n' "$version" "$(variant_target "$variant")"
@@ -304,22 +341,37 @@ write_third_party_notices() {
         fi
         while IFS=$'\x1f' read -r name crate_version license dir authors repository; do
             print_crate_license "$name" "$crate_version" "$license" "$dir" "$authors" "$repository"
-        done < <(crate_notices_table "$variant")
+        done <<<"$table"
         while read -r id; do
-            printf '\n================================================================\nStandard text: %s\n\n' "$id"
+            [[ -n "$id" ]] || continue
+            printf '\n%s\nStandard text: %s\n\n' "$NOTICE_SEPARATOR" "$id"
             cat "$repo/scripts/licenses/$id.txt"
-        done < <(sort -u "$scratch/standard-licenses")
+        done <<<"$(sort -u "$scratch/standard-licenses")"
     } >"$output"
+    check_notices "$output" "$table"
+}
+
+# The notices hold one section per crate in the graph, including the crates every build links.
+check_notices() {
+    local notices=$1 table=$2 crates sections crate
+    crates=$(grep -c . <<<"$table" || true)
+    sections=$(grep -c "^$NOTICE_SEPARATOR\$" "$notices" || true)
+    ((crates >= ${#REQUIRED_NOTICE_CRATES[@]})) || die "cargo metadata lists only $crates crates"
+    ((sections >= crates)) || die "$notices has $sections sections for $crates crates"
+    for crate in "${REQUIRED_NOTICE_CRATES[@]}"; do
+        grep -q "^$crate [0-9]" "$notices" || die "$notices does not name $crate"
+    done
 }
 
 write_package_readme() {
-    local variant=$1 binary=$2 requirement
+    local variant=$1 binary=$2 requirement requirements
+    requirements=$(variant_requirements "$variant" "$binary")
     printf '# cidx %s (%s)\n\n' "$version" "$(variant_target "$variant")"
     printf 'cidx is a semantic search engine for codebases. Source: https://github.com/smart-knowledge-systems/codeindex\n\n'
     printf '## Requirements\n\n'
     while read -r requirement; do
         printf -- '- %s\n' "$requirement"
-    done < <(variant_requirements "$variant" "$binary")
+    done <<<"$requirements"
     if [[ "$variant" == mlx ]]; then
         printf '\nWithout Ollama the MLX build does not start. Use the aarch64-apple-darwin-cpu build instead.\n'
     fi
@@ -367,14 +419,17 @@ check_unpacked_tarball() {
 }
 
 target_entry() {
-    local variant=$1 tarball
+    local variant=$1 tarball requirements sha256 size
     tarball="$release_dir/$(tarball_name "$variant")"
+    requirements=$(variant_requirements "$variant" "$(binary_path "$variant")") || exit
+    sha256=$(sha256_of "$tarball") || die "could not hash $tarball"
+    size=$(file_size "$tarball") || die "could not stat $tarball"
     jq -n --arg target "$(variant_target "$variant")" --arg file "$(tarball_name "$variant")" \
-        --arg sha256 "$(sha256_of "$tarball")" --argjson size "$(file_size "$tarball")" \
+        --arg sha256 "$sha256" --argjson size "$size" \
         --arg features "$(variant_features "$variant")" \
-        --rawfile requirements <(variant_requirements "$variant" "$(binary_path "$variant")") \
+        --arg requirements "$requirements" \
         '{($target): {file: $file, sha256: $sha256, size: $size, features: [$features],
-          requirements: ($requirements | rtrimstr("\n") | split("\n"))}}'
+          requirements: ($requirements | split("\n"))}}'
 }
 
 write_release_manifest() {
