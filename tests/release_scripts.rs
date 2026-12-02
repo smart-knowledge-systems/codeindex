@@ -1,6 +1,6 @@
 //! Offline tests of scripts/release.sh and scripts/install.sh. The release functions run from a
-//! sourced copy of the script; the installer runs whole against a loopback server, with uname,
-//! sysctl and sw_vers stubbed. Both scripts support only macOS. They run under the system's
+//! sourced copy of the script, against stubs, a loopback server or scratch repositories; the
+//! installer runs whole against a loopback server, with uname, sysctl and sw_vers stubbed. Both scripts support only macOS. They run under the system's
 //! /bin/bash 3.2 and /bin/sh, which release hosts and installing Macs use, and tests that need jq
 //! skip when it is missing.
 #![cfg(target_os = "macos")]
