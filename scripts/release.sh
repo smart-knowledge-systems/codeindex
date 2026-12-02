@@ -80,8 +80,13 @@ parse_args() {
     if $allow_untagged && ! $dry_run; then
         die "--allow-untagged is only valid with --dry-run"
     fi
-    mkdir -p "$out_dir"
-    out_dir=$(cd "$out_dir" && pwd -P)
+    out_dir=$(absolute_dir "$out_dir")
+    scratch_root=$(absolute_dir "$scratch_root")
+}
+
+absolute_dir() {
+    mkdir -p "$1"
+    (cd "$1" && pwd -P)
 }
 
 require_tools() {
@@ -482,6 +487,8 @@ prepare_dirs() {
 
 main() {
     parse_args "$@"
+    # Cargo reads .cargo/config.toml, which fetches the SSH gemlet dependency, from the working directory.
+    cd "$repo"
     check_host
     require_tools
     version=$(read_version)
