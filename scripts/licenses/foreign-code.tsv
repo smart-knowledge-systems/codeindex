@@ -1,7 +1,8 @@
 # Crates that bundle code in another language, reviewed for the notices that code needs.
 # release.sh treats a crate as bundling foreign code when it sets `links`, is named *-sys or
-# *_sys, or ships C, C++, assembly, Objective-C, CUDA or Metal source, and refuses to release
-# while any such crate in a build's graph lacks a row for its exact source.
+# *_sys, or ships C, C++, assembly, Objective-C, CUDA or Metal source or a prebuilt object,
+# library, Metal library or WebAssembly module, and refuses to release while any such crate in a
+# build's graph lacks a row for its exact source.
 #
 # Columns, separated by tabs: crate, source, kind, value.
 #   source  the exact version of a crates.io crate, or the full cargo metadata source of any
@@ -17,6 +18,7 @@ core-foundation-sys	0.8.7	none	Bindings to Apple's CoreFoundation system framewo
 esaxx-rs	0.1.10	text	esaxx.txt
 fancy-regex	0.14.0	none	tests/oniguruma holds C test files that are not built.
 gemlet	git+ssh://git@git.fugl.dev/sks/gemlet?rev=139e9a7fcb2974974f6da756d01a7fd0b2fa1cc2#139e9a7fcb2974974f6da756d01a7fd0b2fa1cc2	none	reference/mlx holds MLX-C headers and Ollama Go wrappers kept for reference and not built; src/mlx_ffi.rs declares the MLX-C ABI, and the MLX build links libmlxc through an rpath into Ollama's runtime, so no MLX code is bundled.
+libloading	0.8.9	none	tests holds prebuilt Windows DLLs that only its tests load; nothing is built or linked from them.
 libsqlite3-sys	0.38.2	text	sqlite.txt
 metal	0.29.0	none	examples holds Metal shaders that are not built.
 onig_sys	69.9.3	file	oniguruma/COPYING

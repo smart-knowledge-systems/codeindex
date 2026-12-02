@@ -467,13 +467,16 @@ standard_license_for() {
 }
 
 # A crate bundles foreign code when it sets links, is named *-sys or *_sys, or ships source in
-# another language; scripts/licenses/foreign-code.tsv records the review of each one.
+# another language or a prebuilt object, library or shader library; scripts/licenses/foreign-code.tsv
+# records the review of each one.
 bundles_foreign_code() {
     local name=$1 links=$2 dir=$3 source
     [[ -z "$links" && "$name" != *-sys && "$name" != *_sys ]] || return 0
     source=$(find "$dir" -type f \( -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.cxx' \
         -o -name '*.h' -o -name '*.hh' -o -name '*.hpp' -o -name '*.S' -o -name '*.s' -o -name '*.asm' \
-        -o -name '*.m' -o -name '*.mm' -o -name '*.cu' -o -name '*.metal' \) -print -quit) ||
+        -o -name '*.m' -o -name '*.mm' -o -name '*.cu' -o -name '*.metal' -o -name '*.a' -o -name '*.o' \
+        -o -name '*.lib' -o -name '*.dylib' -o -name '*.so' -o -name '*.dll' -o -name '*.metallib' \
+        -o -name '*.wasm' \) -print -quit) ||
         die "could not search $dir for foreign source"
     [[ -n "$source" ]]
 }

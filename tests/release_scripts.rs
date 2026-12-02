@@ -441,6 +441,34 @@ fn release_notices_use_shipped_files_then_standard_texts_and_gate_foreign_code()
 }
 
 #[test]
+fn release_notices_gate_crates_that_ship_prebuilt_binaries() {
+    if jq_missing() {
+        return;
+    }
+    for blob in [
+        "lib/libvendor.a",
+        "kernels/default.metallib",
+        "lib/libvendor.dylib",
+    ] {
+        let fixture = NoticeFixture::new(&[Crate {
+            name: "prebuilt",
+            source: None,
+            license: "MIT",
+            links: None,
+            files: &[("LICENSE", "Prebuilt crate license\n"), (blob, "")],
+        }]);
+        let output = fixture.print("");
+        assert!(!output.status.success(), "{blob} passed unreviewed");
+        assert!(
+            stderr(&output).contains("prebuilt 1.0.0 bundles foreign code"),
+            "{}",
+            stderr(&output)
+        );
+        stdout(&fixture.print("prebuilt\t1.0.0\tnone\tThe blob is not linked.\n"));
+    }
+}
+
+#[test]
 fn release_notices_refuse_an_unknown_license_and_a_graph_missing_core_crates() {
     if jq_missing() {
         return;
