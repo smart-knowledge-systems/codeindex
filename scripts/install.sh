@@ -8,7 +8,6 @@ set -eu
 trap 'printf "cidx-install: error: the installer is incomplete; download it again\n" >&2; exit 1' EXIT
 
 DEFAULT_BASE_URL="https://cdn.fugl.dev/cidx"
-OLLAMA_MLX_RUNTIME_DIR="/Applications/Ollama.app/Contents/Resources/mlx_metal_v3"
 
 usage() {
     cat <<'EOF'
@@ -144,6 +143,25 @@ install_files() {
     done
 }
 
+# The installed cidx checks the runtime itself, so the installer holds no copy of the pinned digests.
+report_runtime() {
+    runtime_status=$("$prefix/bin/cidx" runtime status 2>/dev/null) || runtime_status=""
+    case "$runtime_status" in
+    *'"verification": "sha256"'*)
+        say "cidx found an MLX runtime that matches the one it was tested with."
+        ;;
+    *'"verification": "unpinned"'*)
+        say "CIDX_MLX_DIR names the MLX runtime cidx loads; cidx runs it without checking its digests."
+        ;;
+    *)
+        say "cidx found no MLX runtime that matches the one it was tested with: Ollama is missing from"
+        say "/Applications and ~/Applications, or its runtime is from another Ollama version. Run"
+        say "cidx runtime fetch to install the tested runtime. Until then the light model runs on the CPU"
+        say "and the full model refuses to load. cidx runtime status shows what cidx found."
+        ;;
+    esac
+}
+
 report_installed() {
     say "installed $prefix/bin/cidx and its notices in $prefix/share/doc/cidx"
     if installed=$("$prefix/bin/cidx" --version 2>/dev/null); then
@@ -151,11 +169,7 @@ report_installed() {
     else
         say "warning: $prefix/bin/cidx --version failed"
     fi
-    if [ "$build" = mlx ] && [ ! -e "$OLLAMA_MLX_RUNTIME_DIR/libmlxc.dylib" ]; then
-        say "no Ollama MLX runtime in $OLLAMA_MLX_RUNTIME_DIR; run cidx runtime fetch to install"
-        say "the MLX runtime cidx loads. Until then the light model runs on the CPU and the full model"
-        say "refuses to load. cidx runtime status shows which runtime cidx would load."
-    fi
+    [ "$build" != mlx ] || report_runtime
     case ":$PATH:" in
     *":$prefix/bin:"*) ;;
     *) say "add $prefix/bin to PATH, for example: export PATH=\"$prefix/bin:\$PATH\"" ;;

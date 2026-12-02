@@ -1359,6 +1359,41 @@ fn install_reads_the_latest_version_and_installs_the_binary_and_notices() {
 }
 
 #[test]
+fn install_reports_whether_the_installed_cidx_finds_the_tested_runtime() {
+    let missing = Install::new(|_| {});
+    let output = missing.run(&["--base-url", &missing.server.base_url()], &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output)
+            .contains("cidx found no MLX runtime that matches the one it was tested with"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(stderr(&output).contains("Run\ncidx-install: cidx runtime fetch"));
+
+    let matching = Install::with_stage(
+        |stage| {
+            write_executable(
+                &stage.join("bin/cidx"),
+                "#!/bin/sh\nif [ \"$1 $2\" = 'runtime status' ]; then\n\
+                 printf '{\\n  \"runtime\": {\\n    \"verification\": \"sha256\"\\n  }\\n}\\n'\n\
+                 else echo 'cidx 9.9.9 (fixture)'; fi\n",
+            );
+        },
+        |_| {},
+    );
+    let output = matching.run(&["--base-url", &matching.server.base_url()], &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output)
+            .contains("cidx found an MLX runtime that matches the one it was tested with"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!stderr(&output).contains("runtime fetch"));
+}
+
+#[test]
 fn install_accepts_only_https_and_exact_loopback_base_urls() {
     let install = Install::new(|_| {});
     let refused = |url: &str| {

@@ -327,7 +327,7 @@ variant_requirements() {
     minos=$(minimum_macos "$binary") || exit
     printf 'macOS %s or later on Apple Silicon (arm64)\n' "$minos"
     if [[ "$variant" == mlx ]]; then
-        printf 'For MLX: the MLX runtime from Ollama 0.40.19 in /Applications/Ollama.app, or the package cidx runtime fetch installs\n'
+        printf 'For MLX: the MLX runtime cidx was tested with, from Ollama in /Applications or ~/Applications when it matches, or else the package cidx runtime fetch installs\n'
     fi
 }
 
@@ -582,8 +582,10 @@ write_package_readme() {
         printf -- '- %s\n' "$requirement"
     done <<<"$requirements"
     if [[ "$variant" == mlx ]]; then
-        printf '\nThe MLX build starts without an MLX runtime. Without Ollama, run cidx runtime fetch once to\n'
-        printf 'install one; until then the light model runs on the CPU and the full model refuses to load.\n'
+        printf "\nThe MLX build starts without an MLX runtime. It uses Ollama's only when it matches the runtime\n"
+        printf 'cidx was tested with. Without Ollama, or with another Ollama version, run cidx runtime fetch\n'
+        printf 'once; until then the light model runs on the CPU and the full model refuses to load. cidx\n'
+        printf 'runtime status shows which runtime cidx would load.\n'
     fi
     cat <<'EOF'
 
