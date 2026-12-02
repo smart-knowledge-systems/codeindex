@@ -250,7 +250,7 @@ struct Notice {
 /// code from MLX's own sources listed in `packaging/mlx-runtime/README.md`, whose notices Ollama
 /// does not ship.
 #[cfg(feature = "mlx")]
-const NOTICES: [Notice; 10] = [
+const NOTICES: [Notice; 18] = [
     Notice {
         packaged: "LICENSE-mlx",
         ollama: Some("MLX_LICENSE"),
@@ -301,6 +301,46 @@ const NOTICES: [Notice; 10] = [
         ollama: None,
         covers: "NVIDIA Thrust's cexpf in the Metal kernels, Apache License 2.0",
     },
+    Notice {
+        packaged: "LICENSE-pytorch",
+        ollama: None,
+        covers: "PyTorch's Float8 conversion and hypot in the Metal kernels and its erf in MLX's CPU math, BSD-3-Clause",
+    },
+    Notice {
+        packaged: "LICENSE-fastermath",
+        ollama: None,
+        covers: "fastermath's Cephes-derived exp polynomial in MLX's CPU math, BSD-3-Clause",
+    },
+    Notice {
+        packaged: "LICENSE-simd_utils",
+        ollama: None,
+        covers: "simd_utils's Cephes-derived sin and cos in MLX's CPU math, BSD-2-Clause",
+    },
+    Notice {
+        packaged: "LICENSE-neon_mathfun",
+        ollama: None,
+        covers: "Julien Pommier's neon_mathfun, which simd_utils's sin and cos come from, zlib License",
+    },
+    Notice {
+        packaged: "LICENSE-fp16",
+        ollama: None,
+        covers: "the FP16 library's half-precision conversion in MLX's float16 type, MIT License",
+    },
+    Notice {
+        packaged: "LICENSE-numpy",
+        ollama: None,
+        covers: "NumPy's einsum path search, which MLX's einsum follows, BSD-3-Clause",
+    },
+    Notice {
+        packaged: "LICENSE-opt_einsum",
+        ollama: None,
+        covers: "opt_einsum, which NumPy's einsum path search comes from, MIT License",
+    },
+    Notice {
+        packaged: "LICENSE-supervised-lda",
+        ollama: None,
+        covers: "supervised-lda's NumPy file reader, which MLX's .npy loader adapts, MIT License",
+    },
 ];
 #[cfg(feature = "mlx")]
 const NOTICE: &str = "NOTICE.md";
@@ -327,7 +367,32 @@ pub(crate) fn package(
             .find(|dir| mlx_runtime::present(dir).is_ok())
             .ok_or("no Ollama MLX runtime found; pass --from DIR")?,
     };
-    let search: Vec<PathBuf> = std::iter::once(dir.clone())
+    let notice_dir = tempfile::tempdir()?;
+    let notice = notice_dir.path().join(NOTICE);
+    let all = package_files(&dir, files, &notice)?;
+    mlx_runtime::verify(&dir, &PINNED)
+        .map_err(|error| format!("{error}. cidx packages only the runtime it was tested with"))?;
+    std::fs::write(&notice, notice_text(ollama_version(&dir).as_deref()))?;
+    Ok(models::package(
+        None,
+        &all,
+        out,
+        NAME,
+        version,
+        models::ModelMetadata::default(),
+    )?)
+}
+
+/// What a package of the runtime in `dir` holds: its three files, every license in [`NOTICES`]
+/// from `files` or else from beside Ollama's runtime, the provenance notice at `notice` unless
+/// `files` replaces it, and `files`. It names the first license nobody supplied.
+#[cfg(feature = "mlx")]
+fn package_files(
+    dir: &Path,
+    files: &[models::PackageFile],
+    notice: &Path,
+) -> Result<Vec<models::PackageFile>, String> {
+    let search: Vec<PathBuf> = std::iter::once(dir.to_path_buf())
         .chain(dir.parent().map(Path::to_path_buf))
         .collect();
     let named = |path: &str| files.iter().any(|file| file.path() == path);
@@ -356,29 +421,15 @@ pub(crate) fn package(
             missing.packaged,
             dir.display(),
             missing.packaged
-        )
-        .into());
+        ));
     }
-    mlx_runtime::verify(&dir, &PINNED)
-        .map_err(|error| format!("{error}. cidx packages only the runtime it was tested with"))?;
-    let notice_dir = tempfile::tempdir()?;
-    let notice = notice_dir.path().join(NOTICE);
-    std::fs::write(&notice, notice_text(ollama_version(&dir).as_deref()))?;
-    let all: Vec<models::PackageFile> = mlx_runtime::FILES
+    Ok(gemlet::mlx_runtime::FILES
         .into_iter()
         .map(|file| models::PackageFile::new(file, dir.join(file)))
         .chain(shipped)
-        .chain((!named(NOTICE)).then(|| models::PackageFile::new(NOTICE, notice.clone())))
+        .chain((!named(NOTICE)).then(|| models::PackageFile::new(NOTICE, notice.to_path_buf())))
         .chain(files.iter().cloned())
-        .collect();
-    Ok(models::package(
-        None,
-        &all,
-        out,
-        NAME,
-        version,
-        models::ModelMetadata::default(),
-    )?)
+        .collect())
 }
 
 /// Provenance for a package of the pinned runtime, naming the Ollama version it came from when
@@ -407,7 +458,7 @@ fn notice_text(ollama: Option<&str>) -> String {
          - Copied unmodified from {copied}. The libraries are universal (x86_64 and arm64), as Ollama ships them.\n\
          - C API the loading bindings target: {}.\n\n\
          ## Licenses\n\n{licenses}\n\
-         MLX's Metal `erf` follows code Norbert Juffa posted at <https://stackoverflow.com/a/35148199>.\n",
+         MLX's Metal `erf` follows code Norbert Juffa posted at <https://stackoverflow.com/a/35148199>. The CPU `exp`, `sin` and `cos` polynomials come from the Cephes Math Library by Stephen L. Moshier, through fastermath and simd_utils.\n",
         gemlet::mlx_runtime::BINDINGS
     )
 }
@@ -780,12 +831,74 @@ mod tests {
         assert!(notice_text(None).contains("a local runtime directory"));
     }
 
+    /// Every license file under `packaging/mlx-runtime` is one [`NOTICES`] requires, and a
+    /// package built the way its README says lists each of them, and every other notice, in its
+    /// manifest.
     #[test]
-    fn the_licenses_ollama_lacks_ship_in_the_repository() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/mlx-runtime");
-        for notice in NOTICES.iter().filter(|notice| notice.ollama.is_none()) {
-            assert!(root.join(notice.packaged).is_file(), "{}", notice.packaged);
+    fn every_packaging_notice_is_required_and_reaches_the_manifest() {
+        let packaging = Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/mlx-runtime");
+        let mut repository: Vec<String> = std::fs::read_dir(&packaging)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("LICENSE-"))
+            .collect();
+        repository.sort();
+        let mut unshipped: Vec<String> = NOTICES
+            .iter()
+            .filter(|notice| notice.ollama.is_none())
+            .map(|notice| notice.packaged.to_owned())
+            .collect();
+        unshipped.sort();
+        assert_eq!(repository, unshipped);
+
+        let scratch = tempfile::tempdir().unwrap();
+        let runtime = scratch.path().join("Resources/mlx_metal_v3");
+        std::fs::create_dir_all(&runtime).unwrap();
+        for file in gemlet::mlx_runtime::FILES {
+            std::fs::write(runtime.join(file), file).unwrap();
         }
+        for source in NOTICES.iter().filter_map(|notice| notice.ollama) {
+            std::fs::write(scratch.path().join("Resources").join(source), source).unwrap();
+        }
+        let flags: Vec<models::PackageFile> = repository
+            .iter()
+            .map(|name| models::PackageFile::new(name, packaging.join(name)))
+            .collect();
+        let notice = scratch.path().join(NOTICE);
+        std::fs::write(&notice, notice_text(None)).unwrap();
+        let files = package_files(&runtime, &flags, &notice).unwrap();
+        let out = scratch.path().join("out");
+        models::package(
+            None,
+            &files,
+            &out,
+            NAME,
+            VERSION,
+            models::ModelMetadata::default(),
+        )
+        .unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(out.join(NAME).join(VERSION).join("manifest.json")).unwrap(),
+        )
+        .unwrap();
+        let listed: Vec<&str> = manifest["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["path"].as_str().unwrap())
+            .collect();
+        let expected = gemlet::mlx_runtime::FILES
+            .into_iter()
+            .chain(NOTICES.iter().map(|notice| notice.packaged))
+            .chain([NOTICE]);
+        for file in expected {
+            assert_eq!(
+                listed.iter().filter(|listed| **listed == file).count(),
+                1,
+                "{file} in {listed:?}"
+            );
+        }
+        assert_eq!(listed.len(), 3 + NOTICES.len() + 1, "{listed:?}");
     }
 
     /// The search runs in a child process, because a process loads one runtime for life and
