@@ -1,3 +1,7 @@
+mod common;
+
+use common::HermeticEnv;
+
 use std::{fs, path::Path, process::Command};
 
 use serde_json::{Value, json};
@@ -29,6 +33,7 @@ fn offline_scores_rankings_and_fails_incomplete_coverage_unless_allowed() {
     let score = |run: &Value, extra: &[&str]| {
         fs::write(&results, run.to_string()).unwrap();
         Command::new(env!("CARGO_BIN_EXE_cidx"))
+            .hermetic()
             .args(["eval", "--dataset"])
             .arg(&dataset)
             .arg("--results")
@@ -133,6 +138,7 @@ fn live_eval_requires_the_checkout_at_the_labeled_commit_id() {
         )
         .unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_cidx"))
+            .hermetic()
             .args(["eval", "--dataset"])
             .arg(&dataset)
             .arg("--path")

@@ -28,6 +28,8 @@ mod secrets;
 mod source;
 mod storage;
 mod summaries;
+#[cfg(all(test, feature = "inference"))]
+mod test_env;
 mod timestamp;
 mod walker;
 
@@ -43,7 +45,7 @@ use serde::Serialize;
 
 #[derive(Parser)]
 #[command(
-    version,
+    version = env!("CIDX_VERSION"),
     about = "Search tooling for codebases",
     arg_required_else_help = true,
     args_conflicts_with_subcommands = true

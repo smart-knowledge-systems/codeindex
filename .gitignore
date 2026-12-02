@@ -3,3 +3,4 @@
 /.cidx-rust.db-*
 /.cidx-export.db
 /.cidx-export.db-*
+/.wrangler/

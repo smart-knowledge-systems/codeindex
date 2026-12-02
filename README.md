@@ -346,6 +346,49 @@ cargo run --locked -- eval --dataset eval/codeindex-0732641.json --results ranke
 - `resolve` and `cache`.
 - `--read-only`.
 
+## Releases and installation
+
+Tagged releases ship two macOS arm64 builds. `aarch64-apple-darwin-mlx` is built with `--features mlx` and runs both models on MLX where it can. `aarch64-apple-darwin-cpu` is built with `--features inference` and runs the full model on Candle and the light model on the CPU engine. Install the latest MLX build into `~/.local/bin` with:
+
+```sh
+curl -fsSL https://cdn.fugl.dev/cidx/install.sh | sh -s --
+```
+
+The installer accepts `--version X.Y.Z` (default: the version in `latest.json`), `--cpu` for the CPU build, `--prefix DIR` (default `~/.local`), and `--base-url URL` or `CIDX_RELEASE_BASE_URL` for another release host, which must use HTTPS or plain HTTP to exactly `127.0.0.1`, `localhost` or `[::1]` with an optional port, and may not carry userinfo. It downloads the release manifest and tarball, checks the tarball's SHA-256 against the manifest and refuses one holding anything but regular files and directories, installs `bin/cidx` under the prefix and the license, README and third-party notices under `<prefix>/share/doc/cidx`, and never uses sudo. A download of the installer cut short anywhere installs nothing and exits non-zero. It reads the hardware (`hw.optional.arm64`) rather than the shell's architecture, so it installs the native build from a Rosetta shell, refuses every platform other than macOS on Apple Silicon, and refuses a Mac older than the target's `minimum_macos`, or a manifest that names none. Remove cidx by deleting `<prefix>/bin/cidx` and `<prefix>/share/doc/cidx`. As with model fetches, the manifest is unsigned, so the checks give integrity against what the host serves, not proof of who published it, and the binaries are not notarized.
+
+The MLX build does not bundle MLX. It links `libmlxc` through the rpath `/Applications/Ollama.app/Contents/Resources/mlx_metal_v3`, so it needs Ollama installed in `/Applications` and does not start without it, even for `--version`. Use `--cpu` on machines without Ollama. The installer warns when the runtime is missing.
+
+The CDN at `https://cdn.fugl.dev` serves the R2 bucket `fugl-cdn`. Release objects use this layout:
+
+```text
+cidx/install.sh                                         installer, max-age=300
+cidx/releases/latest.json                               {"version", "manifest"}, max-age=300
+cidx/releases/<version>/manifest.json                   release manifest, immutable
+cidx/releases/<version>/cidx-<version>-<target>.tar.gz  one per target, immutable
+```
+
+Each tarball holds `bin/cidx`, `LICENSE`, a `README.md` with the build's requirements, and `THIRD-PARTY-LICENSES.txt`. That file holds, for every Rust crate linked into the binary, every license, copying, notice or copyright file in the crate's package under its path there, including nested ones such as the Unicode data license in `regex-syntax`, but not those under `tests`, `benches`, `examples`, `fuzz`, `target` or `node_modules`, which never reach the library. A crate without such a file at its root also gets its declared license's standard text. Proc-macro crates, and crates that only proc-macros use, run in the compiler and are left out. The file also holds the notices for the C, C++, assembly or Metal code each crate bundles, such as Oniguruma in `onig_sys`, SQLite's public-domain dedication in `libsqlite3-sys`, and MLX and ggml kernels in `candle-metal-kernels`. `scripts/licenses/foreign-code.tsv` lists every crate that sets `links`, is named `*-sys`, or ships source in another language or a prebuilt object, library, Metal library or WebAssembly module, with the notice files its bundled code needs or why it needs none. The release refuses a build whose graph holds such a crate without a row for its exact source, which is the version of a crates.io crate and the full cargo source of any other crate, naming the commit of a git dependency. A dependency update, including a git dependency that moves to another commit under the same version, therefore means reviewing the new code. The release manifest records `name`, `version`, the full `git_sha`, `built_at` in UTC, and under `targets` each target's `file`, `sha256`, byte `size`, `features`, `minimum_macos` and `requirements`. `latest.json` names the default version and its manifest URL, and the installer reads only its `version`, so a `--base-url` override stays on that host. Published versions are immutable and cached for a year, so fix a bad release with a new version.
+
+### Cutting a release
+
+1. Bump `version` in `Cargo.toml` and `Cargo.lock` through a normal PR to `rust/main`.
+2. Tag the merged commit `v<version>` on `rust/main` and push the tag to `origin`.
+3. With that commit checked out and a clean tree, run `scripts/release.sh` on an Apple Silicon Mac with Ollama installed, `jq`, and `wrangler` logged in to the account that owns `fugl-cdn`.
+
+The script refuses unless HEAD carries the tag locally and on `origin`, HEAD is reachable from `origin/rust/main`, the tree is clean, and `cdn.fugl.dev` answers 404 to a HEAD request for each of the version's release files. It builds both targets with `--release --locked` into `target/release-build/<variant>`, sets `CIDX_BUILD_COMMIT` so `cidx --version` reports the commit, and leaves out `MLX_LIB_DIR` so the MLX build keeps the Ollama rpath. It checks each binary's linked libraries and version line, packages and unpacks each tarball, and writes the CDN tree under `target/release-dist`. It then uploads the tarballs and the release manifest last with `Cache-Control: public, max-age=31536000, immutable`, downloads each tarball back from `cdn.fugl.dev` to check its SHA-256 and version, runs the new installer against the uploaded release for both targets, and only then uploads `install.sh` and `latest.json` with `max-age=300`. A failure before that last step leaves `latest.json` on the previous release. A run that leaves `latest.json` where it is uploads no `install.sh` either, so the published installer is always one that was checked against the version `latest.json` names. It never puts a release file the CDN already serves. `install.sh` and `latest.json` are separate uploads, installer first, so between them the new installer serves the previous default version.
+
+`latest.json` moves only forward: the script reads the published one and moves it only to a version that semantic-version precedence orders at or above it, and to a version with a prerelease part only with `--latest`. Otherwise the run publishes the version and leaves `latest.json` and `install.sh` where they are, so installing it takes `--version`.
+
+Wrangler takes its account and target from config files and variables, so before building, the script refuses a `wrangler.toml`, `wrangler.json`, `wrangler.jsonc` or `.wrangler/deploy/config.json` in its scratch directory or any parent, and any `CLOUDFLARE_*` or `WRANGLER_*` variable other than `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. It runs wrangler from an empty scratch directory.
+
+The build runs under `env -i` and keeps only `HOME`, `PATH`, `TMPDIR`, `USER`, `LOGNAME`, `CARGO_HOME`, `RUSTUP_HOME` and `SSH_AUTH_SOCK` from the caller, so variables such as `RUSTFLAGS`, `CFLAGS`, `CC`, `MLX_LIB_DIR` or `CARGO_BUILD_TARGET` cannot reach it. It sets `CARGO_ENCODED_RUSTFLAGS` empty, which cargo prefers to every `rustflags` setting in its config files, including `target.<triple>.rustflags` in `~/.cargo/config.toml`, sets `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER` empty to disable a configured wrapper, passes `--target` and `--target-dir`, and sets `SOURCE_DATE_EPOCH` to the commit time. Other cargo config settings, such as a linker or profile override in `~/.cargo/config.toml`, still apply, so keep them off the release host. Packaging fixes file modes, owners and mtimes and compresses with `gzip -n`, so the same binaries always give byte-identical tarballs. A failed `cargo metadata` or `otool` call, or notices that miss a crate in the graph, stop the release instead of shipping an incomplete notice file or an unchecked binary.
+
+`--dry-run` builds, packages and writes the CDN tree, and prints the uploads instead of making them. `--allow-untagged` skips the tag and `rust/main` checks and is accepted only with `--dry-run`. `--skip-build` repackages the binaries an earlier run built, after checking that they report this commit. `--latest` points `latest.json` at a prerelease. `--out DIR` moves the CDN tree. Each run keeps `TMPDIR`, staging and verification files in a fresh `cidx-release.*` directory under `CIDX_RELEASE_SCRATCH`, which defaults to `target`, and removes it on exit. To test the installer against a dry run, serve the `--out` directory over loopback HTTP and run `scripts/install.sh --base-url http://127.0.0.1:<port>/cidx --version <version> --prefix <scratch>`.
+
+#### Recovering a failed release
+
+A run that fails after its first release upload leaves the version partly published, and a plain rerun refuses it. Finish it with `scripts/release.sh --resume` on the same commit and with the same `--out`, since the CDN tree that run wrote is the source. Resume checks that the tree's manifest names this version and commit and that its tarballs match it, uploads only the release files the CDN lacks, keeps each file the CDN already serves after checking that it matches the local copy byte for byte, and then verifies the release, runs the installer and publishes `install.sh` and `latest.json` when `latest.json` moves, so it also finishes a run that failed during verification or the last uploads. When the local tree is gone, or a published file differs from it, the version cannot be finished: leave it unpublished in `latest.json` and release the fix as a new version.
+
 ## Development
 
 The minimum Rust version is 1.91.
@@ -361,3 +404,5 @@ cargo test --workspace --locked --features mlx
 ```
 
 `cargo lint` runs Clippy on all workspace targets with the lockfile enforced and warnings denied. Rustfmt uses the 2024 style edition. The default build leaves out model loading, search, indexing and the MCP server, so the last two commands check them with `mlx` on Apple Silicon. On other platforms, run the same two commands with `--features inference` instead.
+
+`cargo test` on macOS also runs `tests/release_scripts.rs`, which exercises `scripts/release.sh` and `scripts/install.sh` offline: release functions from a sourced copy of the script with stubbed `curl`, `wrangler`, `otool` and `cargo`, or with real `curl` against a loopback server and real `git` against scratch repositories, and the installer whole against a loopback server with stubbed `uname`, `sysctl` and `sw_vers`. The scripts run under `/bin/bash` 3.2 and `/bin/sh`, curl reaches the loopback servers with every proxy variable cleared, and tests that need `jq` skip with a message when it is missing. The tests remove every `CIDX_*`, `QQI_*`, `GEMMA_*` and `GEMLET_*` variable from the commands they run, so a shell that exports cidx settings does not change their results.

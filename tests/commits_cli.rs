@@ -1,3 +1,7 @@
+mod common;
+
+use common::HermeticEnv;
+
 use std::path::Path;
 use std::process::Command;
 
@@ -45,6 +49,7 @@ fn commit_subjects_are_redacted_before_cli_output() {
     );
 
     let output = Command::new(env!("CARGO_BIN_EXE_cidx"))
+        .hermetic()
         .args(["commits", "--limit", "2"])
         .arg(root)
         .env("GIT_DIR", root.join("unrelated-git-directory"))
@@ -88,6 +93,7 @@ fn dry_run_chunks_only_sources_that_pass_secret_scanning() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/word-level-tokenizer.json");
 
     let output = Command::new(env!("CARGO_BIN_EXE_cidx"))
+        .hermetic()
         .args(["index", "--dry-run", "--tokenizer"])
         .arg(tokenizer)
         .arg(root)
@@ -122,6 +128,7 @@ fn distinguishes_an_unborn_repository_from_an_invalid_root() {
     let directory = tempfile::tempdir().unwrap();
     let run = || {
         Command::new(env!("CARGO_BIN_EXE_cidx"))
+            .hermetic()
             .arg("commits")
             .arg(directory.path())
             .env(

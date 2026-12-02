@@ -1,3 +1,7 @@
+mod common;
+
+use common::HermeticEnv;
+
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -49,6 +53,7 @@ fn walks_and_scans_without_returning_credentials() {
     std::os::unix::fs::symlink(root.join("root-blocked.rs"), root.join("link.rs")).unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_cidx"))
+        .hermetic()
         .arg("scan")
         .current_dir(root)
         .output()
@@ -94,6 +99,7 @@ fn walks_and_scans_without_returning_credentials() {
     );
 
     let administrative_root = Command::new(env!("CARGO_BIN_EXE_cidx"))
+        .hermetic()
         .arg("scan")
         .arg(root.join(".git"))
         .output()

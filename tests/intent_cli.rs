@@ -1,3 +1,7 @@
+mod common;
+
+use common::HermeticEnv;
+
 use std::{
     path::{Path, PathBuf},
     process::{Command, Output},
@@ -18,6 +22,7 @@ const GIT_LOCATION_VARIABLES: &[&str] = &[
 
 fn command(program: &str) -> Command {
     let mut command = Command::new(program);
+    command.hermetic();
     for name in GIT_LOCATION_VARIABLES {
         command.env_remove(name);
     }

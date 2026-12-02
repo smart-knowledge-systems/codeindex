@@ -1,7 +1,12 @@
+mod common;
+
+use common::HermeticEnv;
+
 use std::{path::Path, process::Command};
 
 fn initialize(path: &Path) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_cidx"))
+        .hermetic()
         .args(["init", "--db"])
         .arg(path)
         .output()
