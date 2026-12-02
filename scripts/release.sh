@@ -18,7 +18,7 @@ readonly NOTICE_SEPARATOR="=====================================================
 readonly REQUIRED_NOTICE_CRATES=(clap gemlet rusqlite serde tree-sitter)
 readonly PACKAGE_ENTRIES="LICENSE README.md THIRD-PARTY-LICENSES.txt bin/ bin/cidx "
 # The only caller variables the build keeps: what cargo, rustup and an SSH git fetch need. Any
-# other, such as RUSTFLAGS, CFLAGS, CC or MLX_LIB_DIR, could change what the binary contains.
+# other, such as RUSTFLAGS, CFLAGS, CC or CARGO_BUILD_TARGET, could change what the binary contains.
 readonly BUILD_ENVIRONMENT=(HOME PATH TMPDIR USER LOGNAME CARGO_HOME RUSTUP_HOME SSH_AUTH_SOCK)
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
