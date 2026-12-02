@@ -80,6 +80,33 @@ fn remove_deletes_an_installed_package_and_refuses_one_that_is_not() {
         "{}",
         stderr(&again)
     );
+    let stage = package.parent().unwrap().join(".fetch-interrupted");
+    fs::create_dir_all(&stage).unwrap();
+    fs::write(stage.join("libmlx.dylib"), b"partial").unwrap();
+    let staged = json(
+        &cidx(data.path())
+            .args(["runtime", "remove", "--staged"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        staged["removed"],
+        serde_json::json!([stage.to_str().unwrap()])
+    );
+    assert!(!stage.exists());
+    let nothing = json(
+        &cidx(data.path())
+            .args(["runtime", "remove", "--staged"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(nothing["removed"], serde_json::json!([]));
+    let both = cidx(data.path())
+        .args(["runtime", "remove", PACKAGE[1], "--staged"])
+        .output()
+        .unwrap();
+    assert!(!both.status.success());
+
     let escape = cidx(data.path())
         .args(["runtime", "remove", ".."])
         .output()

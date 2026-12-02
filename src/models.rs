@@ -417,6 +417,31 @@ impl Cache {
         Ok(path)
     }
 
+    /// Deletes the staging directories that interrupted fetches of `name` left. A fetch still
+    /// running would lose its download, so call it only when none is.
+    pub(crate) fn remove_staged(&self, name: &str) -> io::Result<Vec<PathBuf>> {
+        if !valid_id(name) {
+            return Err(invalid("invalid name"));
+        }
+        let Some(versions) = self
+            .open_models()?
+            .map(|models| open_optional_dir(&models, name))
+            .transpose()?
+            .flatten()
+        else {
+            return Ok(Vec::new());
+        };
+        let path = self.data_dir.join(self.kind).join(name);
+        let stages = names(&versions, |entry| entry.starts_with(STAGING_PREFIX))?;
+        for stage in &stages {
+            versions.remove_dir_all(stage)?;
+        }
+        if !stages.is_empty() {
+            sync_dir(&path)?;
+        }
+        Ok(stages.iter().map(|stage| path.join(stage)).collect())
+    }
+
     fn open_models(&self) -> io::Result<Option<Dir>> {
         match Dir::open_ambient_dir(&self.data_dir, ambient_authority()) {
             Ok(data) => open_optional_dir(&data, self.kind),

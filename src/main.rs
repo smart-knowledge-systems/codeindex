@@ -642,10 +642,16 @@ enum RuntimeCommand {
     Status,
     /// Verify all cached runtime packages and fail if any is invalid.
     Verify,
-    /// Delete a fetched runtime package from the data directory.
+    /// Delete a fetched runtime package, or what interrupted fetches left, from the data
+    /// directory.
     Remove {
         /// The package version, such as mlx-c-0.8.0-1.
-        version: String,
+        #[arg(required_unless_present = "staged", conflicts_with = "staged")]
+        version: Option<String>,
+        /// Delete the staging directories of interrupted fetches instead. Run it only while no
+        /// fetch is running.
+        #[arg(long)]
+        staged: bool,
     },
     /// Write an MLX runtime as <out>/mlx/<version>/ with a manifest that fetch accepts.
     #[cfg(feature = "mlx")]
@@ -678,6 +684,12 @@ struct RuntimeRemoved {
     version: String,
     path: PathBuf,
     removed: bool,
+}
+
+#[derive(Serialize)]
+struct StagedRemoved {
+    name: &'static str,
+    removed: Vec<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -1682,7 +1694,10 @@ fn run_runtime(command: RuntimeCommand) -> Result<(), Box<dyn Error>> {
             cached: cache()?.status()?,
         }),
         RuntimeCommand::Verify => verify_cache(&cache()?, "runtime", "cidx runtime fetch"),
-        RuntimeCommand::Remove { version } => {
+        RuntimeCommand::Remove {
+            version: Some(version),
+            ..
+        } => {
             let path = cache()?.remove(runtime::NAME, &version)?;
             write_report(&RuntimeRemoved {
                 name: runtime::NAME,
@@ -1691,6 +1706,10 @@ fn run_runtime(command: RuntimeCommand) -> Result<(), Box<dyn Error>> {
                 removed: true,
             })
         }
+        RuntimeCommand::Remove { version: None, .. } => write_report(&StagedRemoved {
+            name: runtime::NAME,
+            removed: cache()?.remove_staged(runtime::NAME)?,
+        }),
         #[cfg(feature = "mlx")]
         RuntimeCommand::Package {
             from,
