@@ -335,8 +335,8 @@ impl LightDevice {
         requested: QqiDevice,
         workload: Workload,
     ) -> Result<(&'static str, Option<&'static str>), String> {
-        use crate::model::{device_name, light_device, mlx_fallback};
-        let device = light_device(requested, workload)?;
+        use crate::model::{device_name, mlx_fallback, planned_light_device};
+        let device = planned_light_device(requested, workload)?;
         Ok((
             device_name(device),
             mlx_fallback(requested, device).map(device_name),
@@ -639,12 +639,13 @@ impl Setup {
     }
 
     /// Setup fetches the MLX runtime when an `mlx` build would use MLX for these models and no
-    /// runtime loads, so indexing never runs on the CPU only for want of a download.
+    /// runtime matches, so indexing never runs on the CPU only for want of a download. It checks
+    /// without loading, and never fetches a package that a set `CIDX_MLX_DIR` would not use.
     #[cfg(feature = "mlx")]
     fn needs_runtime(&self, models: &crate::model_settings::ModelSettings) -> io::Result<bool> {
         let device = qqi_device()?.value;
         let uses = crate::runtime::mlx_use(models, self.local.model_dir.as_deref(), device);
-        Ok(uses != crate::runtime::MlxUse::Unused && crate::runtime::resolve().is_err())
+        Ok(uses != crate::runtime::MlxUse::Unused && crate::runtime::probe().wants_package())
     }
 
     #[cfg(all(feature = "inference", not(feature = "mlx")))]
@@ -718,12 +719,14 @@ impl Setup {
 
     #[cfg(feature = "inference")]
     fn apply(&self, location: &location::Location, plan: SetupPlan) -> Result<(), Box<dyn Error>> {
+        #[cfg(feature = "mlx")]
         if plan.fetch_runtime {
-            models::Cache::runtimes_from_env()?.fetch(
+            models::Cache::runtimes_from_env()?.fetch_checked(
                 crate::runtime::NAME,
                 crate::runtime::VERSION,
                 &crate::runtime::base_url(None)?,
                 None,
+                crate::runtime::check_package,
             )?;
             write_text("Fetched the MLX runtime.\n")?;
         }

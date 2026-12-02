@@ -52,3 +52,8 @@ libc = "0.2"
 
 [dev-dependencies]
 sqlite-vec = "0.1.7"
+
+# An mlx build hashes the 200 MB MLX runtime before loading it. Unoptimized SHA-256 takes
+# seconds, enough to time out MCP and CLI tests in debug builds.
+[profile.dev.package.sha2]
+opt-level = 3

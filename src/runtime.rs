@@ -1,13 +1,15 @@
 //! The MLX runtime an `mlx` build loads at run time: which one, from where, and how cidx
 //! packages and fetches its own copy.
 //!
-//! [`resolve`] is the one place that picks a runtime. It tries `CIDX_MLX_DIR` alone when set,
-//! and otherwise gemlet's search (`GEMLET_MLX_DIR` or Ollama) followed by the verified package
-//! in `<data-dir>/runtimes/mlx/<VERSION>`. It never downloads: only `cidx runtime fetch` and
-//! `cidx setup` do, because a runtime is about 200 MB.
+//! cidx runs only the runtime it was tested with. [`PINNED`] holds the SHA-256 of its three
+//! files, and every candidate except an explicit `CIDX_MLX_DIR` is hashed against it before
+//! anything opens it. [`resolve`] loads the first match; [`probe`] finds it without loading, for
+//! commands that only report. Neither downloads: only `cidx runtime fetch` and `cidx setup` do,
+//! because a runtime is about 200 MB.
 
 #[cfg(feature = "mlx")]
 use std::path::{Path, PathBuf};
+#[cfg(feature = "mlx")]
 use std::{env, io};
 
 use serde::Serialize;
@@ -27,11 +29,34 @@ pub(crate) const VERSION: &str = "mlx-c-0.8.0-1";
 /// Names the one runtime directory to use, replacing every other location.
 #[cfg(feature = "mlx")]
 pub(crate) const DIR_ENV: &str = "CIDX_MLX_DIR";
+#[cfg(feature = "mlx")]
 pub(crate) const DEFAULT_BASE_URL: &str = "https://cdn.fugl.dev/runtimes";
 #[cfg(feature = "mlx")]
 pub(crate) const FETCH_HINT: &str = "Run cidx runtime fetch to install one";
 
-/// Where the loaded runtime came from.
+/// The runtime this cidx was tested with: Ollama 0.40.19's `mlx_metal_v3`, packaged unmodified
+/// as `mlx/mlx-c-0.8.0-1`. Changing a digest changes the native code every `mlx` build runs, so
+/// it needs a golden-test run on the new runtime and a new package version.
+#[cfg(feature = "mlx")]
+pub(crate) const PINNED: [gemlet::mlx_runtime::PinnedFile<'static>; 3] = [
+    gemlet::mlx_runtime::PinnedFile {
+        file: "libmlxc.dylib",
+        sha256: "3ec7fb674c999690b173fa8d31e4974414810fe018bf755d035c83c7582fbf4a",
+    },
+    gemlet::mlx_runtime::PinnedFile {
+        file: "libmlx.dylib",
+        sha256: "ffa2fb098241fb229d1870b6c7bed2b88c15bb41e94cdb66b1548487cadd2d5e",
+    },
+    gemlet::mlx_runtime::PinnedFile {
+        file: "mlx.metallib",
+        sha256: "9a5196fef4f35497f0faceabfc47fe7188e78b0f2bb79fcd0349fdc640288977",
+    },
+];
+/// What the pinned runtime's `mlx_version` reports.
+#[cfg(feature = "mlx")]
+pub(crate) const PINNED_MLX_VERSION: &str = "0.32.4-82-gfc344c9";
+
+/// Where a runtime came from.
 #[cfg(feature = "mlx")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RuntimeOrigin {
@@ -51,10 +76,25 @@ impl RuntimeOrigin {
             Self::DataDir => "cidx data dir",
         }
     }
+
+    /// Only a runtime the user names in `CIDX_MLX_DIR` runs without matching [`PINNED`].
+    fn pinned(self) -> bool {
+        self != Self::CidxDir
+    }
+
+    fn describe(self) -> &'static str {
+        match self {
+            Self::CidxDir => "the MLX runtime in CIDX_MLX_DIR",
+            Self::GemletDir => "the MLX runtime in GEMLET_MLX_DIR",
+            Self::Ollama => "Ollama's MLX runtime",
+            Self::DataDir => "cidx's MLX runtime package",
+        }
+    }
 }
 
 /// The runtime base URL: the flag, then the `runtimes` sibling of `CIDX_MODEL_BASE_URL`, then
 /// the CDN default.
+#[cfg(feature = "mlx")]
 pub(crate) fn base_url(flag: Option<String>) -> io::Result<String> {
     if let Some(url) = flag {
         return Ok(url);
@@ -69,6 +109,7 @@ pub(crate) fn base_url(flag: Option<String>) -> io::Result<String> {
 }
 
 /// `https://host/models` becomes `https://host/runtimes`, and a URL without a path gains one.
+#[cfg(feature = "mlx")]
 fn sibling(model_base: &str) -> String {
     let trimmed = model_base.trim_end_matches('/');
     let path_start = trimmed
@@ -95,6 +136,7 @@ pub(crate) enum MlxUse {
 
 /// Whether `models` need MLX. A model that is not installed and is not the default counts as
 /// light, since only the cache can supply it and its manifest is unknown until it is fetched.
+/// `--model-dir` always loads as the full model.
 #[cfg(feature = "mlx")]
 pub(crate) fn mlx_use(
     models: &ModelSettings,
@@ -118,15 +160,28 @@ pub(crate) fn mlx_use(
     }
 }
 
-/// The runtime `cidx config` and `cidx doctor` report, from [`resolve`].
+/// The runtime `cidx config`, `cidx doctor` and `cidx runtime status` report. It comes from the
+/// runtime this process loaded, or else from [`probe`], so reporting never loads a runtime.
 #[derive(Debug, Serialize)]
 pub(crate) struct RuntimeReport {
     value: Option<String>,
     source: String,
+    /// `sha256` when the files match the runtime this cidx was tested with, `unpinned` for a
+    /// `CIDX_MLX_DIR` runtime, which cidx trusts without checking.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verification: Option<&'static str>,
+    /// Whether this process loaded it. A report from a fresh process checked it without loading.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    loaded: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     mlx_version: Option<String>,
     /// The package `cidx runtime fetch` installs, as `name/version`.
     package: String,
+    /// Runtimes passed over because they differ from the tested one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    skipped: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -135,28 +190,17 @@ impl RuntimeReport {
     pub(crate) fn current() -> Self {
         let package = format!("{NAME}/{VERSION}");
         #[cfg(feature = "mlx")]
-        return match resolve() {
-            Ok(runtime) => Self {
-                value: Some(runtime.dir.to_string_lossy().into_owned()),
-                source: runtime.origin.name().to_owned(),
-                mlx_version: Some(runtime.mlx_version.clone()),
-                package,
-                error: None,
-            },
-            Err(error) => Self {
-                value: None,
-                source: "none".to_owned(),
-                mlx_version: None,
-                package,
-                error: Some(error.to_string()),
-            },
-        };
+        return resolution::report(package);
         #[cfg(not(feature = "mlx"))]
         Self {
             value: None,
             source: "unused: this build has no MLX".to_owned(),
+            verification: None,
+            loaded: None,
             mlx_version: None,
             package,
+            skipped: Vec::new(),
+            warning: None,
             error: None,
         }
     }
@@ -164,20 +208,34 @@ impl RuntimeReport {
     /// A line for `cidx doctor`: where the runtime loads from, or why none does.
     #[cfg(feature = "mlx")]
     pub(crate) fn summary(&self) -> Result<String, String> {
-        match (&self.value, &self.error) {
-            (Some(dir), _) => Ok(format!(
-                "MLX {} from {} ({dir})",
+        match (&self.value, &self.error, self.verification) {
+            (Some(dir), _, Some("unpinned")) => Ok(format!(
+                "unpinned runtime from {DIR_ENV} ({dir}), not verified until use; no other place was tried"
+            )),
+            (Some(dir), _, _) => Ok(format!(
+                "MLX {} from {} ({dir}), matching the tested runtime's SHA-256 digests",
                 self.mlx_version.as_deref().unwrap_or("unknown"),
                 self.source
             )),
-            (None, Some(error)) => Err(error.clone()),
-            (None, None) => Err(self.source.clone()),
+            (None, Some(error), _) => Err(error.clone()),
+            (None, None, _) => Err(self.source.clone()),
         }
     }
 }
 
 #[cfg(feature = "mlx")]
-pub(crate) use resolution::resolve;
+pub(crate) use resolution::{probe, resolve};
+
+/// Refuses a fetched runtime package whose files differ from [`PINNED`], so `fetch` never
+/// installs a runtime this cidx would refuse to load.
+#[cfg(feature = "mlx")]
+pub(crate) fn check_package(dir: &Path) -> io::Result<()> {
+    gemlet::mlx_runtime::verify(dir, &PINNED).map_err(|error| {
+        io::Error::other(format!(
+            "{error}. This cidx loads only the runtime it was tested with; remove the package with cidx runtime remove and fetch it from a host that serves that runtime"
+        ))
+    })
+}
 
 /// License files Ollama ships beside its runtime, and their names in a runtime package. MLX
 /// compiles in metal-cpp, fmt and nlohmann/json.
@@ -196,8 +254,9 @@ const REQUIRED_NOTICES: [&str; 2] = ["LICENSE-mlx", "LICENSE-mlx-c"];
 const NOTICE: &str = "NOTICE.md";
 
 /// Packages the runtime in `from`, or Ollama's when absent, as `<out>/mlx/<version>/` with
-/// Ollama's license files, a generated provenance notice and `files`. It refuses a runtime this
-/// build cannot load, so a published package always matches the bindings that will load it.
+/// Ollama's license files, a generated provenance notice and `files`. It refuses a runtime that
+/// differs from [`PINNED`] without loading it, so a published package always holds the tested
+/// runtime.
 #[cfg(feature = "mlx")]
 pub(crate) fn package(
     from: Option<&Path>,
@@ -216,7 +275,8 @@ pub(crate) fn package(
             .find(|dir| mlx_runtime::present(dir).is_ok())
             .ok_or("no Ollama MLX runtime found; pass --from DIR")?,
     };
-    let info = mlx_runtime::load(&dir)?;
+    mlx_runtime::verify(&dir, &PINNED)
+        .map_err(|error| format!("{error}. cidx packages only the runtime it was tested with"))?;
     let search: Vec<PathBuf> = std::iter::once(dir.clone())
         .chain(dir.parent().map(Path::to_path_buf))
         .collect();
@@ -232,9 +292,9 @@ pub(crate) fn package(
         .collect();
     let notice_dir = tempfile::tempdir()?;
     let notice = notice_dir.path().join(NOTICE);
-    std::fs::write(&notice, notice_text(&dir, &info.mlx_version, &notices))?;
+    std::fs::write(&notice, notice_text(&dir, PINNED_MLX_VERSION, &notices))?;
     let named = |path: &str| files.iter().any(|file| file.path() == path);
-    let all: Vec<models::PackageFile> = gemlet::mlx_runtime::FILES
+    let all: Vec<models::PackageFile> = mlx_runtime::FILES
         .into_iter()
         .map(|file| models::PackageFile::new(file, dir.join(file)))
         .chain(
@@ -311,11 +371,18 @@ fn ollama_version(dir: &Path) -> Option<String> {
 
 #[cfg(feature = "mlx")]
 mod resolution {
-    use std::{fmt, path::PathBuf, sync::OnceLock};
+    use std::{
+        fmt,
+        path::{Path, PathBuf},
+        sync::OnceLock,
+    };
 
-    use gemlet::mlx_runtime::{self, RuntimeSource};
+    use gemlet::mlx_runtime::{self, PinnedFile, RuntimeError, RuntimeInfo, RuntimeSource};
 
-    use super::{DIR_ENV, FETCH_HINT, NAME, RuntimeOrigin, VERSION};
+    use super::{
+        DIR_ENV, FETCH_HINT, NAME, PINNED, PINNED_MLX_VERSION, RuntimeOrigin, RuntimeReport,
+        VERSION,
+    };
     use crate::models::Cache;
 
     /// The runtime this process loaded.
@@ -326,81 +393,288 @@ mod resolution {
         pub(crate) mlx_version: String,
     }
 
-    /// No runtime loaded, with what cidx found instead.
-    #[derive(Debug)]
-    pub(crate) struct Unavailable(String);
+    /// No runtime loaded, with what cidx found instead and what to do about it.
+    #[derive(Clone, Debug)]
+    pub(crate) struct Unavailable {
+        reason: String,
+        hint: &'static str,
+    }
 
     impl fmt::Display for Unavailable {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "no usable MLX runtime: {}. {FETCH_HINT}", self.0)
+            write!(f, "no usable MLX runtime: {}. {}", self.reason, self.hint)
         }
     }
 
     impl std::error::Error for Unavailable {}
 
-    static RESOLVED: OnceLock<Resolved> = OnceLock::new();
+    /// A directory to try.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct Candidate {
+        pub(super) origin: RuntimeOrigin,
+        pub(super) dir: PathBuf,
+    }
 
-    /// Loads the first usable runtime in cidx's order, or returns the one already loaded. A
-    /// failure is not remembered, so a later call finds a runtime installed in between.
-    pub(crate) fn resolve() -> Result<&'static Resolved, Unavailable> {
-        if let Some(resolved) = RESOLVED.get() {
-            return Ok(resolved);
-        }
-        let (candidates, mut unusable) = candidates();
+    /// The first usable candidate with what using it returned, and notes on the candidates the
+    /// search passed over.
+    pub(super) struct Search<T> {
+        pub(super) found: Result<(Candidate, T), Unavailable>,
+        pub(super) skipped: Vec<String>,
+    }
+
+    /// Tries `candidates` in order with `attempt`. A pinned candidate that is absent or differs
+    /// from its pins passes to the next; one that matches but fails to load ends the search,
+    /// since every later pinned candidate holds the same bytes. A `CIDX_MLX_DIR` candidate is
+    /// the only one, so any failure there ends it. `unlocated` notes candidates that could not
+    /// be named at all.
+    pub(super) fn search<T>(
+        candidates: &[Candidate],
+        unlocated: Vec<String>,
+        mut attempt: impl FnMut(&Candidate) -> Result<T, RuntimeError>,
+    ) -> Search<T> {
+        let mut skipped = unlocated;
         let mut searched = Vec::new();
-        for (origin, dir) in candidates {
-            match mlx_runtime::load(&dir) {
-                Ok(info) => {
-                    let resolved = Resolved {
-                        dir: info.dir.clone(),
-                        origin,
-                        mlx_version: info.mlx_version.clone(),
+        for candidate in candidates {
+            let error = match attempt(candidate) {
+                Ok(value) => {
+                    return Search {
+                        found: Ok((candidate.clone(), value)),
+                        skipped,
                     };
-                    return Ok(RESOLVED.get_or_init(|| resolved));
                 }
-                Err(error) if error.is_unavailable() => searched.push(dir.display().to_string()),
-                Err(error) => {
-                    unusable.get_or_insert_with(|| error.to_string());
+                Err(error) => error,
+            };
+            if !candidate.origin.pinned() {
+                return Search {
+                    found: Err(Unavailable {
+                        reason: format!(
+                            "{DIR_ENV} is set, so cidx tried only {} and no other place: {error}",
+                            candidate.dir.display()
+                        ),
+                        hint: "Unset CIDX_MLX_DIR to use Ollama's runtime or the package cidx runtime fetch installs",
+                    }),
+                    skipped,
+                };
+            }
+            match error {
+                error if error.is_unavailable() => {
+                    searched.push(candidate.dir.display().to_string());
+                }
+                RuntimeError::Mismatch { .. }
+                | RuntimeError::Incomplete { .. }
+                | RuntimeError::Unreadable { .. } => skipped.push(skip_note(candidate, &error)),
+                error => {
+                    return Search {
+                        found: Err(Unavailable {
+                            reason: error.to_string(),
+                            hint: "Its files match the tested runtime, so fetching it again will not help",
+                        }),
+                        skipped,
+                    };
                 }
             }
         }
-        Err(Unavailable(unusable.unwrap_or_else(|| {
-            format!("none found in {}", searched.join(", "))
-        })))
+        let reason = skipped
+            .iter()
+            .cloned()
+            .chain((!searched.is_empty()).then(|| format!("none found in {}", searched.join(", "))))
+            .collect::<Vec<_>>()
+            .join("; ");
+        Search {
+            found: Err(Unavailable {
+                reason,
+                hint: FETCH_HINT,
+            }),
+            skipped,
+        }
     }
 
-    /// The directories to try in order, and a reason the cidx package is unusable, if it is.
-    fn candidates() -> (Vec<(RuntimeOrigin, PathBuf)>, Option<String>) {
+    fn skip_note(candidate: &Candidate, error: &RuntimeError) -> String {
+        let note = format!(
+            "{} differs from the tested one, so cidx skipped it without loading it ({error})",
+            candidate.origin.describe()
+        );
+        match candidate.origin {
+            RuntimeOrigin::DataDir => {
+                format!("{note}; remove it with cidx runtime remove {VERSION} and fetch it again")
+            }
+            _ => note,
+        }
+    }
+
+    /// Hashes a pinned candidate before opening it. A `CIDX_MLX_DIR` runtime opens as it is.
+    pub(super) fn load(
+        candidate: &Candidate,
+        pins: &[PinnedFile<'_>],
+    ) -> Result<&'static RuntimeInfo, RuntimeError> {
+        if candidate.origin.pinned() {
+            mlx_runtime::load_verified(&candidate.dir, pins)
+        } else {
+            mlx_runtime::load(&candidate.dir)
+        }
+    }
+
+    /// Checks a candidate as [`load`] would, without opening anything.
+    fn check(candidate: &Candidate, pins: &[PinnedFile<'_>]) -> Result<(), RuntimeError> {
+        if candidate.origin.pinned() {
+            mlx_runtime::verify(&candidate.dir, pins)
+        } else {
+            mlx_runtime::present(&candidate.dir)
+        }
+    }
+
+    /// The directories to try in order, as absolute paths, and why cidx's package could not be
+    /// located when it cannot.
+    fn located() -> (Vec<Candidate>, Vec<String>) {
+        let absolute = |dir: PathBuf| std::path::absolute(&dir).unwrap_or(dir);
         if let Some(dir) = std::env::var_os(DIR_ENV).filter(|dir| !dir.is_empty()) {
-            return (vec![(RuntimeOrigin::CidxDir, dir.into())], None);
+            let candidate = Candidate {
+                origin: RuntimeOrigin::CidxDir,
+                dir: absolute(dir.into()),
+            };
+            return (vec![candidate], Vec::new());
         }
         let mut candidates: Vec<_> = mlx_runtime::default_candidates()
             .into_iter()
-            .map(|candidate| {
-                let origin = match candidate.source {
+            .map(|candidate| Candidate {
+                origin: match candidate.source {
                     RuntimeSource::Environment => RuntimeOrigin::GemletDir,
                     RuntimeSource::Ollama | RuntimeSource::Explicit => RuntimeOrigin::Ollama,
-                };
-                (origin, candidate.dir)
+                },
+                dir: absolute(candidate.dir),
             })
             .collect();
-        let installed =
-            Cache::runtimes_from_env().and_then(|cache| cache.verified_version(NAME, VERSION));
-        let unusable = match installed {
-            Ok(Some(dir)) => {
-                candidates.push((RuntimeOrigin::DataDir, dir));
-                None
+        let unlocated = match Cache::runtimes_from_env() {
+            Ok(cache) => {
+                candidates.push(Candidate {
+                    origin: RuntimeOrigin::DataDir,
+                    dir: cache.version_path(NAME, VERSION),
+                });
+                Vec::new()
             }
-            Ok(None) => None,
-            Err(error) => Some(format!(
-                "the installed runtime {NAME}/{VERSION} failed verification ({error}); remove it and fetch it again"
-            )),
+            Err(error) => vec![format!(
+                "cidx's MLX runtime package was not searched because its data directory is unusable: {error}"
+            )],
         };
-        (candidates, unusable)
+        (candidates, unlocated)
+    }
+
+    static RESOLVED: OnceLock<Result<Resolved, Unavailable>> = OnceLock::new();
+    static PROBED: OnceLock<Probe> = OnceLock::new();
+
+    /// Loads the first usable runtime in cidx's order, or returns the result of the first call.
+    /// A failure is remembered too, so a sustained command does not hash 200 MB for every model
+    /// it loads; a runtime installed while a process runs takes effect when it restarts.
+    pub(crate) fn resolve() -> Result<&'static Resolved, &'static Unavailable> {
+        RESOLVED
+            .get_or_init(|| {
+                let (candidates, unlocated) = located();
+                let found = search(&candidates, unlocated, |candidate| load(candidate, &PINNED));
+                for note in &found.skipped {
+                    eprintln!("cidx: {note}");
+                }
+                let (candidate, info) = found.found?;
+                if !candidate.origin.pinned() {
+                    eprintln!("cidx: warning: {}", unpinned_warning(&candidate.dir));
+                }
+                Ok(Resolved {
+                    dir: info.dir.clone(),
+                    origin: candidate.origin,
+                    mlx_version: info.mlx_version.clone(),
+                })
+            })
+            .as_ref()
+    }
+
+    /// What [`resolve`] would load, found by hashing instead of loading.
+    pub(crate) struct Probe {
+        found: Result<Candidate, Unavailable>,
+        skipped: Vec<String>,
+    }
+
+    impl Probe {
+        /// Whether no runtime would load for want of cidx's package: none matched and
+        /// `CIDX_MLX_DIR` does not replace the search.
+        pub(crate) fn wants_package(&self) -> bool {
+            self.found.is_err() && std::env::var_os(DIR_ENV).is_none_or(|dir| dir.is_empty())
+        }
+
+        pub(crate) fn error(&self) -> Option<&Unavailable> {
+            self.found.as_ref().err()
+        }
+    }
+
+    pub(crate) fn probe() -> &'static Probe {
+        PROBED.get_or_init(|| {
+            let (candidates, unlocated) = located();
+            let found = search(&candidates, unlocated, |candidate| {
+                check(candidate, &PINNED)
+            });
+            Probe {
+                found: found.found.map(|(candidate, ())| candidate),
+                skipped: found.skipped,
+            }
+        })
+    }
+
+    fn unpinned_warning(dir: &Path) -> String {
+        format!(
+            "{DIR_ENV} names an unpinned MLX runtime in {}: cidx runs it without checking its digests and tries no other place",
+            dir.display()
+        )
+    }
+
+    pub(super) fn report(package: String) -> RuntimeReport {
+        if let Some(Ok(resolved)) = RESOLVED.get() {
+            let pinned = resolved.origin.pinned();
+            return RuntimeReport {
+                value: Some(resolved.dir.to_string_lossy().into_owned()),
+                source: resolved.origin.name().to_owned(),
+                verification: Some(if pinned { "sha256" } else { "unpinned" }),
+                loaded: Some(true),
+                mlx_version: Some(resolved.mlx_version.clone()),
+                package,
+                skipped: Vec::new(),
+                warning: (!pinned).then(|| unpinned_warning(&resolved.dir)),
+                error: None,
+            };
+        }
+        let probe = probe();
+        match &probe.found {
+            Ok(candidate) => {
+                let pinned = candidate.origin.pinned();
+                let warning = (!pinned).then(|| unpinned_warning(&candidate.dir));
+                if let Some(warning) = &warning {
+                    eprintln!("cidx: warning: {warning}");
+                }
+                RuntimeReport {
+                    value: Some(candidate.dir.to_string_lossy().into_owned()),
+                    source: candidate.origin.name().to_owned(),
+                    verification: Some(if pinned { "sha256" } else { "unpinned" }),
+                    loaded: Some(false),
+                    mlx_version: pinned.then(|| PINNED_MLX_VERSION.to_owned()),
+                    package,
+                    skipped: probe.skipped.clone(),
+                    warning,
+                    error: None,
+                }
+            }
+            Err(error) => RuntimeReport {
+                value: None,
+                source: "none".to_owned(),
+                verification: None,
+                loaded: Some(false),
+                mlx_version: None,
+                package,
+                skipped: probe.skipped.clone(),
+                warning: None,
+                error: Some(error.to_string()),
+            },
+        }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mlx"))]
 mod tests {
     use super::*;
 
@@ -420,6 +694,252 @@ mod tests {
             ("http://127.0.0.1:8000/", "http://127.0.0.1:8000/runtimes"),
         ] {
             assert_eq!(sibling(model), runtime, "{model}");
+        }
+    }
+
+    /// The search runs in a child process, because a process loads one runtime for life and
+    /// another test may already have loaded the real one.
+    mod search {
+        use std::{
+            fs,
+            path::{Path, PathBuf},
+            process::Command,
+        };
+
+        use gemlet::mlx_runtime::{self, PinnedFile, RuntimeError};
+
+        use super::super::RuntimeOrigin;
+        use super::super::resolution::{Candidate, load, search};
+
+        const ROOT_ENV: &str = "CIDX_TEST_RUNTIME_SEARCH_ROOT";
+        const CHILD: &str = "runtime::tests::search::child_searches_stub_runtimes";
+        const LOAD_CHILD: &str =
+            "runtime::tests::search::child_loads_the_pinned_runtime_from_a_data_dir";
+
+        /// Runs the ignored test `test` alone in a fresh test process, with `root` for its files.
+        fn run_child(test: &str, root: &Path) {
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    test,
+                    "--exact",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(ROOT_ENV, root)
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success()
+                    && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+                "{}{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
+        }
+
+        /// A runtime directory whose `libmlxc` exports one mlx-c symbol, so gemlet refuses it
+        /// once open, and whose constructor writes `opened` beside it, so a test sees whether it
+        /// was opened at all.
+        fn stub_runtime(dir: &Path, tag: &str) {
+            fs::create_dir_all(dir).unwrap();
+            let marker = dir.join("opened");
+            let source = dir.join("stub.c");
+            fs::write(
+                &source,
+                format!(
+                    "#include <stdio.h>\n\
+                     const char *stub_tag = \"{tag}\";\n\
+                     __attribute__((constructor)) static void opened(void) {{\n\
+                       FILE *f = fopen({marker:?}, \"w\"); if (f) fclose(f);\n\
+                     }}\n\
+                     int mlx_version(void *s) {{ (void)s; return 0; }}\n",
+                    marker = marker.to_str().unwrap()
+                ),
+            )
+            .unwrap();
+            let status = Command::new("cc")
+                .args(["-dynamiclib", "-o"])
+                .arg(dir.join(mlx_runtime::LIBRARY))
+                .arg(&source)
+                .status()
+                .expect("cc builds the stub runtime");
+            assert!(status.success());
+            fs::write(dir.join("libmlx.dylib"), format!("libmlx {tag}")).unwrap();
+            fs::write(dir.join("mlx.metallib"), format!("metallib {tag}")).unwrap();
+        }
+
+        fn pins_of(dir: &Path) -> Vec<(&'static str, String)> {
+            mlx_runtime::FILES
+                .into_iter()
+                .map(|file| (file, mlx_runtime::digest(&dir.join(file)).unwrap()))
+                .collect()
+        }
+
+        fn as_pins<'a>(pins: &'a [(&'static str, String)]) -> Vec<PinnedFile<'a>> {
+            pins.iter()
+                .map(|(file, sha256)| PinnedFile { file, sha256 })
+                .collect()
+        }
+
+        struct Dirs {
+            tampered: PathBuf,
+            differing: PathBuf,
+            good: PathBuf,
+        }
+
+        fn dirs(root: &Path) -> Dirs {
+            Dirs {
+                tampered: root.join("tampered/runtimes/mlx/mlx-c-0.8.0-1"),
+                differing: root.join("ollama"),
+                good: root.join("data/runtimes/mlx/mlx-c-0.8.0-1"),
+            }
+        }
+
+        #[test]
+        fn refused_runtimes_are_never_opened_and_the_next_verified_one_is() {
+            let root = tempfile::tempdir().unwrap();
+            let dirs = dirs(root.path());
+            stub_runtime(&dirs.tampered, "tampered");
+            stub_runtime(&dirs.differing, "differing");
+            stub_runtime(&dirs.good, "good");
+            run_child(CHILD, root.path());
+            assert!(
+                !dirs.tampered.join("opened").exists(),
+                "the tampered package was opened"
+            );
+            assert!(
+                !dirs.differing.join("opened").exists(),
+                "the differing runtime was opened"
+            );
+            assert!(
+                dirs.good.join("opened").exists(),
+                "the verified runtime was not opened"
+            );
+        }
+
+        #[test]
+        #[ignore = "refused_runtimes_are_never_opened_and_the_next_verified_one_is runs it in its own process"]
+        fn child_searches_stub_runtimes() {
+            let Some(root) = std::env::var_os(ROOT_ENV) else {
+                return;
+            };
+            let dirs = dirs(Path::new(&root));
+
+            let tampered_pins = pins_of(&dirs.tampered);
+            let metallib = dirs.tampered.join("mlx.metallib");
+            let modified = fs::metadata(&metallib).unwrap().modified().unwrap();
+            let mut bytes = fs::read(&metallib).unwrap();
+            bytes[0] ^= 1;
+            fs::write(&metallib, &bytes).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&metallib)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+            assert_eq!(
+                fs::metadata(&metallib).unwrap().modified().unwrap(),
+                modified
+            );
+            let package = Candidate {
+                origin: RuntimeOrigin::DataDir,
+                dir: dirs.tampered.clone(),
+            };
+            let refused = search(&[package], Vec::new(), |candidate| {
+                load(candidate, &as_pins(&tampered_pins))
+            });
+            let Err(error) = refused.found else {
+                panic!("a tampered package must be refused");
+            };
+            let error = error.to_string();
+            assert!(
+                error.contains("cidx's MLX runtime package differs from the tested one"),
+                "{error}"
+            );
+            assert!(error.contains("mlx.metallib has SHA-256"), "{error}");
+            assert!(
+                error.contains("cidx runtime remove mlx-c-0.8.0-1"),
+                "{error}"
+            );
+
+            let good_pins = pins_of(&dirs.good);
+            let candidates = [
+                Candidate {
+                    origin: RuntimeOrigin::Ollama,
+                    dir: dirs.differing.clone(),
+                },
+                Candidate {
+                    origin: RuntimeOrigin::DataDir,
+                    dir: dirs.good.clone(),
+                },
+            ];
+            let found = search(&candidates, Vec::new(), |candidate| {
+                load(candidate, &as_pins(&good_pins))
+            });
+            assert_eq!(found.skipped.len(), 1);
+            assert!(
+                found.skipped[0].starts_with(
+                    "Ollama's MLX runtime differs from the tested one, so cidx skipped it without loading it"
+                ),
+                "{}",
+                found.skipped[0]
+            );
+            let Err(error) = found.found else {
+                panic!("a stub runtime cannot load");
+            };
+            let incompatible = RuntimeError::MissingSymbols {
+                dir: dirs.good.clone(),
+                symbols: Vec::new(),
+            }
+            .to_string();
+            let prefix = &incompatible[..incompatible.find("it lacks").unwrap()];
+            assert!(error.to_string().contains(prefix), "{error}");
+            assert!(mlx_runtime::loaded().is_none());
+        }
+
+        #[test]
+        fn a_verified_data_dir_package_loads() {
+            let root = tempfile::tempdir().unwrap();
+            run_child(LOAD_CHILD, root.path());
+        }
+
+        #[test]
+        #[ignore = "a_verified_data_dir_package_loads runs it in its own process"]
+        fn child_loads_the_pinned_runtime_from_a_data_dir() {
+            let Some(root) = std::env::var_os(ROOT_ENV) else {
+                return;
+            };
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let source = std::iter::once(PathBuf::from("/Applications"))
+                .chain(home.map(|home| home.join("Applications")))
+                .map(|apps| apps.join("Ollama.app/Contents/Resources/mlx_metal_v3"))
+                .find(|dir| {
+                    mlx_runtime::digest(&dir.join(mlx_runtime::LIBRARY))
+                        .is_ok_and(|digest| digest == super::super::PINNED[0].sha256)
+                });
+            let Some(source) = source else {
+                eprintln!("no pinned MLX runtime in Ollama on this machine; skipped the real load");
+                return;
+            };
+            let package = Path::new(&root).join("data/runtimes/mlx/mlx-c-0.8.0-1");
+            fs::create_dir_all(&package).unwrap();
+            for file in mlx_runtime::FILES {
+                fs::copy(source.join(file), package.join(file)).unwrap();
+            }
+            let candidate = Candidate {
+                origin: RuntimeOrigin::DataDir,
+                dir: package.clone(),
+            };
+            let found = search(&[candidate], Vec::new(), |candidate| {
+                load(candidate, &super::super::PINNED)
+            });
+            let (_, info) = found
+                .found
+                .expect("the pinned runtime loads from a data dir");
+            assert_eq!(info.dir, package);
+            assert_eq!(info.mlx_version, super::super::PINNED_MLX_VERSION);
+            assert_eq!(mlx_runtime::loaded(), Some(info));
         }
     }
 }

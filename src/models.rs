@@ -228,6 +228,19 @@ impl Cache {
         base_url: &str,
         max_bytes: Option<u64>,
     ) -> io::Result<ModelStatus> {
+        self.fetch_checked(name, version, base_url, max_bytes, |_| Ok(()))
+    }
+
+    /// [`Self::fetch`], refusing a version `accept` rejects: before it is published from staging,
+    /// and when it is already installed.
+    pub(crate) fn fetch_checked(
+        &self,
+        name: &str,
+        version: &str,
+        base_url: &str,
+        max_bytes: Option<u64>,
+        accept: impl Fn(&Path) -> io::Result<()>,
+    ) -> io::Result<ModelStatus> {
         if !valid_id(name) || !valid_id(version) {
             return Err(invalid("invalid model name or version"));
         }
@@ -240,6 +253,7 @@ impl Cache {
         let path = model_path.join(version);
         if let Some(existing) = open_optional_dir(&model, version)? {
             verify_dir(&existing, Check::Full)?;
+            accept(&path)?;
             return Ok(model_status(name, Some(version), path, Ok(())));
         }
 
@@ -295,12 +309,14 @@ impl Cache {
             .file_name()
             .expect("staging directory has a name");
         verify_dir(&model.open_dir_nofollow(stage_name)?, Check::Full)?;
+        accept(stage.path())?;
         // Publish the complete tree in one rename. A concurrent winner is verified below.
         if let Err(err) = model.rename(stage_name, &model, version) {
             let Some(existing) = open_optional_dir(&model, version)? else {
                 return Err(err);
             };
             verify_dir(&existing, Check::Full)?;
+            accept(&path)?;
         }
         sync_dir(&model_path)?;
         Ok(model_status(name, Some(version), path, Ok(())))
@@ -362,6 +378,12 @@ impl Cache {
         Ok(open_optional_dir(&versions, &model.version)?.map(|version| (path, version)))
     }
 
+    /// Where `name/version` sits in this cache, whether or not it is installed.
+    #[cfg(feature = "mlx")]
+    pub(crate) fn version_path(&self, name: &str, version: &str) -> PathBuf {
+        self.data_dir.join(self.kind).join(name).join(version)
+    }
+
     /// Deletes an installed version. A process that already loaded files from it keeps them.
     pub(crate) fn remove(&self, name: &str, version: &str) -> io::Result<PathBuf> {
         if !valid_id(name) || !valid_id(version) {
@@ -384,32 +406,6 @@ impl Cache {
         versions.remove_dir_all(version)?;
         sync_dir(&self.data_dir.join(self.kind).join(name))?;
         Ok(path)
-    }
-
-    #[cfg(feature = "mlx")]
-    /// Opens an installed version and checks it as a load does: hashing only the files whose
-    /// size or modification time differs from the marker. `None` when it is not installed.
-    pub(crate) fn verified_version(
-        &self,
-        name: &str,
-        version: &str,
-    ) -> io::Result<Option<PathBuf>> {
-        let reference = ModelRef {
-            name: name.to_owned(),
-            version: version.to_owned(),
-        };
-        let Some((path, dir)) = self.open_version(&reference)? else {
-            return Ok(None);
-        };
-        if let Some(manifest) = verify_dir(&dir, Check::Recorded)?
-            && let Err(err) = replace_marker(&dir, &manifest)
-        {
-            eprintln!(
-                "cidx: warning: could not record the verified modification times in {} ({err}); later loads will hash those files again",
-                path.display()
-            );
-        }
-        Ok(Some(path))
     }
 
     fn open_models(&self) -> io::Result<Option<Dir>> {

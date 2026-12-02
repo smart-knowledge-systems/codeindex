@@ -636,7 +636,7 @@ enum RuntimeCommand {
         #[arg(long)]
         base_url: Option<String>,
     },
-    /// Report the runtime this build loads and the cached runtime packages.
+    /// Report the runtime this build would load, without loading it, and the cached packages.
     Status,
     /// Verify all cached runtime packages and fail if any is invalid.
     Verify,
@@ -1662,12 +1662,19 @@ fn verify_cache(cache: &models::Cache, kind: &str, fetch: &str) -> Result<(), Bo
 fn run_runtime(command: RuntimeCommand) -> Result<(), Box<dyn Error>> {
     let cache = models::Cache::runtimes_from_env;
     match command {
-        RuntimeCommand::Fetch { base_url } => write_report(&cache()?.fetch(
+        #[cfg(feature = "mlx")]
+        RuntimeCommand::Fetch { base_url } => write_report(&cache()?.fetch_checked(
             runtime::NAME,
             runtime::VERSION,
             &runtime::base_url(base_url)?,
             None,
+            runtime::check_package,
         )?),
+        #[cfg(not(feature = "mlx"))]
+        RuntimeCommand::Fetch { .. } => Err(io::Error::other(
+            "this cidx was built without mlx and never loads an MLX runtime; fetch one with an mlx build",
+        )
+        .into()),
         RuntimeCommand::Status => write_report(&RuntimeStatus {
             runtime: runtime::RuntimeReport::current(),
             cached: cache()?.status()?,
@@ -2089,6 +2096,9 @@ fn hint(_: &(dyn Error + 'static)) -> &'static str {
 }
 
 fn main() -> ExitCode {
+    // cidx picks and verifies the runtime itself, so gemlet must never load one it found.
+    #[cfg(feature = "mlx")]
+    gemlet::mlx_runtime::disable_default_search();
     let cli = Cli::parse();
     let result = if cli.llm {
         write_text(local_commands::AGENT_GUIDE)

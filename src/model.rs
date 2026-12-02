@@ -343,12 +343,35 @@ fn mlx_support() -> MlxSupport {
     MlxSupport::NotBuilt
 }
 
+/// What [`mlx_support`] would answer, from a check that loads nothing: MLX counts as ready when
+/// a runtime would load, and its GPU is confirmed only when a model loads.
+#[cfg(feature = "mlx")]
+fn planned_mlx_support() -> MlxSupport {
+    match crate::runtime::probe().error() {
+        Some(error) => MlxSupport::NoRuntime(error.to_string()),
+        None => MlxSupport::Ready,
+    }
+}
+
+#[cfg(not(feature = "mlx"))]
+fn planned_mlx_support() -> MlxSupport {
+    MlxSupport::NotBuilt
+}
+
 /// The device a light model loads on for `requested` and `workload`, or why it cannot load there.
 pub(crate) fn light_device(
     requested: QqiDevice,
     workload: Workload,
 ) -> Result<gemlet::QqiDevice, String> {
     place_light(requested, workload, mlx_support)
+}
+
+/// The device [`light_device`] would choose, for commands that report it without loading MLX.
+pub(crate) fn planned_light_device(
+    requested: QqiDevice,
+    workload: Workload,
+) -> Result<gemlet::QqiDevice, String> {
+    place_light(requested, workload, planned_mlx_support)
 }
 
 /// `auto` keeps one-shot work on the CPU engine, which loads faster and needs far less memory,
