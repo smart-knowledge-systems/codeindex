@@ -24,6 +24,8 @@ readonly repo
 dry_run=false
 skip_build=false
 allow_untagged=false
+force_latest=false
+update_latest=false
 out_dir="$repo/target/release-dist"
 scratch_root="${CIDX_RELEASE_SCRATCH:-$repo/target}"
 scratch=""
@@ -32,18 +34,20 @@ foreign_notices_dir="$repo/scripts/licenses/notices"
 
 usage() {
     cat <<'EOF'
-Usage: scripts/release.sh [--dry-run] [--skip-build] [--allow-untagged] [--out DIR]
+Usage: scripts/release.sh [--dry-run] [--skip-build] [--allow-untagged] [--latest] [--out DIR]
 
 Builds the aarch64-apple-darwin-mlx and aarch64-apple-darwin-cpu packages for
 the version in Cargo.toml, uploads them to fugl-cdn/cidx/releases/<version>/,
 verifies the uploaded files through https://cdn.fugl.dev, then publishes
-cidx/install.sh and cidx/releases/latest.json.
+cidx/install.sh and cidx/releases/latest.json. latest.json moves only forward,
+and only to a version without a prerelease part unless --latest is given.
 
   --dry-run         Build, package and write the CDN tree under --out, and print
                     the uploads without making them.
   --skip-build      Package the binaries a previous run built for this commit.
   --allow-untagged  With --dry-run only: skip the v<version> tag and rust/main
                     checks so an unreleased commit can be packaged.
+  --latest          Point latest.json at this prerelease version.
   --out DIR         Local CDN tree. Defaults to target/release-dist.
 
 CIDX_RELEASE_SCRATCH names the directory that holds this run's scratch
@@ -67,6 +71,7 @@ parse_args() {
         --dry-run) dry_run=true ;;
         --skip-build) skip_build=true ;;
         --allow-untagged) allow_untagged=true ;;
+        --latest) force_latest=true ;;
         --out)
             (($# >= 2)) || die "--out needs a directory"
             out_dir=$2
@@ -155,6 +160,85 @@ check_unpublished() {
     200) die "version $version is already published at $url; bump the version" ;;
     *) die "unexpected HTTP $status from $url; refusing to continue" ;;
     esac
+}
+
+# Prints -1, 0 or 1 as semantic-version precedence orders version $1 against version $2.
+compare_versions() {
+    local a=$1 b=$2 a_pre="" b_pre="" i x y
+    local -a a_core b_core a_ids b_ids
+    [[ "$a" != *-* ]] || a_pre=${a#*-}
+    [[ "$b" != *-* ]] || b_pre=${b#*-}
+    IFS=. read -r -a a_core <<<"${a%%-*}"
+    IFS=. read -r -a b_core <<<"${b%%-*}"
+    for i in 0 1 2; do
+        x=$((10#${a_core[i]}))
+        y=$((10#${b_core[i]}))
+        if ((x != y)); then
+            if ((x < y)); then echo -1; else echo 1; fi
+            return
+        fi
+    done
+    if [[ -z "$a_pre" || -z "$b_pre" ]]; then
+        if [[ "$a_pre" == "$b_pre" ]]; then echo 0; elif [[ -z "$a_pre" ]]; then echo 1; else echo -1; fi
+        return
+    fi
+    IFS=. read -r -a a_ids <<<"$a_pre"
+    IFS=. read -r -a b_ids <<<"$b_pre"
+    for ((i = 0; i < ${#a_ids[@]} || i < ${#b_ids[@]}; i++)); do
+        if ((i >= ${#a_ids[@]})); then echo -1; return; fi
+        if ((i >= ${#b_ids[@]})); then echo 1; return; fi
+        x=${a_ids[i]}
+        y=${b_ids[i]}
+        [[ "$x" != "$y" ]] || continue
+        if [[ "$x" =~ ^[0-9]+$ && "$y" =~ ^[0-9]+$ ]]; then
+            if ((10#$x < 10#$y)); then echo -1; else echo 1; fi
+        elif [[ "$x" =~ ^[0-9]+$ ]]; then
+            echo -1
+        elif [[ "$y" =~ ^[0-9]+$ ]]; then
+            echo 1
+        elif [[ "$(printf '%s\n%s\n' "$x" "$y" | LC_ALL=C sort | head -n 1)" == "$x" ]]; then
+            echo -1
+        else
+            echo 1
+        fi
+        return
+    done
+    echo 0
+}
+
+# The version the published latest.json names, or nothing when there is none yet.
+published_latest_version() {
+    local url="$PUBLIC_URL/$KEY_PREFIX/releases/latest.json" response status latest
+    response=$(curl --silent --show-error --proto '=https' --write-out '\n%{http_code}' \
+        "$url?latest-check=$$-$(date +%s)") || die "could not fetch $url"
+    status=${response##*$'\n'}
+    case "$status" in
+    404) return 0 ;;
+    200) ;;
+    *) die "unexpected HTTP $status from $url; refusing to continue" ;;
+    esac
+    latest=$(jq -r '.version // empty' <<<"${response%$'\n'*}") || die "$url is not JSON"
+    valid_version "$latest" || die "$url names an invalid version '$latest'"
+    printf '%s\n' "$latest"
+}
+
+# Sets update_latest from the published latest.json, which never moves backward or, unless
+# --latest is given, to a prerelease.
+decide_latest() {
+    local current=$1 order
+    if [[ "$version" == *-* ]] && ! $force_latest; then
+        log "$version is a prerelease; latest.json stays at ${current:-nothing} (--latest moves it)"
+        return 0
+    fi
+    if [[ -n "$current" ]]; then
+        order=$(compare_versions "$version" "$current")
+        if [[ "$order" == -1 ]]; then
+            ! $force_latest || die "--latest cannot move latest.json back from $current to $version"
+            log "latest.json stays at $current, which is newer than $version"
+            return 0
+        fi
+    fi
+    update_latest=true
 }
 
 variant_target() {
@@ -497,6 +581,8 @@ write_release_manifest() {
 }
 
 write_latest() {
+    rm -f "$out_dir/$KEY_PREFIX/releases/latest.json"
+    $update_latest || return 0
     jq -n --arg version "$version" \
         --arg manifest "$PUBLIC_URL/$KEY_PREFIX/releases/$version/manifest.json" \
         '{version: $version, manifest: $manifest}' >"$out_dir/$KEY_PREFIX/releases/latest.json"
@@ -516,6 +602,7 @@ release_uploads() {
 pointer_uploads() {
     printf '%s\t%s\t%s\t%s\n' "$KEY_PREFIX/install.sh" "$out_dir/$KEY_PREFIX/install.sh" \
         "$SHORT_CACHE" "text/plain; charset=utf-8"
+    $update_latest || return 0
     printf '%s\t%s\t%s\t%s\n' "$KEY_PREFIX/releases/latest.json" \
         "$out_dir/$KEY_PREFIX/releases/latest.json" "$SHORT_CACHE" application/json
 }
@@ -623,6 +710,9 @@ main() {
         check_release_commit
     fi
     check_unpublished
+    local current_latest
+    current_latest=$(published_latest_version)
+    decide_latest "$current_latest"
     prepare_dirs
 
     local variant
