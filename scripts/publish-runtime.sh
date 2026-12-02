@@ -32,7 +32,8 @@ directory and verifies it.
 
   --cidx BIN   Absolute path of the mlx cidx build that loads this package.
   --dry-run    Check the package, the binary, wrangler and the CDN, and print
-               the uploads instead of making them.
+               the uploads instead of making them. With --resume, compare the
+               objects the CDN serves and print only the missing ones.
   --resume     Finish an interrupted upload: upload only the objects the CDN
                lacks and require every object it serves to match byte for byte.
 
@@ -172,12 +173,20 @@ runtime_uploads() {
         "$IMMUTABLE_CACHE" "$(content_type manifest.json)"
 }
 
-check_absent() {
-    local key status
-    while IFS=$'\t' read -r key _; do
+# Prints the uploads the CDN still lacks. An object it already serves is refused, or with --resume
+# must match its local file byte for byte.
+pending_uploads() {
+    local key file cache type status published
+    while IFS=$'\t' read -r key file cache type; do
         status=$(published_status "$key") || exit
-        [[ "$status" == 404 ]] ||
-            die "$PUBLIC_URL/$key already exists; finish that upload with --resume or publish a new version"
+        if [[ "$status" == 404 ]]; then
+            printf '%s\t%s\t%s\t%s\n' "$key" "$file" "$cache" "$type"
+            continue
+        fi
+        $resume || die "$PUBLIC_URL/$key already exists; finish that upload with --resume or publish a new version"
+        published="$scratch/published-$(basename "$key")"
+        download "$PUBLIC_URL/$key" "$published"
+        cmp -s "$published" "$file" || die "$PUBLIC_URL/$key differs from $file; this version cannot be finished"
     done
 }
 
@@ -210,12 +219,12 @@ main() {
     name=$(basename "$(dirname "$package_dir")")
     check_package
     check_cidx
-    local uploads
+    local uploads pending
     uploads=$(runtime_uploads)
-    $resume || check_absent <<<"$uploads"
+    pending=$(pending_uploads <<<"$uploads") || exit
     if $dry_run; then
         log "dry run: checked $package_dir; these uploads and the check after them were not made:"
-        print_uploads <<<"$uploads"
+        [[ -z "$pending" ]] || print_uploads <<<"$pending"
         print_verify
         return
     fi

@@ -1116,7 +1116,7 @@ fn publish_runtime_reports_a_failed_cdn_probe_as_the_failure() {
     let key = "runtimes/mlx/mlx-c-0.8.0-1/libmlxc.dylib";
     let output = publish_runtime_against_cdn(
         vec![(format!("/{key}"), 500, Vec::new())],
-        &format!("printf '%s\\tfile\\tcache\\ttype\\n' {key} | check_absent"),
+        &format!("printf '%s\\tfile\\tcache\\ttype\\n' {key} | pending_uploads"),
     );
     assert_fails_with(&output, "unexpected HTTP 500");
     assert!(
@@ -1931,7 +1931,22 @@ fn publish_runtime_uploads_immutably_with_the_manifest_last_and_fetches_it_back(
             format!("{prefix}/manifest.json")
         ]
     );
+    fs::remove_file(cdn.join(prefix).join("manifest.json")).unwrap();
+    let before = puts();
+    let resume_dry = [&["--resume", "--dry-run"][..], &args].concat();
+    let printed = stdout(&publish(&resume_dry, "4.118.0", None));
+    let planned: Vec<&str> = printed
+        .lines()
+        .filter_map(|line| line.strip_prefix("wrangler r2 object put fugl-cdn/"))
+        .map(|rest| rest.split(' ').next().unwrap())
+        .collect();
+    assert_eq!(planned, [format!("{prefix}/manifest.json")], "{printed}");
     fs::write(cdn.join(prefix).join("NOTICE.md"), "other bytes\n").unwrap();
+    assert_fails_with(
+        &publish(&resume_dry, "4.118.0", None),
+        "NOTICE.md differs from",
+    );
+    assert_eq!(puts(), before);
     assert_fails_with(
         &publish(&[&["--resume"][..], &args].concat(), "4.118.0", None),
         "NOTICE.md differs from",
