@@ -362,6 +362,30 @@ impl Cache {
         Ok(open_optional_dir(&versions, &model.version)?.map(|version| (path, version)))
     }
 
+    /// Deletes an installed version. A process that already loaded files from it keeps them.
+    pub(crate) fn remove(&self, name: &str, version: &str) -> io::Result<PathBuf> {
+        if !valid_id(name) || !valid_id(version) {
+            return Err(invalid("invalid name or version"));
+        }
+        let path = self.data_dir.join(self.kind).join(name).join(version);
+        let not_installed = || {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{name}/{version} is not installed in {}", path.display()),
+            )
+        };
+        let versions = match self.open_models()? {
+            Some(models) => open_optional_dir(&models, name)?.ok_or_else(not_installed)?,
+            None => return Err(not_installed()),
+        };
+        if open_optional_dir(&versions, version)?.is_none() {
+            return Err(not_installed());
+        }
+        versions.remove_dir_all(version)?;
+        sync_dir(&self.data_dir.join(self.kind).join(name))?;
+        Ok(path)
+    }
+
     #[cfg(feature = "mlx")]
     /// Opens an installed version and checks it as a load does: hashing only the files whose
     /// size or modification time differs from the marker. `None` when it is not installed.

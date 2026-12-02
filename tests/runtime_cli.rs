@@ -218,6 +218,46 @@ fn verify_fails_without_a_cached_runtime() {
     assert!(stderr(&verify).contains("Run cidx runtime fetch first"));
 }
 
+fn installed(data: &Path) -> PathBuf {
+    data.join("runtimes").join(PACKAGE[0]).join(PACKAGE[1])
+}
+
+#[test]
+fn remove_deletes_an_installed_package_and_refuses_one_that_is_not() {
+    let data = TempDir::new().unwrap();
+    let package = installed(data.path());
+    fs::create_dir_all(&package).unwrap();
+    fs::write(package.join("libmlxc.dylib"), b"synthetic").unwrap();
+    let removed = json(
+        &cidx(data.path())
+            .args(["runtime", "remove", PACKAGE[1]])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(removed["removed"], true);
+    assert_eq!(removed["path"], package.to_str().unwrap());
+    assert!(!package.exists());
+    assert!(package.parent().unwrap().is_dir());
+
+    let again = cidx(data.path())
+        .args(["runtime", "remove", PACKAGE[1]])
+        .output()
+        .unwrap();
+    assert!(!again.status.success());
+    assert!(
+        stderr(&again).contains("is not installed"),
+        "{}",
+        stderr(&again)
+    );
+    let escape = cidx(data.path())
+        .args(["runtime", "remove", ".."])
+        .output()
+        .unwrap();
+    assert!(!escape.status.success());
+    assert!(stderr(&escape).contains("invalid name or version"));
+    assert!(data.path().join("runtimes").is_dir());
+}
+
 #[cfg(feature = "mlx")]
 mod resolution {
     use std::ffi::OsStr;

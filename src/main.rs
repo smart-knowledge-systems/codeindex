@@ -640,6 +640,11 @@ enum RuntimeCommand {
     Status,
     /// Verify all cached runtime packages and fail if any is invalid.
     Verify,
+    /// Delete a fetched runtime package from the data directory.
+    Remove {
+        /// The package version, such as mlx-c-0.8.0-1.
+        version: String,
+    },
     /// Write an MLX runtime as <out>/mlx/<version>/ with a manifest that fetch accepts.
     #[cfg(feature = "mlx")]
     Package {
@@ -663,6 +668,14 @@ enum RuntimeCommand {
 struct RuntimeStatus {
     runtime: runtime::RuntimeReport,
     cached: Vec<models::ModelStatus>,
+}
+
+#[derive(Serialize)]
+struct RuntimeRemoved {
+    name: &'static str,
+    version: String,
+    path: PathBuf,
+    removed: bool,
 }
 
 #[derive(Subcommand)]
@@ -1660,6 +1673,15 @@ fn run_runtime(command: RuntimeCommand) -> Result<(), Box<dyn Error>> {
             cached: cache()?.status()?,
         }),
         RuntimeCommand::Verify => verify_cache(&cache()?, "runtime", "cidx runtime fetch"),
+        RuntimeCommand::Remove { version } => {
+            let path = cache()?.remove(runtime::NAME, &version)?;
+            write_report(&RuntimeRemoved {
+                name: runtime::NAME,
+                version,
+                path,
+                removed: true,
+            })
+        }
         #[cfg(feature = "mlx")]
         RuntimeCommand::Package {
             from,
