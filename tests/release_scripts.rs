@@ -1196,7 +1196,7 @@ fn install_refuses_bad_versions_tampered_tarballs_and_old_macos() {
         stderr(&output)
     );
     let output = install.run(&["--prefix", "", "--base-url", &base_url], &[]);
-    assert!(!output.status.success());
+    assert_fails_with(&output, "--prefix needs a directory");
     assert!(!install.installed());
 
     let unbounded = Install::new(|manifest| {
