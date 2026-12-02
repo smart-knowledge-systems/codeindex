@@ -269,6 +269,23 @@ fn release_notices_use_shipped_files_then_standard_texts_and_gate_foreign_code()
             links: None,
             files: &[("LICENSE", "Pinned license\n"), ("reference/api.h", "")],
         },
+        Crate {
+            name: "tables",
+            source: None,
+            license: "MIT",
+            links: None,
+            files: &[
+                (
+                    "src/unicode_tables/LICENSE-UNICODE",
+                    "Unicode data license\n",
+                ),
+                ("src/spin/LICENSE", "Vendored spin license\n"),
+                ("src/license.rs", "Source, not a license\n"),
+                ("tests/data/LICENSE", "Test data license\n"),
+                ("benches/LICENSE", "Bench license\n"),
+                ("node_modules/tool/LICENSE", "Build tool license\n"),
+            ],
+        },
     ]);
     let pinned =
         format!("pinned\t{GIT_SOURCE}\tnone\treference holds headers that are not built.\n");
@@ -280,16 +297,27 @@ fn release_notices_use_shipped_files_then_standard_texts_and_gate_foreign_code()
 
     let notices = stdout(&fixture.print(&reviewed));
     for expected in [
-        "fallback 1.0.0\nLicense: Apache-2.0 OR MIT\n\nThe crate ships no license file. Copyright Fixture Author (https://example.invalid/fixture). Used under Apache-2.0;",
+        "fallback 1.0.0\nLicense: Apache-2.0 OR MIT\n\nThe crate ships no license file at its root. Copyright Fixture Author (https://example.invalid/fixture). Used under Apache-2.0;",
         "shipped 1.0.0\nLicense: MIT\n\n--- LICENSE-MIT ---\n\nShipped license text\n",
-        "--- LICENSE ---\n\nBinding license\n\n--- bundled code: vendor/COPYING ---\n\nBundled library license\n",
+        "--- LICENSE ---\n\nBinding license\n\n--- vendor/COPYING ---\n\nBundled library license\n",
         "--- LICENSE ---\n\nShader crate license\n\n--- bundled code ---\n\nVendored library notice\n",
-        "standard: Apache-2.0 \n",
+        "tables 1.0.0\nLicense: MIT\n\nThe crate ships no license file at its root. Copyright Fixture Author (https://example.invalid/fixture). Used under MIT;",
+        "\n--- src/spin/LICENSE ---\n\nVendored spin license\n\n--- src/unicode_tables/LICENSE-UNICODE ---\n\nUnicode data license\n",
+        "standard: Apache-2.0 MIT \n",
     ] {
         assert!(
             notices.contains(expected),
             "missing {expected:?} in\n{notices}"
         );
+    }
+    for absent in [
+        "Source, not a license",
+        "Test data license",
+        "Bench license",
+        "Build tool license",
+        "bundled code: vendor/COPYING",
+    ] {
+        assert!(!notices.contains(absent), "{absent:?} in\n{notices}");
     }
 
     let others = "vendor-sys\t1.0.0\tfile\tvendor/COPYING\nshaders\t1.0.0\ttext\tvendored.txt\n";
@@ -345,7 +373,7 @@ fn release_notices_refuse_an_unknown_license_and_a_graph_missing_core_crates() {
     assert!(!output.status.success());
     assert!(
         stderr(&output).contains(
-            "copyleft 1.0.0 ships no license file and declares 'GPL-3.0-only', which has no text"
+            "copyleft 1.0.0 ships no license file at its root and declares 'GPL-3.0-only', which has no text"
         ),
         "{}",
         stderr(&output)

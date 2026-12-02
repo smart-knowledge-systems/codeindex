@@ -429,9 +429,17 @@ crate_notices_table() {
           | join("\u001f")' "$1"
 }
 
+# Every license file in a crate's package, as paths inside it, shallowest first. Nested ones cover
+# code a crate vendors, such as Unicode tables, so they ship too. Directories that never reach the
+# library are skipped, as are source files whose names start with a license word.
 license_files() {
-    find "$1" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' \
-        -o -iname 'NOTICE*' -o -iname 'COPYRIGHT*' -o -iname 'UNLICENSE*' \) | sort
+    local files
+    files=$(cd "$1" && find . \( -type d \( -name tests -o -name benches -o -name examples -o -name fuzz \
+        -o -name target -o -name node_modules -o -name .git \) -prune \) -o -type f \( -iname 'LICEN[CS]E*' \
+        -o -iname 'COPYING*' -o -iname 'NOTICE*' -o -iname 'COPYRIGHT*' -o -iname 'UNLICENSE*' \
+        -o -iname '*[-_]LICEN[CS]E*' \) -print) || die "could not search $1 for license files"
+    awk -F / 'NF && tolower($NF) !~ /\.(rs|c|cc|cpp|cxx|h|hh|hpp|m|mm|py|js|ts|go|java|swift|sh|toml|json|ya?ml|lock)$/ {
+        print NF "\t" substr($0, 3) }' <<<"$files" | LC_ALL=C sort -t $'\t' -k1,1n -k2 | cut -f 2-
 }
 
 # The first license in a plain OR expression whose standard text scripts/licenses holds.
@@ -472,8 +480,9 @@ foreign_code_entries() {
         "$foreign_code_list"
 }
 
+# A file row that names a license file already printed with the crate's license files is not repeated.
 print_foreign_notices() {
-    local name=$1 crate_version=$2 key=$3 dir=$4 links=$5 entries kind value
+    local name=$1 crate_version=$2 key=$3 dir=$4 links=$5 printed=$6 entries kind value
     entries=$(foreign_code_entries "$name" "$key") || die "could not read $foreign_code_list"
     if [[ -z "$entries" ]]; then
         ! bundles_foreign_code "$name" "$links" "$dir" ||
@@ -484,6 +493,7 @@ print_foreign_notices() {
         case "$kind" in
         file)
             [[ -f "$dir/$value" ]] || die "$name $crate_version has no $value, which $foreign_code_list names"
+            ! grep -qxF -- "$value" <<<"$printed" || continue
             printf '\n--- bundled code: %s ---\n\n' "$value"
             cat "$dir/$value"
             ;;
@@ -500,21 +510,21 @@ print_foreign_notices() {
 print_crate_license() {
     local name=$1 crate_version=$2 key=$3 license=$4 dir=$5 authors=$6 repository=$7 links=$8 file files id
     [[ -d "$dir" ]] || die "$name $crate_version has no source directory at $dir"
-    files=$(license_files "$dir") || die "could not list the license files of $name $crate_version"
+    files=$(license_files "$dir") || exit
     printf '\n%s\n%s %s\nLicense: %s\n' "$NOTICE_SEPARATOR" "$name" "$crate_version" "$license"
-    if [[ -n "$files" ]]; then
-        while read -r file; do
-            printf '\n--- %s ---\n\n' "$(basename "$file")"
-            cat "$file"
-        done <<<"$files"
-    else
+    if ! grep -qE '^[^/]+$' <<<"$files"; then
         id=$(standard_license_for "$license") ||
-            die "$name $crate_version ships no license file and declares '$license', which has no text in scripts/licenses"
-        printf '\nThe crate ships no license file. Copyright %s (%s). Used under %s; its standard text is at the end of this file.\n' \
+            die "$name $crate_version ships no license file at its root and declares '$license', which has no text in scripts/licenses"
+        printf '\nThe crate ships no license file at its root. Copyright %s (%s). Used under %s; its standard text is at the end of this file.\n' \
             "$authors" "$repository" "$id"
         printf '%s\n' "$id" >>"$scratch/standard-licenses"
     fi
-    print_foreign_notices "$name" "$crate_version" "$key" "$dir" "$links"
+    while read -r file; do
+        [[ -n "$file" ]] || continue
+        printf '\n--- %s ---\n\n' "$file"
+        cat "$dir/$file"
+    done <<<"$files"
+    print_foreign_notices "$name" "$crate_version" "$key" "$dir" "$links" "$files"
 }
 
 write_third_party_notices() {
