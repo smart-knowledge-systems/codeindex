@@ -12,6 +12,7 @@ readonly VARIANTS=(mlx cpu)
 readonly WRANGLER_AUTH_VARIABLES="CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID"
 readonly IMMUTABLE_CACHE="public, max-age=31536000, immutable"
 readonly SHORT_CACHE="public, max-age=300"
+readonly CHECK_TIMEOUT=30
 readonly VERSION_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
 readonly NOTICE_SEPARATOR="================================================================"
 readonly REQUIRED_NOTICE_CRATES=(clap gemlet rusqlite serde tree-sitter)
@@ -173,11 +174,12 @@ check_release_commit() {
         die "HEAD is not reachable from origin/$RELEASE_REF"
 }
 
-# Prints 200 when the CDN serves key $1 and 404 when it does not. The query string keeps a cached
-# 404 off the object's own cache key.
+# Prints 200 when the CDN serves key $1 and 404 when it does not. This relies on the CDN keying its
+# cache on the query string, so a unique query keeps an earlier cached answer from replying.
 published_status() {
     local url="$PUBLIC_URL/$1" status
-    status=$(curl --silent --head --proto '=https' --output /dev/null --write-out '%{http_code}' \
+    status=$(curl --silent --head --max-time "$CHECK_TIMEOUT" --proto '=https' --output /dev/null \
+        --write-out '%{http_code}' \
         "$url?probe=$$-$(date +%s)-$RANDOM") || die "could not reach $url"
     case "$status" in
     200 | 404) printf '%s\n' "$status" ;;
@@ -256,7 +258,7 @@ compare_versions() {
 # The version the published latest.json names, or nothing when there is none yet.
 published_latest_version() {
     local url="$PUBLIC_URL/$KEY_PREFIX/releases/latest.json" response status latest
-    response=$(curl --silent --show-error --proto '=https' --write-out '\n%{http_code}' \
+    response=$(curl --silent --show-error --max-time "$CHECK_TIMEOUT" --proto '=https' --write-out '\n%{http_code}' \
         "$url?latest-check=$$-$(date +%s)") || die "could not fetch $url"
     status=${response##*$'\n'}
     case "$status" in
