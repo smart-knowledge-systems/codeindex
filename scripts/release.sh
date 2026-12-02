@@ -33,7 +33,6 @@ out_dir="$repo/target/release-dist"
 scratch_root="${CIDX_RELEASE_SCRATCH:-$repo/target}"
 scratch=""
 release_dir=""
-mlx_runtime_dir=""
 foreign_code_list="$repo/scripts/licenses/foreign-code.tsv"
 foreign_notices_dir="$repo/scripts/licenses/notices"
 
@@ -128,15 +127,6 @@ require_tools() {
 check_host() {
     [[ "$(uname -s) $(uname -m)" == "Darwin arm64" ]] ||
         die "releases are built on macOS arm64; this host is $(uname -s) $(uname -m)"
-}
-
-# gemlet links the MLX build against Ollama's runtime through an rpath, which must match the
-# directory the installer checks; scripts/install.sh holds the one copy of that path.
-read_mlx_runtime_dir() {
-    local dir
-    dir=$(sed -n 's/^MLX_RUNTIME_DIR="\(.*\)"$/\1/p' "$repo/scripts/install.sh") || exit
-    [[ "$dir" == /* && "$dir" != *$'\n'* ]] || die "scripts/install.sh sets no single absolute MLX_RUNTIME_DIR"
-    printf '%s\n' "$dir"
 }
 
 git_repo() {
@@ -337,7 +327,7 @@ variant_requirements() {
     minos=$(minimum_macos "$binary") || exit
     printf 'macOS %s or later on Apple Silicon (arm64)\n' "$minos"
     if [[ "$variant" == mlx ]]; then
-        printf 'Ollama installed as /Applications/Ollama.app; this build loads its MLX runtime (libmlxc) from %s\n' "$mlx_runtime_dir"
+        printf 'For MLX: the MLX runtime from Ollama 0.40.19 in /Applications/Ollama.app, or the package cidx runtime fetch installs\n'
     fi
 }
 
@@ -371,21 +361,20 @@ binary_rpaths() {
     awk '/cmd LC_RPATH/ { found = 1 } found && $1 == "path" { print $2; found = 0 }' <<<"$commands"
 }
 
+# Every build links only system libraries. The MLX build opens the MLX runtime at run time, so
+# it must neither link libmlxc nor carry an rpath, such as one into Ollama, that could supply it.
 check_linkage() {
-    local variant=$1 binary=$2 dependency dependencies rpaths
+    local binary=$1 dependency dependencies rpaths
     dependencies=$(dylib_dependencies "$binary")
     while read -r dependency; do
         case "$dependency" in
+        *libmlx*) die "$binary links $dependency; the MLX runtime must load at run time" ;;
         /usr/lib/* | /System/Library/*) ;;
-        @rpath/libmlxc.dylib) [[ "$variant" == mlx ]] || die "$binary links $dependency" ;;
         *) die "$binary links an unexpected library: $dependency" ;;
         esac
     done <<<"$dependencies"
-    if [[ "$variant" == mlx ]]; then
-        rpaths=$(binary_rpaths "$binary")
-        [[ "$rpaths" == "$mlx_runtime_dir" ]] ||
-            die "$binary must have the single rpath $mlx_runtime_dir"
-    fi
+    rpaths=$(binary_rpaths "$binary") || exit
+    [[ -z "$rpaths" ]] || die "$binary has rpaths it must not need: $(tr '\n' ' ' <<<"$rpaths")"
 }
 
 check_binary_version() {
@@ -399,7 +388,7 @@ check_binary() {
     local variant=$1 binary
     binary=$(binary_path "$variant")
     [[ -x "$binary" ]] || die "no binary at $binary; run without --skip-build"
-    check_linkage "$variant" "$binary"
+    check_linkage "$binary"
     check_binary_version "$variant" "$binary"
 }
 
@@ -556,7 +545,8 @@ write_third_party_notices() {
         printf 'The cidx binary statically links the Rust crates below, with the license text each crate ships\n'
         printf 'and the notices for the C, C++, assembly and Metal code that some of them bundle.\n'
         if [[ "$variant" == mlx ]]; then
-            printf 'The MLX build loads the MLX runtime from Ollama at run time; no MLX library is included.\n'
+            printf 'The MLX build loads the MLX runtime at run time, from Ollama or the package cidx runtime fetch\n'
+            printf 'installs, and includes no MLX library. That package carries its own notices.\n'
         fi
         while IFS=$'\x1f' read -r name crate_version key license dir authors repository links; do
             print_crate_license "$name" "$crate_version" "$key" "$license" "$dir" "$authors" "$repository" "$links"
@@ -592,7 +582,8 @@ write_package_readme() {
         printf -- '- %s\n' "$requirement"
     done <<<"$requirements"
     if [[ "$variant" == mlx ]]; then
-        printf '\nWithout Ollama the MLX build does not start. Use the aarch64-apple-darwin-cpu build instead.\n'
+        printf '\nThe MLX build starts without an MLX runtime. Without Ollama, run cidx runtime fetch once to\n'
+        printf 'install one; until then the light model runs on the CPU and the full model refuses to load.\n'
     fi
     cat <<'EOF'
 
@@ -819,7 +810,6 @@ main() {
     cd "$repo"
     check_host
     require_tools
-    mlx_runtime_dir=$(read_mlx_runtime_dir)
     version=$(read_version)
     valid_version "$version" || die "Cargo.toml version '$version' is not X.Y.Z or X.Y.Z-prerelease"
     commit=$(git_repo rev-parse HEAD)

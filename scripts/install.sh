@@ -8,7 +8,7 @@ set -eu
 trap 'printf "cidx-install: error: the installer is incomplete; download it again\n" >&2; exit 1' EXIT
 
 DEFAULT_BASE_URL="https://cdn.fugl.dev/cidx"
-MLX_RUNTIME_DIR="/Applications/Ollama.app/Contents/Resources/mlx_metal_v3"
+OLLAMA_MLX_RUNTIME_DIR="/Applications/Ollama.app/Contents/Resources/mlx_metal_v3"
 
 usage() {
     cat <<'EOF'
@@ -151,9 +151,10 @@ report_installed() {
     else
         say "warning: $prefix/bin/cidx --version failed"
     fi
-    if [ "$build" = mlx ] && [ ! -e "$MLX_RUNTIME_DIR/libmlxc.dylib" ]; then
-        say "warning: the MLX build loads libmlxc from $MLX_RUNTIME_DIR, which is missing."
-        say "warning: install Ollama in /Applications, or reinstall with --cpu."
+    if [ "$build" = mlx ] && [ ! -e "$OLLAMA_MLX_RUNTIME_DIR/libmlxc.dylib" ]; then
+        say "no Ollama MLX runtime in $OLLAMA_MLX_RUNTIME_DIR; run cidx runtime fetch to install"
+        say "the MLX runtime cidx loads. Until then the light model runs on the CPU and the full model"
+        say "refuses to load. cidx runtime status shows which runtime cidx would load."
     fi
     case ":$PATH:" in
     *":$prefix/bin:"*) ;;

@@ -564,7 +564,7 @@ fn release_refuses_a_failing_otool_and_cargo_metadata() {
     write_executable(&scratch.path().join("otool"), "#!/bin/sh\nexit 0\n");
     write_executable(&scratch.path().join("cargo"), "#!/bin/sh\nexit 3\n");
     let output = release(
-        "check_linkage cpu /bin/ls; echo unreachable",
+        "check_linkage /bin/ls; echo unreachable",
         Some(scratch.path()),
         &[],
     );
@@ -590,6 +590,78 @@ fn release_refuses_a_failing_otool_and_cargo_metadata() {
         stderr(&output)
     );
     assert!(!String::from_utf8_lossy(&output.stdout).contains("unreachable"));
+}
+
+/// Compiles `main.c` into `name` under `dir` with `flags`, linking a stub `libmlxc` when asked.
+fn compiled_binary(dir: &Path, name: &str, flags: &[&str]) -> std::path::PathBuf {
+    let source = dir.join("main.c");
+    fs::write(&source, "int main(void) { return 0; }\n").unwrap();
+    let binary = dir.join(name);
+    let status = Command::new("cc")
+        .current_dir(dir)
+        .arg("-o")
+        .arg(&binary)
+        .arg(&source)
+        .args(flags)
+        .status()
+        .expect("cc builds the fixture binary");
+    assert!(status.success());
+    binary
+}
+
+#[test]
+fn release_refuses_mlx_linkage_and_any_rpath() {
+    let scratch = TempDir::new().unwrap();
+    let dir = scratch.path();
+    fs::write(
+        dir.join("stub.c"),
+        "int mlx_version(void *s) { (void)s; return 0; }\n",
+    )
+    .unwrap();
+    let status = Command::new("cc")
+        .current_dir(dir)
+        .args([
+            "-dynamiclib",
+            "-install_name",
+            "@rpath/libmlxc.dylib",
+            "-o",
+            "libmlxc.dylib",
+            "stub.c",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let ollama = "/Applications/Ollama.app/Contents/Resources/mlx_metal_v3";
+    let cases = [
+        (
+            compiled_binary(
+                dir,
+                "linked",
+                &["-L.", "-lmlxc", "-Wl,-rpath", &format!("-Wl,{ollama}")],
+            ),
+            "links @rpath/libmlxc.dylib; the MLX runtime must load at run time",
+        ),
+        (
+            compiled_binary(dir, "rpath", &["-Wl,-rpath", &format!("-Wl,{ollama}")]),
+            "has rpaths it must not need: /Applications/Ollama.app/Contents/Resources/mlx_metal_v3",
+        ),
+    ];
+    for (binary, refusal) in cases {
+        let output = release(
+            r#"check_linkage "$BINARY"; echo unreachable"#,
+            None,
+            &[("BINARY", &binary)],
+        );
+        assert!(stderr(&output).contains(refusal), "{}", stderr(&output));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("unreachable"));
+    }
+    let plain = compiled_binary(dir, "plain", &[]);
+    let output = release(
+        r#"check_linkage "$BINARY" && echo linked"#,
+        None,
+        &[("BINARY", &plain)],
+    );
+    assert_eq!(stdout(&output), "linked\n", "{}", stderr(&output));
 }
 
 #[test]
