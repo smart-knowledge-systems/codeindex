@@ -32,11 +32,40 @@ require_command() {
     command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"
 }
 
+# uname -m reports x86_64 in a shell running under Rosetta on Apple Silicon, so ask the hardware.
 check_platform() {
     os=$(uname -s)
-    arch=$(uname -m)
-    [ "$os" = Darwin ] && [ "$arch" = arm64 ] ||
-        die "unsupported platform $os $arch; cidx releases support macOS on Apple Silicon (arm64) only"
+    [ "$os" = Darwin ] || die "unsupported platform $os; cidx releases support macOS on Apple Silicon (arm64) only"
+    [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] ||
+        die "unsupported platform $os $(uname -m); cidx releases support macOS on Apple Silicon (arm64) only"
+    if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" = 1 ]; then
+        say "this shell runs under Rosetta; installing the native arm64 build"
+    fi
+}
+
+# Whether dotted version $1 is at least dotted version $2.
+version_at_least() {
+    have=$1.
+    need=$2.
+    while [ -n "$need" ]; do
+        have_part=${have%%.*}
+        need_part=${need%%.*}
+        have=${have#*.}
+        need=${need#*.}
+        [ "${have_part:-0}" -eq "$need_part" ] || {
+            [ "${have_part:-0}" -gt "$need_part" ]
+            return
+        }
+    done
+}
+
+check_macos_version() {
+    minimum=$(json_value "$1" "targets.$2.minimum_macos") || return 0
+    current=$(sw_vers -productVersion) || die "could not read the macOS version"
+    for value in "$minimum" "$current"; do
+        case "$value" in "" | *[!0-9.]* | .* | *. | *..*) die "unreadable macOS version '$value'" ;; esac
+    done
+    version_at_least "$current" "$minimum" || die "cidx $version ($2) needs macOS $minimum or later; this Mac runs $current"
 }
 
 check_version() {
@@ -141,7 +170,7 @@ main() {
         esac
     done
     check_platform
-    for tool in curl shasum tar plutil; do require_command "$tool"; done
+    for tool in curl shasum tar plutil sw_vers; do require_command "$tool"; done
     base_url=${base_url%/}
     check_base_url "$base_url"
     case "$prefix" in /*) ;; *) prefix="$PWD/$prefix" ;; esac
@@ -164,6 +193,7 @@ main() {
     expected=$(json_value "$work/manifest.json" "targets.$target.sha256") ||
         die "release $version lists no sha256 for $target"
     case "$file" in */* | .*) die "manifest names an unsafe file '$file'" ;; esac
+    check_macos_version "$work/manifest.json" "$target"
 
     download "$release_url/$file" "$work/$file"
     actual=$(sha256_of "$work/$file")

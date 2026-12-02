@@ -616,16 +616,17 @@ check_unpacked_tarball() {
 }
 
 target_entry() {
-    local variant=$1 tarball requirements sha256 size
+    local variant=$1 tarball requirements sha256 size minos
     tarball="$release_dir/$(tarball_name "$variant")"
+    minos=$(minimum_macos "$(binary_path "$variant")") || exit
     requirements=$(variant_requirements "$variant" "$(binary_path "$variant")") || exit
     sha256=$(sha256_of "$tarball") || die "could not hash $tarball"
     size=$(file_size "$tarball") || die "could not stat $tarball"
     jq -n --arg target "$(variant_target "$variant")" --arg file "$(tarball_name "$variant")" \
         --arg sha256 "$sha256" --argjson size "$size" \
         --arg features "$(variant_features "$variant")" \
-        --arg requirements "$requirements" \
-        '{($target): {file: $file, sha256: $sha256, size: $size, features: [$features],
+        --arg requirements "$requirements" --arg minimum_macos "$minos" \
+        '{($target): {file: $file, sha256: $sha256, size: $size, features: [$features], minimum_macos: $minimum_macos,
           requirements: ($requirements | split("\n"))}}'
 }
 
