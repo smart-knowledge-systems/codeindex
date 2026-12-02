@@ -564,7 +564,7 @@ fn release_refuses_a_failing_otool_and_cargo_metadata() {
     write_executable(&scratch.path().join("otool"), "#!/bin/sh\nexit 0\n");
     write_executable(&scratch.path().join("cargo"), "#!/bin/sh\nexit 3\n");
     let output = release(
-        "check_linkage cpu /bin/ls; echo unreachable",
+        "check_linkage /bin/ls; echo unreachable",
         Some(scratch.path()),
         &[],
     );
@@ -590,6 +590,78 @@ fn release_refuses_a_failing_otool_and_cargo_metadata() {
         stderr(&output)
     );
     assert!(!String::from_utf8_lossy(&output.stdout).contains("unreachable"));
+}
+
+/// Compiles `main.c` into `name` under `dir` with `flags`, linking a stub `libmlxc` when asked.
+fn compiled_binary(dir: &Path, name: &str, flags: &[&str]) -> std::path::PathBuf {
+    let source = dir.join("main.c");
+    fs::write(&source, "int main(void) { return 0; }\n").unwrap();
+    let binary = dir.join(name);
+    let status = Command::new("cc")
+        .current_dir(dir)
+        .arg("-o")
+        .arg(&binary)
+        .arg(&source)
+        .args(flags)
+        .status()
+        .expect("cc builds the fixture binary");
+    assert!(status.success());
+    binary
+}
+
+#[test]
+fn release_refuses_mlx_linkage_and_any_rpath() {
+    let scratch = TempDir::new().unwrap();
+    let dir = scratch.path();
+    fs::write(
+        dir.join("stub.c"),
+        "int mlx_version(void *s) { (void)s; return 0; }\n",
+    )
+    .unwrap();
+    let status = Command::new("cc")
+        .current_dir(dir)
+        .args([
+            "-dynamiclib",
+            "-install_name",
+            "@rpath/libmlxc.dylib",
+            "-o",
+            "libmlxc.dylib",
+            "stub.c",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let ollama = "/Applications/Ollama.app/Contents/Resources/mlx_metal_v3";
+    let cases = [
+        (
+            compiled_binary(
+                dir,
+                "linked",
+                &["-L.", "-lmlxc", "-Wl,-rpath", &format!("-Wl,{ollama}")],
+            ),
+            "links @rpath/libmlxc.dylib; the MLX runtime must load at run time",
+        ),
+        (
+            compiled_binary(dir, "rpath", &["-Wl,-rpath", &format!("-Wl,{ollama}")]),
+            "has rpaths it must not need: /Applications/Ollama.app/Contents/Resources/mlx_metal_v3",
+        ),
+    ];
+    for (binary, refusal) in cases {
+        let output = release(
+            r#"check_linkage "$BINARY"; echo unreachable"#,
+            None,
+            &[("BINARY", &binary)],
+        );
+        assert!(stderr(&output).contains(refusal), "{}", stderr(&output));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("unreachable"));
+    }
+    let plain = compiled_binary(dir, "plain", &[]);
+    let output = release(
+        r#"check_linkage "$BINARY" && echo linked"#,
+        None,
+        &[("BINARY", &plain)],
+    );
+    assert_eq!(stdout(&output), "linked\n", "{}", stderr(&output));
 }
 
 #[test]
@@ -779,9 +851,11 @@ cp "$FAKE_CDN/$key" "$out"
 "#;
 
 const STUB_WRANGLER: &str = r#"#!/bin/bash
-# Records each put and stores the object in $FAKE_CDN.
-echo "$4" >>"$FAKE_CDN.puts"
+# Records each put and stores the object in $FAKE_CDN, and fails the put of the key that
+# $FAKE_CDN.fail names.
 key=${4#fugl-cdn/}
+if [[ -f "$FAKE_CDN.fail" && "$(cat "$FAKE_CDN.fail")" == "$key" ]]; then echo "stub put of $key failed" >&2; exit 1; fi
+echo "$4" >>"$FAKE_CDN.puts"
 mkdir -p "$(dirname "$FAKE_CDN/$key")"
 cp "$6" "$FAKE_CDN/$key"
 "#;
@@ -842,10 +916,61 @@ done | upload_release_objects"#
     );
 }
 
+#[test]
+fn release_stops_before_the_manifest_when_a_put_fails() {
+    let scratch = TempDir::new().unwrap();
+    let stubs = scratch.path().join("stubs");
+    fs::create_dir(&stubs).unwrap();
+    write_executable(&stubs.join("curl"), STUB_CURL);
+    write_executable(&stubs.join("wrangler"), STUB_WRANGLER);
+    let cdn = scratch.path().join("cdn");
+    let local = scratch.path().join("local");
+    fs::create_dir(&cdn).unwrap();
+    fs::create_dir(&local).unwrap();
+    let release_key = format!("cidx/releases/{VERSION}");
+    for name in ["mlx.tar.gz", "cpu.tar.gz", "manifest.json"] {
+        fs::write(local.join(name), name).unwrap();
+    }
+    fs::write(
+        scratch.path().join("cdn.fail"),
+        format!("{release_key}/cpu.tar.gz"),
+    )
+    .unwrap();
+    let output = release(
+        &format!(
+            r#"resume=false scratch=$SCRATCH
+for name in mlx.tar.gz cpu.tar.gz manifest.json; do
+    printf '%s\t%s\tcache\ttype\n' "{release_key}/$name" "$LOCAL/$name"
+done | upload_release_objects
+echo "continued after the failed put""#
+        ),
+        Some(&stubs),
+        &[
+            ("SCRATCH", scratch.path()),
+            ("LOCAL", &local),
+            ("FAKE_CDN", &cdn),
+        ],
+    );
+    assert_fails_with(&output, "stub put of");
+    assert!(
+        output.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(
+        fs::read_to_string(scratch.path().join("cdn.puts")).unwrap(),
+        format!("fugl-cdn/{release_key}/mlx.tar.gz\n")
+    );
+    assert!(!cdn.join(&release_key).join("manifest.json").exists());
+}
+
 /// A canned response: request path without its query, status and body.
 type Route = (String, u16, Vec<u8>);
 
-/// Serves `routes` over loopback HTTP until dropped, and 404 for any other path.
+/// The status and body for a request path without its query.
+type Lookup = Box<dyn Fn(&str) -> (u16, Vec<u8>) + Send>;
+
+/// Serves over loopback HTTP until dropped.
 struct Server {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
@@ -853,7 +978,31 @@ struct Server {
 }
 
 impl Server {
+    /// Serves `routes`, and 404 for any other path.
     fn start(routes: Vec<Route>) -> Self {
+        Self::serve(Box::new(move |path| {
+            routes
+                .iter()
+                .find(|(route, _, _)| route == path)
+                .map_or((404, Vec::new()), |(_, status, body)| {
+                    (*status, body.clone())
+                })
+        }))
+    }
+
+    /// Serves the files under `root` at their relative paths, reading each at request time so
+    /// that objects a test adds or removes take effect at once.
+    fn serve_dir(root: PathBuf) -> Self {
+        Self::serve(Box::new(move |path| {
+            let relative = path.trim_start_matches('/');
+            if relative.split('/').any(|part| part == "..") {
+                return (404, Vec::new());
+            }
+            fs::read(root.join(relative)).map_or((404, Vec::new()), |body| (200, body))
+        }))
+    }
+
+    fn serve(lookup: Lookup) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -865,7 +1014,7 @@ impl Server {
                 }
                 // A client that hangs up mid-request fails only its own request.
                 if let Ok(stream) = stream {
-                    let _ = respond(&stream, &routes);
+                    let _ = respond(&stream, &lookup);
                 }
             }
         });
@@ -881,7 +1030,7 @@ impl Server {
     }
 }
 
-fn respond(stream: &TcpStream, routes: &[Route]) -> io::Result<()> {
+fn respond(stream: &TcpStream, lookup: &Lookup) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut request = BufReader::new(stream);
     let mut request_line = String::new();
@@ -893,12 +1042,7 @@ fn respond(stream: &TcpStream, routes: &[Route]) -> io::Result<()> {
     let mut words = request_line.split_whitespace();
     let method = words.next().unwrap_or("");
     let path = words.next().unwrap_or("").split('?').next().unwrap_or("");
-    let (status, body) = routes
-        .iter()
-        .find(|(route, _, _)| route == path)
-        .map_or((404, &[][..]), |(_, status, body)| {
-            (*status, body.as_slice())
-        });
+    let (status, body) = lookup(path);
     let mut response = stream;
     write!(
         response,
@@ -906,7 +1050,7 @@ fn respond(stream: &TcpStream, routes: &[Route]) -> io::Result<()> {
         body.len()
     )?;
     if method != "HEAD" {
-        response.write_all(body)?;
+        response.write_all(&body)?;
     }
     Ok(())
 }
@@ -948,6 +1092,38 @@ fn release_against_cdn(routes: Vec<Route>, script: &str) -> Output {
         Some(stubs.path()),
         &[("CDN_ORIGIN", Path::new(&origin))],
     )
+}
+
+/// Runs `script` after sourcing publish-runtime.sh, with real curl sending its CDN requests to a
+/// loopback server for `routes`.
+fn publish_runtime_against_cdn(routes: Vec<Route>, script: &str) -> Output {
+    let server = Server::start(routes);
+    let stubs = TempDir::new().unwrap();
+    write_executable(&stubs.path().join("curl"), LOOPBACK_CURL);
+    let path = std::env::var("PATH").unwrap();
+    script_command("/bin/bash")
+        .current_dir(REPOSITORY)
+        .env("PATH", format!("{}:{path}", stubs.path().display()))
+        .env("CDN_ORIGIN", server.addr.to_string())
+        .arg("-c")
+        .arg(format!("source scripts/publish-runtime.sh\n{script}"))
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn publish_runtime_reports_a_failed_cdn_probe_as_the_failure() {
+    let key = "runtimes/mlx/mlx-c-0.8.0-1/libmlxc.dylib";
+    let output = publish_runtime_against_cdn(
+        vec![(format!("/{key}"), 500, Vec::new())],
+        &format!("printf '%s\\tfile\\tcache\\ttype\\n' {key} | pending_uploads"),
+    );
+    assert_fails_with(&output, "unexpected HTTP 500");
+    assert!(
+        !stderr(&output).contains("already exists"),
+        "{}",
+        stderr(&output)
+    );
 }
 
 fn assert_fails_with(output: &Output, error: &str) {
@@ -1264,6 +1440,129 @@ fn install_reads_the_latest_version_and_installs_the_binary_and_notices() {
     assert_eq!(leftovers, 1);
 }
 
+/// `cidx runtime status` output, in the shape an mlx build prints, for each state the installer
+/// reports.
+const STATUS_VERIFIED: &str = r#"{
+  "runtime": {
+    "value": "/Applications/Ollama.app/Contents/Resources/mlx_metal_v3",
+    "source": "Ollama",
+    "verification": "sha256",
+    "loaded": false,
+    "mlx_version": "0.32.4-82-gfc344c9",
+    "package": "mlx/mlx-c-0.8.0-1"
+  },
+  "cached": []
+}"#;
+const STATUS_UNPINNED: &str = r#"{
+  "runtime": {
+    "value": "/opt/mlx",
+    "source": "CIDX_MLX_DIR",
+    "verification": "unpinned",
+    "loaded": false,
+    "package": "mlx/mlx-c-0.8.0-1",
+    "warning": "CIDX_MLX_DIR names an unpinned MLX runtime in /opt/mlx: cidx runs it without checking its digests and tries no other place"
+  },
+  "cached": []
+}"#;
+const STATUS_RELATIVE_MLX_DIR: &str = r#"{
+  "runtime": {
+    "value": null,
+    "source": "none",
+    "loaded": false,
+    "package": "mlx/mlx-c-0.8.0-1",
+    "error": "no usable MLX runtime: CIDX_MLX_DIR must name an absolute directory, not rel. Set CIDX_MLX_DIR to an absolute path, or unset it to use Ollama's runtime or the package cidx runtime fetch installs"
+  },
+  "cached": []
+}"#;
+const STATUS_MISSING_MLX_DIR: &str = r#"{
+  "runtime": {
+    "value": null,
+    "source": "none",
+    "loaded": false,
+    "package": "mlx/mlx-c-0.8.0-1",
+    "error": "no usable MLX runtime: CIDX_MLX_DIR is set, so cidx tried only /opt/nope and no other place: no MLX runtime found; looked for libmlxc.dylib in /opt/nope. Unset CIDX_MLX_DIR to use Ollama's runtime or the package cidx runtime fetch installs"
+  },
+  "cached": []
+}"#;
+const STATUS_NONE: &str = r#"{
+  "runtime": {
+    "value": null,
+    "source": "none",
+    "loaded": false,
+    "package": "mlx/mlx-c-0.8.0-1",
+    "error": "no usable MLX runtime: none found in /Applications/Ollama.app/Contents/Resources/mlx_metal_v3, /Users/me/.cidx/runtimes/mlx/mlx-c-0.8.0-1. Run cidx runtime fetch to install one"
+  },
+  "cached": []
+}"#;
+
+/// The installer's stderr after installing a cidx whose `runtime status` prints `status` and
+/// exits with `code`.
+fn install_reporting(status: &str, code: u8) -> String {
+    let install = Install::with_stage(
+        |stage| {
+            write_executable(
+                &stage.join("bin/cidx"),
+                &format!(
+                    "#!/bin/sh\nif [ \"$1 $2\" = 'runtime status' ]; then\n\
+                     cat <<'JSON'\n{status}\nJSON\n\
+                     [ {code} -eq 0 ] || echo 'cidx: Not a directory (os error 20)' >&2\n\
+                     exit {code}\nfi\necho 'cidx 9.9.9 (fixture)'\n"
+                ),
+            );
+        },
+        |_| {},
+    );
+    let output = install.run(&["--base-url", &install.server.base_url()], &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    stderr(&output)
+}
+
+#[test]
+fn install_reports_whether_the_installed_cidx_finds_the_tested_runtime() {
+    let none = install_reporting(STATUS_NONE, 0);
+    assert!(
+        none.contains("cidx found no MLX runtime that matches the one it was tested with"),
+        "{none}"
+    );
+    assert!(
+        none.contains("Run\ncidx-install: cidx runtime fetch"),
+        "{none}"
+    );
+
+    let verified = install_reporting(STATUS_VERIFIED, 0);
+    assert!(
+        verified.contains("cidx found an MLX runtime that matches the one it was tested with"),
+        "{verified}"
+    );
+    assert!(!verified.contains("runtime fetch"), "{verified}");
+
+    let unpinned = install_reporting(STATUS_UNPINNED, 0);
+    assert!(
+        unpinned.contains("CIDX_MLX_DIR names the MLX runtime cidx loads"),
+        "{unpinned}"
+    );
+    assert!(!unpinned.contains("runtime fetch"), "{unpinned}");
+
+    for status in [STATUS_RELATIVE_MLX_DIR, STATUS_MISSING_MLX_DIR] {
+        let broken = install_reporting(status, 0);
+        assert!(
+            broken.contains("cidx cannot use the MLX runtime CIDX_MLX_DIR names"),
+            "{broken}"
+        );
+        assert!(
+            !broken.contains("Run\ncidx-install: cidx runtime fetch"),
+            "{broken}"
+        );
+    }
+
+    let failed = install_reporting("", 1);
+    assert!(
+        failed.contains("warning: cidx runtime status failed"),
+        "{failed}"
+    );
+    assert!(!failed.contains("runtime fetch"), "{failed}");
+}
+
 #[test]
 fn install_accepts_only_https_and_exact_loopback_base_urls() {
     let install = Install::new(|_| {});
@@ -1418,4 +1717,327 @@ fn install_refuses_a_tarball_holding_a_link_anywhere() {
         );
         assert!(!install.installed());
     }
+}
+
+const STUB_RUNTIME_WRANGLER: &str = r#"#!/bin/bash
+# Reports $STUB_WRANGLER_VERSION, and records each put with its cache control and content type
+# and stores the object under $FAKE_CDN, which the loopback server serves. It fails the put of
+# the key that $FAKE_CDN.fail names.
+if [[ $1 == --version ]]; then echo "$STUB_WRANGLER_VERSION"; exit 0; fi
+key=${4#fugl-cdn/}
+if [[ -f "$FAKE_CDN.fail" && "$(cat "$FAKE_CDN.fail")" == "$key" ]]; then echo "stub put of $key failed" >&2; exit 1; fi
+shift 4
+while (($#)); do
+    case $1 in
+    --file) file=$2; shift ;;
+    --cache-control) cache=$2; shift ;;
+    --content-type) type=$2; shift ;;
+    esac
+    shift
+done
+printf '%s\t%s\t%s\n' "$key" "$cache" "$type" >>"$FAKE_CDN.puts"
+mkdir -p "$(dirname "$FAKE_CDN/$key")"
+cp "$file" "$FAKE_CDN/$key"
+"#;
+
+const RUNTIME_FILES: [&str; 3] = ["libmlxc.dylib", "libmlx.dylib", "mlx.metallib"];
+
+/// The files the stub cidx requires a runtime package to hold, besides its manifest.
+const STUB_PACKAGE_FILES: [&str; 5] = [
+    "libmlxc.dylib",
+    "libmlx.dylib",
+    "mlx.metallib",
+    "LICENSE-mlx",
+    "NOTICE.md",
+];
+
+/// Lists `names` in `dir`'s manifest with the size and SHA-256 cidx runtime package records.
+fn write_runtime_manifest(dir: &Path, names: &[&str]) {
+    let files: Vec<Value> = names
+        .iter()
+        .map(|name| {
+            let body = fs::read(dir.join(name)).unwrap();
+            json!({
+                "path": name,
+                "size": body.len(),
+                "sha256": format!("{:x}", Sha256::digest(&body)),
+            })
+        })
+        .collect();
+    fs::write(
+        dir.join("manifest.json"),
+        serde_json::to_vec_pretty(&json!({ "files": files })).unwrap(),
+    )
+    .unwrap();
+}
+
+/// A synthetic runtime package in the layout cidx runtime package writes.
+fn runtime_package(root: &Path) -> PathBuf {
+    let dir = root.join("out/runtimes/mlx/mlx-c-0.8.0-1");
+    fs::create_dir_all(&dir).unwrap();
+    for name in STUB_PACKAGE_FILES {
+        fs::write(dir.join(name), format!("synthetic {name}\n")).unwrap();
+    }
+    write_runtime_manifest(&dir, &STUB_PACKAGE_FILES);
+    dir
+}
+
+/// A stand-in for an mlx cidx whose pinned digests are those of `package`'s runtime files now.
+/// Like cidx, its runtime status selects the package in its data dir only when the files there
+/// match those digests, and lists the files a package must hold. It logs each runtime fetch and
+/// verify, with the configuration it received, to `log`.
+fn stub_cidx(dir: &Path, log: &Path, package: &Path) -> PathBuf {
+    let pins = dir.join("pins");
+    let digests: String = RUNTIME_FILES
+        .iter()
+        .map(|file| {
+            let digest = Sha256::digest(fs::read(package.join(file)).unwrap());
+            format!("{digest:x}  {file}\n")
+        })
+        .collect();
+    fs::write(&pins, digests).unwrap();
+    let package_files = serde_json::to_string(&STUB_PACKAGE_FILES).unwrap();
+    let path = dir.join("cidx");
+    write_executable(
+        &path,
+        &format!(
+            r#"#!/bin/bash
+case "$*" in
+--version) echo "cidx 0.1.0 (commit 000000000000, features mlx)" ;;
+"runtime status")
+    dir=$CIDX_DATA_DIR/runtimes/mlx/mlx-c-0.8.0-1
+    runtime='"error":"no MLX runtime"'
+    if [[ "$(cd "$dir" 2>/dev/null && shasum -a 256 {runtime_files})" == "$(cat {pins:?})" ]]; then
+        runtime="\"value\":\"$dir\",\"source\":\"cidx data dir\",\"verification\":\"sha256\""
+    fi
+    printf '{{"runtime":{{%s,"package":"mlx/mlx-c-0.8.0-1"}},"package_files":%s,"cached":[]}}\n' \
+        "$runtime" '{package_files}' ;;
+"runtime fetch "* | "runtime verify")
+    echo "$* model_base=${{CIDX_MODEL_BASE_URL-unset}} mlx_dir=${{CIDX_MLX_DIR-unset}}" >>{log:?} ;;
+*) exit 2 ;;
+esac
+"#,
+            runtime_files = RUNTIME_FILES.join(" "),
+        ),
+    );
+    path
+}
+
+#[test]
+fn publish_runtime_uploads_immutably_with_the_manifest_last_and_fetches_it_back() {
+    if jq_missing() {
+        return;
+    }
+    let scratch = TempDir::new().unwrap();
+    let root = scratch.path();
+    let package = runtime_package(root);
+    let cdn = root.join("cdn");
+    fs::create_dir(&cdn).unwrap();
+    let server = Server::serve_dir(cdn.clone());
+    let origin = server.addr.to_string();
+    let stubs = root.join("stubs");
+    fs::create_dir(&stubs).unwrap();
+    write_executable(&stubs.join("curl"), LOOPBACK_CURL);
+    write_executable(&stubs.join("wrangler"), STUB_RUNTIME_WRANGLER);
+    let log = root.join("cidx.log");
+    let cidx = stub_cidx(&stubs, &log, &package);
+    let runs = root.join("runs");
+    fs::create_dir(&runs).unwrap();
+    let publish = |args: &[&str], wrangler: &str, path: Option<String>| {
+        let mut command = script_command("/bin/bash");
+        for (name, _) in std::env::vars_os() {
+            let name = name.to_string_lossy().into_owned();
+            if name.starts_with("CLOUDFLARE_") || name.starts_with("WRANGLER_") {
+                command.env_remove(name);
+            }
+        }
+        let path = path
+            .unwrap_or_else(|| format!("{}:{}", stubs.display(), std::env::var("PATH").unwrap()));
+        command
+            .env("PATH", path)
+            .env("CDN_ORIGIN", &origin)
+            .env("FAKE_CDN", &cdn)
+            .env("STUB_WRANGLER_VERSION", wrangler)
+            .env("CIDX_RELEASE_SCRATCH", &runs)
+            .env("CIDX_MODEL_BASE_URL", "https://elsewhere.invalid/models")
+            .env("CIDX_MLX_DIR", "/elsewhere")
+            .arg(Path::new(REPOSITORY).join("scripts/publish-runtime.sh"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let cidx_flag = cidx.to_str().unwrap();
+    let package_arg = package.to_str().unwrap();
+    let args = ["--cidx", cidx_flag, package_arg];
+    let puts = || fs::read_to_string(root.join("cdn.puts")).unwrap_or_default();
+    let logged = || fs::read_to_string(&log).unwrap_or_default();
+    let prefix = "runtimes/mlx/mlx-c-0.8.0-1";
+
+    let dry = publish(&[&["--dry-run"][..], &args].concat(), "4.118.0", None);
+    let printed = stdout(&dry);
+    let keys: Vec<&str> = printed
+        .lines()
+        .filter_map(|line| line.strip_prefix("wrangler r2 object put fugl-cdn/"))
+        .map(|rest| rest.split(' ').next().unwrap())
+        .collect();
+    let expected: Vec<String> = [
+        "libmlxc.dylib",
+        "libmlx.dylib",
+        "mlx.metallib",
+        "LICENSE-mlx",
+        "NOTICE.md",
+        "manifest.json",
+    ]
+    .iter()
+    .map(|name| format!("{prefix}/{name}"))
+    .collect();
+    assert_eq!(keys, expected, "{printed}");
+    assert!(printed.contains("immutable"), "{printed}");
+    assert!(
+        printed.contains("runtime fetch --base-url https://cdn.fugl.dev/runtimes"),
+        "{printed}"
+    );
+    assert!(
+        stderr(&dry).contains("wrangler 4.118.0"),
+        "{}",
+        stderr(&dry)
+    );
+    assert_eq!(puts(), "");
+    assert_eq!(logged(), "");
+
+    let jq = Command::new("/bin/sh")
+        .args(["-c", "command -v jq"])
+        .output()
+        .unwrap();
+    let no_wrangler = root.join("no-wrangler");
+    fs::create_dir(&no_wrangler).unwrap();
+    write_executable(&no_wrangler.join("curl"), LOOPBACK_CURL);
+    std::os::unix::fs::symlink(
+        String::from_utf8(jq.stdout).unwrap().trim(),
+        no_wrangler.join("jq"),
+    )
+    .unwrap();
+    let missing = publish(
+        &args,
+        "4.118.0",
+        Some(format!("{}:/usr/bin:/bin", no_wrangler.display())),
+    );
+    assert_fails_with(&missing, "missing required command: wrangler 4.118.0");
+    assert_fails_with(
+        &publish(&args, "4.0.0", None),
+        "wrangler is 4.0.0; this script is pinned to wrangler 4.118.0",
+    );
+    assert_fails_with(
+        &publish(&["--cidx", "cidx", package_arg], "4.118.0", None),
+        "--cidx must be an absolute path to an executable",
+    );
+    let license = package.join("LICENSE-mlx");
+    fs::write(&license, "tampered\n").unwrap();
+    assert_fails_with(&publish(&args, "4.118.0", None), "does not have the size");
+    fs::write(&license, "synthetic LICENSE-mlx\n").unwrap();
+
+    let rebuilt = package.join("libmlx.dylib");
+    fs::write(&rebuilt, "another libmlx\n").unwrap();
+    write_runtime_manifest(&package, &STUB_PACKAGE_FILES);
+    assert_fails_with(
+        &publish(&args, "4.118.0", None),
+        "against its pinned digests",
+    );
+    fs::write(&rebuilt, "synthetic libmlx.dylib\n").unwrap();
+    fs::remove_file(&license).unwrap();
+    let extra = package.join("LICENSE-extra");
+    fs::write(&extra, "unexpected\n").unwrap();
+    let mut unlisted = STUB_PACKAGE_FILES.to_vec();
+    unlisted.retain(|name| *name != "LICENSE-mlx");
+    unlisted.push("LICENSE-extra");
+    write_runtime_manifest(&package, &unlisted);
+    assert_fails_with(
+        &publish(&args, "4.118.0", None),
+        "requires: unexpected LICENSE-extra missing LICENSE-mlx",
+    );
+    fs::remove_file(&extra).unwrap();
+    fs::write(&license, "synthetic LICENSE-mlx\n").unwrap();
+    write_runtime_manifest(&package, &STUB_PACKAGE_FILES);
+    assert_eq!(puts(), "");
+
+    let fail = root.join("cdn.fail");
+    fs::write(&fail, format!("{prefix}/mlx.metallib")).unwrap();
+    assert_fails_with(&publish(&args, "4.118.0", None), "stub put of");
+    let attempted: Vec<String> = puts()
+        .lines()
+        .map(|line| line.split('\t').next().unwrap().to_owned())
+        .collect();
+    assert_eq!(attempted, expected[..2]);
+    assert!(!cdn.join(prefix).join("manifest.json").exists());
+    assert_eq!(logged(), "");
+    fs::remove_file(&fail).unwrap();
+    fs::remove_dir_all(cdn.join("runtimes")).unwrap();
+    fs::remove_file(root.join("cdn.puts")).unwrap();
+
+    let published = publish(&args, "4.118.0", None);
+    assert!(published.status.success(), "{}", stderr(&published));
+    let put_lines: Vec<String> = puts().lines().map(str::to_owned).collect();
+    let put_keys: Vec<&str> = put_lines
+        .iter()
+        .map(|line| line.split('\t').next().unwrap())
+        .collect();
+    assert_eq!(put_keys, expected);
+    assert!(
+        put_lines
+            .iter()
+            .all(|line| line.contains("\tpublic, max-age=31536000, immutable\t")),
+        "{put_lines:?}"
+    );
+    assert!(put_lines.last().unwrap().ends_with("\tapplication/json"));
+    assert_eq!(
+        fs::read(cdn.join(prefix).join("mlx.metallib")).unwrap(),
+        fs::read(package.join("mlx.metallib")).unwrap()
+    );
+    assert_eq!(
+        logged(),
+        "runtime fetch --base-url https://cdn.fugl.dev/runtimes model_base=unset mlx_dir=unset\n\
+         runtime verify model_base=unset mlx_dir=unset\n"
+    );
+
+    assert_fails_with(
+        &publish(&args, "4.118.0", None),
+        "runtimes/mlx/mlx-c-0.8.0-1/libmlxc.dylib already exists; finish that upload with --resume",
+    );
+    fs::remove_file(cdn.join(prefix).join("manifest.json")).unwrap();
+    fs::remove_file(cdn.join(prefix).join("libmlx.dylib")).unwrap();
+    let before = puts();
+    let resumed = publish(&[&["--resume"][..], &args].concat(), "4.118.0", None);
+    assert!(resumed.status.success(), "{}", stderr(&resumed));
+    let added: Vec<String> = puts()[before.len()..]
+        .lines()
+        .map(|line| line.split('\t').next().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        added,
+        [
+            format!("{prefix}/libmlx.dylib"),
+            format!("{prefix}/manifest.json")
+        ]
+    );
+    fs::remove_file(cdn.join(prefix).join("manifest.json")).unwrap();
+    let before = puts();
+    let resume_dry = [&["--resume", "--dry-run"][..], &args].concat();
+    let printed = stdout(&publish(&resume_dry, "4.118.0", None));
+    let planned: Vec<&str> = printed
+        .lines()
+        .filter_map(|line| line.strip_prefix("wrangler r2 object put fugl-cdn/"))
+        .map(|rest| rest.split(' ').next().unwrap())
+        .collect();
+    assert_eq!(planned, [format!("{prefix}/manifest.json")], "{printed}");
+    fs::write(cdn.join(prefix).join("NOTICE.md"), "other bytes\n").unwrap();
+    assert_fails_with(
+        &publish(&resume_dry, "4.118.0", None),
+        "NOTICE.md differs from",
+    );
+    assert_eq!(puts(), before);
+    assert_fails_with(
+        &publish(&[&["--resume"][..], &args].concat(), "4.118.0", None),
+        "NOTICE.md differs from",
+    );
+    assert_eq!(fs::read_dir(&runs).unwrap().count(), 0);
 }

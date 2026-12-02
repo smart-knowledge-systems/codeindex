@@ -8,7 +8,6 @@ set -eu
 trap 'printf "cidx-install: error: the installer is incomplete; download it again\n" >&2; exit 1' EXIT
 
 DEFAULT_BASE_URL="https://cdn.fugl.dev/cidx"
-MLX_RUNTIME_DIR="/Applications/Ollama.app/Contents/Resources/mlx_metal_v3"
 
 usage() {
     cat <<'EOF'
@@ -144,6 +143,34 @@ install_files() {
     done
 }
 
+# The installed cidx checks the runtime itself, so the installer holds no copy of the pinned digests.
+report_runtime() {
+    if ! runtime_status=$("$prefix/bin/cidx" runtime status 2>/dev/null); then
+        say "warning: cidx runtime status failed, so the installer could not tell whether cidx finds"
+        say "an MLX runtime. Run cidx runtime status to see why."
+        return
+    fi
+    case "$runtime_status" in
+    *'"verification": "sha256"'*)
+        say "cidx found an MLX runtime that matches the one it was tested with."
+        ;;
+    *'"verification": "unpinned"'*)
+        say "CIDX_MLX_DIR names the MLX runtime cidx loads; cidx runs it without checking its digests."
+        ;;
+    *'"error": "no usable MLX runtime: CIDX_MLX_DIR'*)
+        say "cidx cannot use the MLX runtime CIDX_MLX_DIR names, and tries no other place while it is"
+        say "set. Set CIDX_MLX_DIR to the absolute path of a complete runtime, or unset it so cidx uses"
+        say "Ollama's runtime or the one cidx runtime fetch installs. cidx runtime status shows why."
+        ;;
+    *)
+        say "cidx found no MLX runtime that matches the one it was tested with: Ollama is missing from"
+        say "/Applications and ~/Applications, or its runtime is from another Ollama version. Run"
+        say "cidx runtime fetch to install the tested runtime. Until then the light model runs on the CPU"
+        say "and the full model refuses to load. cidx runtime status shows what cidx found."
+        ;;
+    esac
+}
+
 report_installed() {
     say "installed $prefix/bin/cidx and its notices in $prefix/share/doc/cidx"
     if installed=$("$prefix/bin/cidx" --version 2>/dev/null); then
@@ -151,10 +178,7 @@ report_installed() {
     else
         say "warning: $prefix/bin/cidx --version failed"
     fi
-    if [ "$build" = mlx ] && [ ! -e "$MLX_RUNTIME_DIR/libmlxc.dylib" ]; then
-        say "warning: the MLX build loads libmlxc from $MLX_RUNTIME_DIR, which is missing."
-        say "warning: install Ollama in /Applications, or reinstall with --cpu."
-    fi
+    [ "$build" != mlx ] || report_runtime
     case ":$PATH:" in
     *":$prefix/bin:"*) ;;
     *) say "add $prefix/bin to PATH, for example: export PATH=\"$prefix/bin:\$PATH\"" ;;

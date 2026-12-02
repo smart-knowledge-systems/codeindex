@@ -23,6 +23,7 @@ mod ranking;
 mod retrieval;
 #[cfg(any(feature = "inference", test))]
 mod retrieval_scope;
+mod runtime;
 mod secrets;
 mod source;
 mod storage;
@@ -279,6 +280,11 @@ enum Command {
     Model {
         #[command(subcommand)]
         command: ModelCommand,
+    },
+    /// Fetch and inspect the MLX runtime that an mlx build loads.
+    Runtime {
+        #[command(subcommand)]
+        command: RuntimeCommand,
     },
     /// Find indexed files and commits with semantic, keyword and symbol ranking.
     #[cfg(feature = "inference")]
@@ -622,6 +628,71 @@ enum ModelCommand {
         #[arg(long, value_name = "MODEL=FINGERPRINT")]
         query_compatible_with: Vec<models::CompatibleModel>,
     },
+}
+
+#[derive(Subcommand)]
+enum RuntimeCommand {
+    /// Download and verify the MLX runtime package this cidx loads from its data directory.
+    Fetch {
+        /// Override the runtimes sibling of CIDX_MODEL_BASE_URL and the default CDN URL.
+        #[arg(long)]
+        base_url: Option<String>,
+    },
+    /// Report the runtime this build would load, without loading it, and the cached packages.
+    Status,
+    /// Verify all cached runtime packages and fail if any is invalid.
+    Verify,
+    /// Delete a fetched runtime package, or what interrupted fetches left, from the data
+    /// directory.
+    Remove {
+        /// The package version, such as mlx-c-0.8.0-1.
+        #[arg(required_unless_present = "staged", conflicts_with = "staged")]
+        version: Option<String>,
+        /// Delete the staging directories of interrupted fetches instead. Run it only while no
+        /// fetch is running.
+        #[arg(long)]
+        staged: bool,
+    },
+    /// Write an MLX runtime as <out>/mlx/<version>/ with a manifest that fetch accepts.
+    #[cfg(feature = "mlx")]
+    Package {
+        /// A runtime directory holding libmlxc.dylib, libmlx.dylib and mlx.metallib. Defaults to
+        /// Ollama's.
+        #[arg(long, value_name = "DIR")]
+        from: Option<PathBuf>,
+        /// Add FILE at PATH inside the package, such as a license the source lacks. Repeat for
+        /// each file.
+        #[arg(long = "file", value_name = "PATH=FILE")]
+        files: Vec<models::PackageFile>,
+        /// Directory that receives mlx/<version>/.
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value = runtime::VERSION)]
+        version: String,
+    },
+}
+
+#[derive(Serialize)]
+struct RuntimeStatus {
+    runtime: runtime::RuntimeReport,
+    /// Every file besides `manifest.json` that the package this build fetches must hold.
+    #[cfg(feature = "mlx")]
+    package_files: Vec<&'static str>,
+    cached: Vec<models::ModelStatus>,
+}
+
+#[derive(Serialize)]
+struct RuntimeRemoved {
+    name: &'static str,
+    version: String,
+    path: PathBuf,
+    removed: bool,
+}
+
+#[derive(Serialize)]
+struct StagedRemoved {
+    name: &'static str,
+    removed: Vec<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -1172,7 +1243,8 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
         } => {
             let models = ModelSettings::resolve(&models, model_dir.as_deref())?;
             let location = store.locate(&path)?;
-            let report = health::doctor(&location, describe_models(&models, model_dir));
+            let runtime = doctor_runtime(&models, model_dir.as_deref());
+            let report = health::doctor(&location, describe_models(&models, model_dir), runtime);
             if json {
                 write_report(&report)?;
             } else {
@@ -1256,6 +1328,7 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
         Command::Scan { path } => write_report(&walker::scan(&path)?),
         Command::Eval(args) => evaluation::run(args),
         Command::Model { command } => run_model(command),
+        Command::Runtime { command } => run_runtime(command),
         #[cfg(feature = "inference")]
         Command::Search {
             query,
@@ -1552,7 +1625,12 @@ fn run_model(command: ModelCommand) -> Result<(), Box<dyn Error>> {
             version,
             base_url,
             max_bytes,
-        } => write_report(&cache()?.fetch(&name, &version, base_url, max_bytes)?),
+        } => write_report(&cache()?.fetch(
+            &name,
+            &version,
+            &models::model_base_url(base_url)?,
+            max_bytes,
+        )?),
         ModelCommand::Status => write_report(&cache()?.status()?),
         ModelCommand::Package {
             from,
@@ -1575,23 +1653,75 @@ fn run_model(command: ModelCommand) -> Result<(), Box<dyn Error>> {
                 query_compatible_with,
             },
         )?),
-        ModelCommand::Verify => {
-            let reports = cache()?.status()?;
-            write_report(&reports)?;
-            if reports.iter().all(|report| report.staging) {
-                return Err(io::Error::other(
-                    "no cached model versions to verify. Run cidx model fetch first",
-                )
-                .into());
-            }
-            if reports
-                .iter()
-                .any(|report| !report.verified && !report.staging)
-            {
-                return Err(io::Error::other("cached model verification failed").into());
-            }
-            Ok(())
+        ModelCommand::Verify => verify_cache(&cache()?, "model", "cidx model fetch"),
+    }
+}
+
+/// Reports every cached version and fails when none is cached or any fails its checks.
+fn verify_cache(cache: &models::Cache, kind: &str, fetch: &str) -> Result<(), Box<dyn Error>> {
+    let reports = cache.status()?;
+    write_report(&reports)?;
+    if reports.iter().all(|report| report.staging) {
+        return Err(io::Error::other(format!(
+            "no cached {kind} versions to verify. Run {fetch} first"
+        ))
+        .into());
+    }
+    if reports
+        .iter()
+        .any(|report| !report.verified && !report.staging)
+    {
+        return Err(io::Error::other(format!("cached {kind} verification failed")).into());
+    }
+    Ok(())
+}
+
+fn run_runtime(command: RuntimeCommand) -> Result<(), Box<dyn Error>> {
+    let cache = models::Cache::runtimes_from_env;
+    match command {
+        #[cfg(feature = "mlx")]
+        RuntimeCommand::Fetch { base_url } => write_report(&cache()?.fetch_checked(
+            runtime::NAME,
+            runtime::VERSION,
+            &runtime::base_url(base_url)?,
+            None,
+            runtime::check_package,
+        )?),
+        #[cfg(not(feature = "mlx"))]
+        RuntimeCommand::Fetch { .. } => Err(io::Error::other(
+            "this cidx was built without mlx and never loads an MLX runtime; fetch one with an mlx build",
+        )
+        .into()),
+        RuntimeCommand::Status => write_report(&RuntimeStatus {
+            runtime: runtime::RuntimeReport::current(),
+            #[cfg(feature = "mlx")]
+            package_files: runtime::package_contents(),
+            cached: cache()?.status()?,
+        }),
+        RuntimeCommand::Verify => verify_cache(&cache()?, "runtime", "cidx runtime fetch"),
+        RuntimeCommand::Remove {
+            version: Some(version),
+            ..
+        } => {
+            let path = cache()?.remove(runtime::NAME, &version)?;
+            write_report(&RuntimeRemoved {
+                name: runtime::NAME,
+                version,
+                path,
+                removed: true,
+            })
         }
+        RuntimeCommand::Remove { version: None, .. } => write_report(&StagedRemoved {
+            name: runtime::NAME,
+            removed: cache()?.remove_staged(runtime::NAME)?,
+        }),
+        #[cfg(feature = "mlx")]
+        RuntimeCommand::Package {
+            from,
+            files,
+            out,
+            version,
+        } => write_report(&runtime::package(from.as_deref(), &files, &out, &version)?),
     }
 }
 
@@ -1762,6 +1892,35 @@ fn describe_model(model_dir: Option<PathBuf>) -> Result<String, String> {
         .load()
         .map(|tokenizer| format!("found a model with tokenizer {}", tokenizer.fingerprint()))
         .map_err(|error| format!("{error}. Run cidx model fetch or pass --model-dir"))
+}
+
+/// The MLX runtime check for `doctor`: required when a configured model needs MLX, a warning
+/// when the light model would only prefer it, and absent when nothing would use it. An invalid
+/// `CIDX_QQI_DEVICE` fails the check, since no light model can load until it is fixed.
+#[cfg(feature = "mlx")]
+fn doctor_runtime(
+    models: &ModelSettings,
+    model_dir: Option<&Path>,
+) -> Option<(bool, Result<String, String>)> {
+    let device = match model_settings::qqi_device() {
+        Ok(device) => device.value,
+        Err(error) => return Some((true, Err(error.to_string()))),
+    };
+    match runtime::mlx_use(models, model_dir, device) {
+        runtime::MlxUse::Unused => None,
+        uses => Some((
+            uses == runtime::MlxUse::Required,
+            runtime::RuntimeReport::current().summary(),
+        )),
+    }
+}
+
+#[cfg(not(feature = "mlx"))]
+fn doctor_runtime(
+    _models: &ModelSettings,
+    _model_dir: Option<&Path>,
+) -> Option<(bool, Result<String, String>)> {
+    None
 }
 
 /// Finds the configured index model, and a separate query model, without loading weights.
@@ -1967,6 +2126,9 @@ fn hint(_: &(dyn Error + 'static)) -> &'static str {
 }
 
 fn main() -> ExitCode {
+    // cidx picks and verifies the runtime itself, so gemlet must never load one it found.
+    #[cfg(feature = "mlx")]
+    gemlet::mlx_runtime::disable_default_search();
     let cli = Cli::parse();
     let result = if cli.llm {
         write_text(local_commands::AGENT_GUIDE)

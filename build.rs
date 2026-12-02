@@ -3,12 +3,6 @@ use std::env;
 const BUILD_COMMIT_VAR: &str = "CIDX_BUILD_COMMIT";
 
 fn main() {
-    if let Some(dir) = env::var_os("DEP_GEMLET_MLX_RUNTIME_DIR") {
-        println!(
-            "cargo::rustc-link-arg=-Wl,-rpath,{}",
-            std::path::Path::new(&dir).display()
-        );
-    }
     println!("cargo::rerun-if-env-changed={BUILD_COMMIT_VAR}");
     println!("cargo::rustc-env=CIDX_VERSION={}", version_string());
 }

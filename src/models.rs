@@ -24,6 +24,8 @@ mod package;
 
 use crate::model_settings::ModelRef;
 
+#[cfg(feature = "mlx")]
+pub(crate) use package::PackageReport;
 pub(crate) use package::{PackageFile, PackageSource, package};
 
 pub(crate) const DEFAULT_NAME: &str = "embeddinggemma-2";
@@ -189,12 +191,33 @@ pub(crate) struct ModelStatus {
     error: Option<String>,
 }
 
+/// Where a fetched version is when [`Cache::fetch_checked`] asks whether to accept it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fetched {
+    /// Downloaded into a staging directory that a refusal discards, so nothing is installed.
+    Staged,
+    /// Installed already, by an earlier or concurrent fetch.
+    Installed,
+}
+
+/// Verified packages under one directory of the data directory: models, or runtimes.
 pub(crate) struct Cache {
     data_dir: PathBuf,
+    kind: &'static str,
 }
 
 impl Cache {
+    /// The model cache, `<data-dir>/models`.
     pub(crate) fn from_env() -> io::Result<Self> {
+        Self::kind_from_env("models")
+    }
+
+    /// The runtime cache, `<data-dir>/runtimes`, which holds packages in the model layout.
+    pub(crate) fn runtimes_from_env() -> io::Result<Self> {
+        Self::kind_from_env("runtimes")
+    }
+
+    fn kind_from_env(kind: &'static str) -> io::Result<Self> {
         let data_dir = match env::var_os("CIDX_DATA_DIR") {
             Some(path) if path.is_empty() => return Err(invalid("CIDX_DATA_DIR is empty")),
             Some(path) => PathBuf::from(path),
@@ -202,15 +225,30 @@ impl Cache {
         };
         Ok(Self {
             data_dir: std::path::absolute(data_dir)?,
+            kind,
         })
     }
 
+    /// Fetches `<base_url>/<name>/<version>/` into the cache and verifies it.
     pub(crate) fn fetch(
         &self,
         name: &str,
         version: &str,
-        base_url: Option<String>,
+        base_url: &str,
         max_bytes: Option<u64>,
+    ) -> io::Result<ModelStatus> {
+        self.fetch_checked(name, version, base_url, max_bytes, |_, _| Ok(()))
+    }
+
+    /// [`Self::fetch`], refusing a version `accept` rejects: before it is published from staging,
+    /// and when it is already installed.
+    pub(crate) fn fetch_checked(
+        &self,
+        name: &str,
+        version: &str,
+        base_url: &str,
+        max_bytes: Option<u64>,
+        accept: impl Fn(&Path, Fetched) -> io::Result<()>,
     ) -> io::Result<ModelStatus> {
         if !valid_id(name) || !valid_id(version) {
             return Err(invalid("invalid model name or version"));
@@ -218,12 +256,13 @@ impl Cache {
         let max_bytes = max_model_bytes(max_bytes)?;
         fs::create_dir_all(&self.data_dir)?;
         let data = Dir::open_ambient_dir(&self.data_dir, ambient_authority())?;
-        let models = open_or_create_dir(&data, "models")?;
+        let models = open_or_create_dir(&data, self.kind)?;
         let model = open_or_create_dir(&models, name)?;
-        let model_path = self.data_dir.join("models").join(name);
+        let model_path = self.data_dir.join(self.kind).join(name);
         let path = model_path.join(version);
         if let Some(existing) = open_optional_dir(&model, version)? {
             verify_dir(&existing, Check::Full)?;
+            accept(&path, Fetched::Installed)?;
             return Ok(model_status(name, Some(version), path, Ok(())));
         }
 
@@ -279,12 +318,14 @@ impl Cache {
             .file_name()
             .expect("staging directory has a name");
         verify_dir(&model.open_dir_nofollow(stage_name)?, Check::Full)?;
+        accept(stage.path(), Fetched::Staged)?;
         // Publish the complete tree in one rename. A concurrent winner is verified below.
         if let Err(err) = model.rename(stage_name, &model, version) {
             let Some(existing) = open_optional_dir(&model, version)? else {
                 return Err(err);
             };
             verify_dir(&existing, Check::Full)?;
+            accept(&path, Fetched::Installed)?;
         }
         sync_dir(&model_path)?;
         Ok(model_status(name, Some(version), path, Ok(())))
@@ -296,7 +337,7 @@ impl Cache {
         };
         let mut reports = Vec::new();
         for name in ids(&models)? {
-            let model_path = self.data_dir.join("models").join(&name);
+            let model_path = self.data_dir.join(self.kind).join(&name);
             let versions = models
                 .open_dir_nofollow(&name)
                 .and_then(|model| Ok((ids(&model)?, model)));
@@ -340,15 +381,70 @@ impl Cache {
         };
         let path = self
             .data_dir
-            .join("models")
+            .join(self.kind)
             .join(&model.name)
             .join(&model.version);
         Ok(open_optional_dir(&versions, &model.version)?.map(|version| (path, version)))
     }
 
+    /// Where `name/version` sits in this cache, whether or not it is installed.
+    #[cfg(feature = "mlx")]
+    pub(crate) fn version_path(&self, name: &str, version: &str) -> PathBuf {
+        self.data_dir.join(self.kind).join(name).join(version)
+    }
+
+    /// Deletes an installed version. A process that already loaded files from it keeps them.
+    pub(crate) fn remove(&self, name: &str, version: &str) -> io::Result<PathBuf> {
+        if !valid_id(name) || !valid_id(version) {
+            return Err(invalid("invalid name or version"));
+        }
+        let path = self.data_dir.join(self.kind).join(name).join(version);
+        let not_installed = || {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{name}/{version} is not installed in {}", path.display()),
+            )
+        };
+        let versions = match self.open_models()? {
+            Some(models) => open_optional_dir(&models, name)?.ok_or_else(not_installed)?,
+            None => return Err(not_installed()),
+        };
+        if open_optional_dir(&versions, version)?.is_none() {
+            return Err(not_installed());
+        }
+        versions.remove_dir_all(version)?;
+        sync_dir(&self.data_dir.join(self.kind).join(name))?;
+        Ok(path)
+    }
+
+    /// Deletes the staging directories that interrupted fetches of `name` left. A fetch still
+    /// running would lose its download, so call it only when none is.
+    pub(crate) fn remove_staged(&self, name: &str) -> io::Result<Vec<PathBuf>> {
+        if !valid_id(name) {
+            return Err(invalid("invalid name"));
+        }
+        let Some(versions) = self
+            .open_models()?
+            .map(|models| open_optional_dir(&models, name))
+            .transpose()?
+            .flatten()
+        else {
+            return Ok(Vec::new());
+        };
+        let path = self.data_dir.join(self.kind).join(name);
+        let stages = names(&versions, |entry| entry.starts_with(STAGING_PREFIX))?;
+        for stage in &stages {
+            versions.remove_dir_all(stage)?;
+        }
+        if !stages.is_empty() {
+            sync_dir(&path)?;
+        }
+        Ok(stages.iter().map(|stage| path.join(stage)).collect())
+    }
+
     fn open_models(&self) -> io::Result<Option<Dir>> {
         match Dir::open_ambient_dir(&self.data_dir, ambient_authority()) {
-            Ok(data) => open_optional_dir(&data, "models"),
+            Ok(data) => open_optional_dir(&data, self.kind),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err),
         }
@@ -1011,21 +1107,25 @@ fn sync_dir_handle(_: &Dir) -> io::Result<()> {
     Ok(())
 }
 
+/// The model base URL: the flag, then `CIDX_MODEL_BASE_URL`, then the CDN default.
+pub(crate) fn model_base_url(flag: Option<String>) -> io::Result<String> {
+    match (flag, env::var("CIDX_MODEL_BASE_URL")) {
+        (Some(url), _) | (None, Ok(url)) => Ok(url),
+        (None, Err(env::VarError::NotPresent)) => Ok(DEFAULT_BASE_URL.to_owned()),
+        (None, Err(env::VarError::NotUnicode(_))) => {
+            Err(invalid("CIDX_MODEL_BASE_URL must use UTF-8"))
+        }
+    }
+}
+
 struct Remote {
     version_url: String,
     agent: Agent,
 }
 
 impl Remote {
-    fn new(base_url: Option<String>, name: &str, version: &str) -> io::Result<Self> {
-        let base_url = match (base_url, env::var("CIDX_MODEL_BASE_URL")) {
-            (Some(url), _) | (None, Ok(url)) => url,
-            (None, Err(env::VarError::NotPresent)) => DEFAULT_BASE_URL.to_owned(),
-            (None, Err(env::VarError::NotUnicode(_))) => {
-                return Err(invalid("CIDX_MODEL_BASE_URL must use UTF-8"));
-            }
-        };
-        let https = validate_base_url(&base_url)?;
+    fn new(base_url: &str, name: &str, version: &str) -> io::Result<Self> {
+        let https = validate_base_url(base_url)?;
         let agent = Agent::config_builder()
             .max_redirects(0)
             .https_only(https)
@@ -1133,14 +1233,14 @@ mod tests {
             "ftp://127.0.0.1/models",
             "example.com/models",
         ] {
-            assert!(Remote::new(Some(url.into()), "a", "1").is_err(), "{url}");
+            assert!(Remote::new(url, "a", "1").is_err(), "{url}");
         }
         for url in [
             "https://example.com/models",
             "http://127.0.0.1:8080/models",
             "http://[::1]/models",
         ] {
-            assert!(Remote::new(Some(url.into()), "a", "1").is_ok(), "{url}");
+            assert!(Remote::new(url, "a", "1").is_ok(), "{url}");
         }
     }
 

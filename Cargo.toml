@@ -14,7 +14,7 @@ mlx = ["inference", "gemlet/mlx"]
 cap-fs-ext = "3.4"
 cap-std = "3.4"
 clap = { version = "4.6", features = ["derive"] }
-gemlet = { git = "ssh://git@git.fugl.dev/sks/gemlet", rev = "139e9a7fcb2974974f6da756d01a7fd0b2fa1cc2", default-features = false, features = ["tokenizer"] }
+gemlet = { git = "ssh://git@git.fugl.dev/sks/gemlet", rev = "69155952d141df043055ff1f59c2836e3387c5b8", default-features = false, features = ["tokenizer"] }
 ignore = "0.4"
 postgres = "0.19"
 regex = "1"
@@ -52,3 +52,8 @@ libc = "0.2"
 
 [dev-dependencies]
 sqlite-vec = "0.1.7"
+
+# An mlx build hashes the 200 MB MLX runtime before loading it. Unoptimized SHA-256 takes
+# seconds, enough to time out MCP and CLI tests in debug builds.
+[profile.dev.package.sha2]
+opt-level = 3

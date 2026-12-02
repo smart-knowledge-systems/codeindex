@@ -17,7 +17,7 @@ candle-metal-kernels	0.11.1	text	yarn.txt
 core-foundation-sys	0.8.7	none	Bindings to Apple's CoreFoundation system framework; bundles no code.
 esaxx-rs	0.1.10	text	esaxx.txt
 fancy-regex	0.14.0	none	tests/oniguruma holds C test files that are not built.
-gemlet	git+ssh://git@git.fugl.dev/sks/gemlet?rev=139e9a7fcb2974974f6da756d01a7fd0b2fa1cc2#139e9a7fcb2974974f6da756d01a7fd0b2fa1cc2	none	reference/mlx holds MLX-C headers and Ollama Go wrappers kept for reference and not built; src/mlx_ffi.rs declares the MLX-C ABI, and the MLX build links libmlxc through an rpath into Ollama's runtime, so no MLX code is bundled.
+gemlet	git+ssh://git@git.fugl.dev/sks/gemlet?rev=69155952d141df043055ff1f59c2836e3387c5b8#69155952d141df043055ff1f59c2836e3387c5b8	none	reference/mlx holds MLX-C headers and Ollama Go wrappers kept for reference and not built; src/mlx_ffi.rs declares the MLX-C ABI as a table of function pointers that gemlet fills by opening libmlxc with dlopen at run time, and nothing links MLX, so no MLX code is bundled; the MLX runtime package carries its own notices.
 libloading	0.8.9	none	tests holds prebuilt Windows DLLs that only its tests load; nothing is built or linked from them.
 libsqlite3-sys	0.38.2	text	sqlite.txt
 metal	0.29.0	none	examples holds Metal shaders that are not built.
