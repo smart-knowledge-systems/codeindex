@@ -1,3 +1,7 @@
+mod common;
+
+use common::HermeticEnv;
+
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
@@ -123,6 +127,7 @@ fn descriptor(path: &str, bytes: &[u8]) -> Value {
 
 fn cidx(data: &TempDir) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_cidx"));
+    command.hermetic();
     command
         .env("CIDX_DATA_DIR", data.path())
         .env_remove("CIDX_MODEL_BASE_URL");
@@ -324,6 +329,7 @@ fn unusable_data_directory_falls_back_to_discovery() {
     fs::write(snapshot.join("tokenizer.json"), TOKENIZER).unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_cidx"))
+        .hermetic()
         .env("CIDX_DATA_DIR", &not_a_directory)
         .env("HOME", scratch.path())
         .env("OLLAMA_MODELS", scratch.path().join("ollama"))

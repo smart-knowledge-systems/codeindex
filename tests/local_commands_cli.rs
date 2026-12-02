@@ -1,3 +1,7 @@
+mod common;
+
+use common::HermeticEnv;
+
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::{env, fs};
@@ -27,6 +31,7 @@ fn cidx(scratch: &Path, args: &[&str]) -> Command {
 
 fn isolated_command(program: &str, scratch: &Path) -> Command {
     let mut command = Command::new(program);
+    command.hermetic();
     for (key, _) in env::vars_os() {
         if key.as_encoded_bytes().starts_with(b"GIT_") {
             command.env_remove(key);
@@ -307,6 +312,41 @@ fn options_that_load_no_model_refuse_the_model_flags() {
         .cloned()
         .unwrap();
     assert_eq!(model["outcome"], "skip", "{model}");
+}
+
+#[test]
+fn a_hermetic_command_ignores_hostile_configuration_variables() {
+    const HOSTILE: [(&str, &str); 6] = [
+        ("CIDX_MODEL_LEVEL", "light"),
+        ("CIDX_DATA_DIR", "/nonexistent/cidx-hostile-data"),
+        ("CIDX_INDEX_MODEL", "bogus/9"),
+        ("QQI_MODEL_DIR", "/nonexistent/qqi-hostile-model"),
+        ("GEMMA_DEVICE", "bogus"),
+        ("GEMLET_WORKERS", "0"),
+    ];
+    let scratch = TempDir::new().unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    let config = || cidx(&root, &["config", "--json"]);
+
+    let clean = config().hermetic().output().unwrap();
+    let mut hostile = config();
+    hostile.envs(HOSTILE).hermetic();
+    for (name, _) in HOSTILE {
+        assert!(
+            hostile
+                .get_envs()
+                .any(|(set, value)| set == name && value.is_none()),
+            "{name} reaches the command"
+        );
+    }
+    let hostile = hostile.output().unwrap();
+    assert_eq!(json(&hostile), json(&clean));
+
+    let leaked = config().envs(HOSTILE).output().unwrap();
+    assert_ne!(
+        leaked.stdout, clean.stdout,
+        "the hostile variables must matter"
+    );
 }
 
 #[test]
