@@ -367,13 +367,12 @@ mod resolution {
         );
     }
 
-    #[test]
-    fn fetch_refuses_a_package_that_differs_from_the_pinned_runtime() {
-        let data = TempDir::new().unwrap();
-        let scratch = TempDir::new().unwrap();
-        let runtime = stub_runtime(scratch.path(), "runtime");
-        let publish = scratch.path().join("publish");
-        let mut package = cidx(data.path());
+    /// Publishes a stub runtime as `mlx/mlx-c-0.8.0-1` under `<scratch>/publish/runtimes`, in the
+    /// layout a CDN serves, and returns `<scratch>/publish`.
+    fn publish_stub_package(data: &Path, scratch: &Path) -> PathBuf {
+        let runtime = stub_runtime(scratch, "runtime");
+        let publish = scratch.join("publish");
+        let mut package = cidx(data);
         package.args([
             "model",
             "package",
@@ -387,7 +386,7 @@ mod resolution {
                 .arg("--file")
                 .arg(format!("{file}={}", runtime.join(file).display()));
         }
-        let license = scratch.path().join("LICENSE-mlx");
+        let license = scratch.join("LICENSE-mlx");
         fs::write(&license, "MIT License\n").unwrap();
         package
             .arg("--file")
@@ -399,6 +398,14 @@ mod resolution {
                 .output()
                 .unwrap(),
         );
+        publish
+    }
+
+    #[test]
+    fn fetch_refuses_a_package_that_differs_from_the_pinned_runtime() {
+        let data = TempDir::new().unwrap();
+        let scratch = TempDir::new().unwrap();
+        let publish = publish_stub_package(data.path(), scratch.path());
         let server = Server::serve_dir(&publish);
         let fetched = cidx(data.path())
             .env("CIDX_MODEL_BASE_URL", server.url("models"))
@@ -572,6 +579,57 @@ mod resolution {
         ]);
         assert!(!cpu.contains("runtime fetch"), "{cpu}");
         assert!(!opened(&stub));
+    }
+
+    /// A runtime the pin refuses stops setup before it fetches a model or creates the index.
+    #[test]
+    fn setup_stops_at_a_refused_runtime_before_the_model_fetch_and_init() {
+        let data = TempDir::new().unwrap();
+        let repo = git_repository();
+        let empty = TempDir::new().unwrap();
+        let scratch = TempDir::new().unwrap();
+        let publish = publish_stub_package(data.path(), scratch.path());
+        let server = Server::serve_dir(&publish);
+        let setup = |args: &[&str]| {
+            cidx(data.path())
+                .arg("setup")
+                .args(args)
+                .env("GEMLET_MLX_DIR", empty.path())
+                .env("HOME", scratch.path())
+                .env("CIDX_MODEL_BASE_URL", server.url("models"))
+                .current_dir(repo.path())
+                .output()
+                .unwrap()
+        };
+        let plan = setup(&["--dry-run"]);
+        let plan = String::from_utf8(plan.stdout).unwrap();
+        let database = plan
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("init (SQLite at "))
+            .and_then(|rest| rest.strip_suffix(')'))
+            .unwrap_or_else(|| panic!("{plan}"));
+        assert!(Path::new(database).is_absolute(), "{plan}");
+        assert!(plan.contains("runtime fetch mlx/mlx-c-0.8.0-1"), "{plan}");
+        assert!(plan.contains("model fetch"), "{plan}");
+
+        let applied = setup(&["--yes"]);
+        drop(server);
+        assert!(!applied.status.success());
+        assert!(
+            stderr(&applied).contains("differs from the pinned runtime"),
+            "{}",
+            stderr(&applied)
+        );
+        assert!(stderr(&applied).contains("so it installed nothing"));
+        assert!(!installed(data.path()).exists());
+        assert!(
+            !data.path().join("models").exists(),
+            "setup fetched a model after the runtime was refused"
+        );
+        assert!(
+            !Path::new(database).exists(),
+            "setup created {database} after the runtime was refused"
+        );
     }
 
     #[test]
