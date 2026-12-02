@@ -795,10 +795,18 @@ impl Install {
     }
 
     fn run(&self, args: &[&str], envs: &[(&str, &str)]) -> Output {
+        self.run_script(
+            &Path::new(REPOSITORY).join("scripts/install.sh"),
+            args,
+            envs,
+        )
+    }
+
+    fn run_script(&self, script: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
         let path = std::env::var("PATH").unwrap();
         Command::new("sh")
             .hermetic()
-            .arg(Path::new(REPOSITORY).join("scripts/install.sh"))
+            .arg(script)
             .arg("--prefix")
             .arg(self.prefix())
             .args(args)
@@ -930,5 +938,29 @@ fn install_checks_the_hardware_rather_than_the_shell_architecture() {
             "{}",
             stderr(&output)
         );
+    }
+}
+
+#[test]
+fn install_fails_and_installs_nothing_when_the_script_is_truncated() {
+    let install = Install::new(|_| {});
+    let base_url = install.server.base_url();
+    let script = fs::read_to_string(Path::new(REPOSITORY).join("scripts/install.sh")).unwrap();
+    let last_line = script.trim_end().rfind('\n').unwrap() + 1;
+    assert_eq!(&script[last_line..], "{ main \"$@\"; }\n");
+    let middle = script[..script.len() / 2].rfind('\n').unwrap() + 1;
+    let truncated = install.scratch.path().join("truncated.sh");
+    for cut in [last_line, last_line + "{ main \"$@\";".len(), middle] {
+        fs::write(&truncated, &script[..cut]).unwrap();
+        let output = install.run_script(&truncated, &["--base-url", &base_url], &[]);
+        assert!(!output.status.success(), "cut at {cut} succeeded");
+        assert!(!install.installed(), "cut at {cut} installed");
+        if cut == last_line {
+            assert!(
+                stderr(&output).contains("the installer is incomplete"),
+                "{}",
+                stderr(&output)
+            );
+        }
     }
 }

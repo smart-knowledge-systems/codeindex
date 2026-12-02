@@ -2,8 +2,10 @@
 # Installs a cidx release from the project CDN:
 #   curl -fsSL https://cdn.fugl.dev/cidx/install.sh | sh -s -- [--version X.Y.Z] [--cpu] [--prefix DIR]
 # Everything is defined before main runs, and main runs inside a brace group on the last line, which
-# the shell parses whole before running, so a download truncated anywhere executes nothing.
+# the shell parses whole before running, so a download truncated anywhere installs nothing. The
+# trap below fails such a download, and main clears it.
 set -eu
+trap 'printf "cidx-install: error: the installer is incomplete; download it again\n" >&2; exit 1' EXIT
 
 DEFAULT_BASE_URL="https://cdn.fugl.dev/cidx"
 MLX_RUNTIME_DIR="/Applications/Ollama.app/Contents/Resources/mlx_metal_v3"
@@ -160,6 +162,7 @@ report_installed() {
 }
 
 main() {
+    trap - EXIT
     version=""
     build=mlx
     prefix="$HOME/.local"
