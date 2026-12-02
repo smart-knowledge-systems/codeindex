@@ -9,6 +9,7 @@ readonly KEY_PREFIX=cidx
 readonly RELEASE_REF=rust/main
 readonly RUST_TARGET=aarch64-apple-darwin
 readonly VARIANTS=(mlx cpu)
+readonly WRANGLER_AUTH_VARIABLES="CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID"
 readonly IMMUTABLE_CACHE="public, max-age=31536000, immutable"
 readonly SHORT_CACHE="public, max-age=300"
 readonly VERSION_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
@@ -422,24 +423,30 @@ wrangler_dir() {
     printf '%s/wrangler\n' "$scratch"
 }
 
-# A wrangler config in the working directory or any parent retargets wrangler commands.
-check_wrangler_dir() {
-    local dir
-    dir=$(wrangler_dir)
-    mkdir -p "$dir"
+# Wrangler takes its account and target from a config file in its working directory or any parent,
+# from a .wrangler/deploy/config.json redirect there, and from CLOUDFLARE_* and WRANGLER_* variables.
+check_wrangler_context() {
+    local dir=$1 config name
     while :; do
-        for config in wrangler.toml wrangler.json wrangler.jsonc; do
+        for config in wrangler.toml wrangler.json wrangler.jsonc .wrangler/deploy/config.json; do
             [[ ! -e "$dir/$config" ]] || die "found $dir/$config; wrangler must run without a config"
         done
         [[ "$dir" != / ]] || break
         dir=$(dirname "$dir")
     done
+    while read -r name; do
+        case " $WRANGLER_AUTH_VARIABLES " in
+        *" $name "*) ;;
+        *) die "unset $name; wrangler may take only $WRANGLER_AUTH_VARIABLES from the environment" ;;
+        esac
+    done < <(compgen -e | grep -E '^(CLOUDFLARE|WRANGLER)_' || true)
 }
 
 upload_all() {
     local key file cache type
     while IFS=$'\t' read -r key file cache type; do
         log "uploading $key"
+        mkdir -p "$(wrangler_dir)"
         (cd "$(wrangler_dir)" && wrangler r2 object put "$BUCKET/$key" --file "$file" --remote \
             --cache-control "$cache" --content-type "$type" </dev/null)
     done
@@ -500,6 +507,7 @@ main() {
     valid_version "$version" || die "Cargo.toml version '$version' is not X.Y.Z or X.Y.Z-prerelease"
     commit=$(git_repo rev-parse HEAD)
     check_clean_tree
+    $dry_run || check_wrangler_context "$scratch_root"
     if $allow_untagged; then
         log "dry run of untagged commit $commit; tag and rust/main checks skipped"
     else
@@ -523,7 +531,6 @@ main() {
         { release_uploads; pointer_uploads; } | print_uploads
         return
     fi
-    check_wrangler_dir
     release_uploads | upload_all
     verify_published
     check_installer
