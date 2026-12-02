@@ -1,7 +1,8 @@
 #!/bin/sh
 # Installs a cidx release from the project CDN:
 #   curl -fsSL https://cdn.fugl.dev/cidx/install.sh | sh -s -- [--version X.Y.Z] [--cpu] [--prefix DIR]
-# The whole script is defined before main runs, so a truncated download executes nothing.
+# Everything is defined before main runs, and main runs inside a brace group on the last line, which
+# the shell parses whole before running, so a download truncated anywhere executes nothing.
 set -eu
 
 DEFAULT_BASE_URL="https://cdn.fugl.dev/cidx"
@@ -69,8 +70,11 @@ check_macos_version() {
 }
 
 check_version() {
-    printf '%s\n' "$1" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' ||
-        die "invalid version '$1'; expected X.Y.Z"
+    case "$1" in
+    "" | *[!0-9A-Za-z.-]*) die "invalid version '$1'; expected X.Y.Z or X.Y.Z-prerelease" ;;
+    esac
+    printf '%s\n' "$1" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$' ||
+        die "invalid version '$1'; expected X.Y.Z or X.Y.Z-prerelease"
 }
 
 refuse_base_url() {
@@ -131,6 +135,7 @@ install_files() {
     cp "$work/unpacked/bin/cidx" "$staged"
     chmod 755 "$staged"
     mv -f "$staged" "$prefix/bin/cidx"
+    staged=""
     for doc in LICENSE README.md THIRD-PARTY-LICENSES.txt; do
         cp "$work/unpacked/$doc" "$prefix/share/doc/cidx/$doc"
     done
@@ -173,10 +178,12 @@ main() {
     for tool in curl shasum tar plutil sw_vers; do require_command "$tool"; done
     base_url=${base_url%/}
     check_base_url "$base_url"
+    [ -n "$prefix" ] || die "--prefix needs a directory"
     case "$prefix" in /*) ;; *) prefix="$PWD/$prefix" ;; esac
 
+    staged=""
     work=$(mktemp -d "${TMPDIR:-/tmp}/cidx-install.XXXXXX")
-    trap 'rm -rf "$work"' EXIT
+    trap 'rm -rf "$work"; [ -z "$staged" ] || rm -f "$staged"' EXIT
     trap 'exit 1' HUP INT TERM
 
     [ -n "$version" ] || version=$(latest_version)
@@ -209,4 +216,4 @@ main() {
     report_installed
 }
 
-main "$@"
+{ main "$@"; }
