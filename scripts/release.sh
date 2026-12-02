@@ -1,0 +1,521 @@
+#!/usr/bin/env bash
+# Builds, packages, publishes and verifies a tagged cidx release on the project CDN.
+# Run scripts/release.sh --help for the modes.
+set -euo pipefail
+
+readonly BUCKET=fugl-cdn
+readonly PUBLIC_URL=https://cdn.fugl.dev
+readonly KEY_PREFIX=cidx
+readonly RELEASE_REF=rust/main
+readonly RUST_TARGET=aarch64-apple-darwin
+readonly VARIANTS=(mlx cpu)
+readonly IMMUTABLE_CACHE="public, max-age=31536000, immutable"
+readonly SHORT_CACHE="public, max-age=300"
+readonly PACKAGE_ENTRIES="LICENSE README.md THIRD-PARTY-LICENSES.txt bin/ bin/cidx "
+# gemlet's build script links the MLX build against Ollama's runtime through this rpath.
+readonly OLLAMA_MLX_DIR=/Applications/Ollama.app/Contents/Resources/mlx_metal_v3
+
+repo=$(cd "$(dirname "$0")/.." && pwd -P)
+readonly repo
+dry_run=false
+skip_build=false
+allow_untagged=false
+out_dir="$repo/target/release-dist"
+scratch_root="${CIDX_RELEASE_SCRATCH:-$repo/target}"
+scratch=""
+
+usage() {
+    cat <<'EOF'
+Usage: scripts/release.sh [--dry-run] [--skip-build] [--allow-untagged] [--out DIR]
+
+Builds the aarch64-apple-darwin-mlx and aarch64-apple-darwin-cpu packages for
+the version in Cargo.toml, uploads them to fugl-cdn/cidx/releases/<version>/,
+verifies the uploaded files through https://cdn.fugl.dev, then publishes
+cidx/install.sh and cidx/releases/latest.json.
+
+  --dry-run         Build, package and write the CDN tree under --out, and print
+                    the uploads without making them.
+  --skip-build      Package the binaries a previous run built for this commit.
+  --allow-untagged  With --dry-run only: skip the v<version> tag and rust/main
+                    checks so an unreleased commit can be packaged.
+  --out DIR         Local CDN tree. Defaults to target/release-dist.
+
+CIDX_RELEASE_SCRATCH names the directory that holds this run's scratch
+directory, used for TMPDIR, staging and verification. It defaults to target,
+and the scratch directory inside it is removed on exit.
+EOF
+}
+
+log() {
+    printf 'release: %s\n' "$*" >&2
+}
+
+die() {
+    log "error: $*"
+    exit 1
+}
+
+parse_args() {
+    while (($#)); do
+        case "$1" in
+        --dry-run) dry_run=true ;;
+        --skip-build) skip_build=true ;;
+        --allow-untagged) allow_untagged=true ;;
+        --out)
+            (($# >= 2)) || die "--out needs a directory"
+            out_dir=$2
+            shift
+            ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        *)
+            usage >&2
+            die "unknown option: $1"
+            ;;
+        esac
+        shift
+    done
+    if $allow_untagged && ! $dry_run; then
+        die "--allow-untagged is only valid with --dry-run"
+    fi
+    mkdir -p "$out_dir"
+    out_dir=$(cd "$out_dir" && pwd -P)
+}
+
+require_tools() {
+    local tool
+    local tools=(git cargo jq curl shasum tar otool)
+    $dry_run || tools+=(wrangler)
+    for tool in "${tools[@]}"; do
+        command -v "$tool" >/dev/null || die "missing required command: $tool"
+    done
+}
+
+check_host() {
+    [[ "$(uname -s) $(uname -m)" == "Darwin arm64" ]] ||
+        die "releases are built on macOS arm64; this host is $(uname -s) $(uname -m)"
+}
+
+git_repo() {
+    git -C "$repo" "$@"
+}
+
+read_version() {
+    cargo metadata --manifest-path "$repo/Cargo.toml" --no-deps --locked --format-version 1 |
+        jq -r '.packages[] | select(.name == "cidx") | .version'
+}
+
+check_clean_tree() {
+    [[ -z "$(git_repo status --porcelain)" ]] ||
+        die "the working tree has uncommitted or untracked changes; commit or remove them first"
+}
+
+remote_tag_commit() {
+    local tag=$1
+    git_repo ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}" |
+        awk '{ commit = $1 } END { print commit }'
+}
+
+check_release_commit() {
+    local tag="v$version"
+    git_repo tag --points-at HEAD | grep -qxF "$tag" ||
+        die "HEAD is not tagged $tag; tag the release commit on $RELEASE_REF first"
+    [[ "$(remote_tag_commit "$tag")" == "$commit" ]] ||
+        die "origin has no tag $tag at HEAD; push the tag first"
+    git_repo fetch --quiet origin "$RELEASE_REF"
+    git_repo merge-base --is-ancestor HEAD "origin/$RELEASE_REF" ||
+        die "HEAD is not reachable from origin/$RELEASE_REF"
+}
+
+check_unpublished() {
+    local url="$PUBLIC_URL/$KEY_PREFIX/releases/$version/manifest.json"
+    local status
+    # The query string keeps a cached 404 off the manifest's own cache key.
+    status=$(curl --silent --output /dev/null --write-out '%{http_code}' "$url?unpublished-check=$$-$(date +%s)") ||
+        die "could not reach $PUBLIC_URL to check whether $version is published"
+    case "$status" in
+    404) ;;
+    200) die "version $version is already published at $url; bump the version" ;;
+    *) die "unexpected HTTP $status from $url; refusing to continue" ;;
+    esac
+}
+
+variant_target() {
+    printf '%s-%s\n' "$RUST_TARGET" "$1"
+}
+
+variant_features() {
+    case "$1" in
+    mlx) echo mlx ;;
+    cpu) echo inference ;;
+    esac
+}
+
+binary_path() {
+    printf '%s/target/release-build/%s/%s/release/cidx\n' "$repo" "$1" "$RUST_TARGET"
+}
+
+tarball_name() {
+    printf 'cidx-%s-%s.tar.gz\n' "$version" "$(variant_target "$1")"
+}
+
+expected_version_line() {
+    printf 'cidx %s (commit %s, features %s)\n' "$version" "${commit:0:12}" "$(variant_features "$1")"
+}
+
+minimum_macos() {
+    otool -l "$1" | awk '/cmd LC_BUILD_VERSION/ { found = 1 } found && $1 == "minos" { print $2; exit }'
+}
+
+variant_requirements() {
+    local variant=$1 binary=$2
+    printf 'macOS %s or later on Apple Silicon (arm64)\n' "$(minimum_macos "$binary")"
+    if [[ "$variant" == mlx ]]; then
+        printf 'Ollama installed as /Applications/Ollama.app; this build loads its MLX runtime (libmlxc) from %s\n' "$OLLAMA_MLX_DIR"
+    fi
+}
+
+build_variant() {
+    local variant=$1
+    log "building $(variant_target "$variant") with --features $(variant_features "$variant")"
+    env -u MLX_LIB_DIR CIDX_BUILD_COMMIT="$commit" \
+        cargo build --manifest-path "$repo/Cargo.toml" --release --locked \
+        --target "$RUST_TARGET" --features "$(variant_features "$variant")" \
+        --target-dir "$repo/target/release-build/$variant"
+}
+
+dylib_dependencies() {
+    otool -L "$1" | tail -n +2 | awk '{ print $1 }'
+}
+
+binary_rpaths() {
+    otool -l "$1" | awk '/cmd LC_RPATH/ { found = 1 } found && $1 == "path" { print $2; found = 0 }'
+}
+
+check_linkage() {
+    local variant=$1 binary=$2 dependency
+    while read -r dependency; do
+        case "$dependency" in
+        /usr/lib/* | /System/Library/*) ;;
+        @rpath/libmlxc.dylib) [[ "$variant" == mlx ]] || die "$binary links $dependency" ;;
+        *) die "$binary links an unexpected library: $dependency" ;;
+        esac
+    done < <(dylib_dependencies "$binary")
+    if [[ "$variant" == mlx ]]; then
+        [[ "$(binary_rpaths "$binary")" == "$OLLAMA_MLX_DIR" ]] ||
+            die "$binary must have the single rpath $OLLAMA_MLX_DIR"
+    fi
+}
+
+check_binary_version() {
+    local variant=$1 binary=$2 actual
+    actual=$("$binary" --version) || die "$binary --version failed"
+    [[ "$actual" == "$(expected_version_line "$variant")" ]] ||
+        die "$binary reports '$actual', expected '$(expected_version_line "$variant")'"
+}
+
+check_binary() {
+    local variant=$1 binary
+    binary=$(binary_path "$variant")
+    [[ -x "$binary" ]] || die "no binary at $binary; run without --skip-build"
+    check_linkage "$variant" "$binary"
+    check_binary_version "$variant" "$binary"
+}
+
+# One record per linked crate, fields separated by the ASCII unit separator so empty fields survive read.
+crate_notices_table() {
+    cargo metadata --manifest-path "$repo/Cargo.toml" --locked --format-version 1 \
+        --filter-platform "$RUST_TARGET" --features "$(variant_features "$1")" |
+        jq -r '
+          def normal_deps: [.deps[] | select(any(.dep_kinds[]; .kind == null)) | .pkg];
+          def reach($graph; $frontier; $seen):
+            if ($frontier | length) == 0 then $seen
+            else ([$frontier[] | $graph[.][]] | unique - $seen) as $next
+              | reach($graph; $next; $seen + $next) end;
+          (.resolve.nodes | map({key: .id, value: normal_deps}) | from_entries) as $graph
+          | (.packages | map({key: .id, value: .}) | from_entries) as $packages
+          | reach($graph; [.resolve.root]; [])
+          | map($packages[.] | select(any(.targets[]; .kind != ["proc-macro"])))
+          | sort_by(.name, .version)[]
+          | [.name, .version, (.license // "unspecified"), (.manifest_path | rtrimstr("/Cargo.toml")),
+             (if .authors == [] then "its authors" else .authors | join(", ") end),
+             (.repository // "no repository listed")]
+          | join("\u001f")'
+}
+
+license_files() {
+    find "$1" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' \
+        -o -iname 'NOTICE*' -o -iname 'COPYRIGHT*' -o -iname 'UNLICENSE*' \) | sort
+}
+
+# The first license in a plain OR expression whose standard text scripts/licenses holds.
+standard_license_for() {
+    local expression=$1 id ids
+    [[ "$expression" != *AND* && "$expression" != *"("* && "$expression" != *WITH* ]] || return 1
+    read -ra ids <<<"$(sed -e 's/ OR / /g' -e 's#/# #g' <<<"$expression")"
+    for id in "${ids[@]}"; do
+        if [[ -f "$repo/scripts/licenses/$id.txt" ]]; then
+            echo "$id"
+            return 0
+        fi
+    done
+    return 1
+}
+
+print_crate_license() {
+    local name=$1 crate_version=$2 license=$3 dir=$4 authors=$5 repository=$6 file found=false id
+    printf '\n================================================================\n%s %s\nLicense: %s\n' \
+        "$name" "$crate_version" "$license"
+    while read -r file; do
+        [[ -n "$file" ]] || continue
+        found=true
+        printf '\n--- %s ---\n\n' "$(basename "$file")"
+        cat "$file"
+    done < <(license_files "$dir")
+    $found && return 0
+    id=$(standard_license_for "$license") ||
+        die "$name $crate_version ships no license file and declares '$license', which has no text in scripts/licenses"
+    printf '\nThe crate ships no license file. Copyright %s (%s). Used under %s; its standard text is at the end of this file.\n' \
+        "$authors" "$repository" "$id"
+    printf '%s\n' "$id" >>"$scratch/standard-licenses"
+}
+
+write_third_party_notices() {
+    local variant=$1 output=$2 name crate_version license dir authors repository id
+    : >"$scratch/standard-licenses"
+    {
+        printf 'Third-party licenses for cidx %s (%s)\n\n' "$version" "$(variant_target "$variant")"
+        printf 'The cidx binary statically links the Rust crates below, with the license text each crate ships.\n'
+        if [[ "$variant" == mlx ]]; then
+            printf 'The MLX build loads the MLX runtime from Ollama at run time; no MLX library is included.\n'
+        fi
+        while IFS=$'\x1f' read -r name crate_version license dir authors repository; do
+            print_crate_license "$name" "$crate_version" "$license" "$dir" "$authors" "$repository"
+        done < <(crate_notices_table "$variant")
+        while read -r id; do
+            printf '\n================================================================\nStandard text: %s\n\n' "$id"
+            cat "$repo/scripts/licenses/$id.txt"
+        done < <(sort -u "$scratch/standard-licenses")
+    } >"$output"
+}
+
+write_package_readme() {
+    local variant=$1 binary=$2 requirement
+    printf '# cidx %s (%s)\n\n' "$version" "$(variant_target "$variant")"
+    printf 'cidx is a semantic search engine for codebases. Source: https://github.com/smart-knowledge-systems/codeindex\n\n'
+    printf '## Requirements\n\n'
+    while read -r requirement; do
+        printf -- '- %s\n' "$requirement"
+    done < <(variant_requirements "$variant" "$binary")
+    if [[ "$variant" == mlx ]]; then
+        printf '\nWithout Ollama the MLX build does not start. Use the aarch64-apple-darwin-cpu build instead.\n'
+    fi
+    cat <<'EOF'
+
+## Use
+
+Put `bin/cidx` on your PATH, run `cidx model fetch` to download the default model, and see `cidx --help` and `cidx --llm`.
+
+cidx is licensed under LICENSE. THIRD-PARTY-LICENSES.txt holds the licenses of the libraries built into the binary.
+EOF
+}
+
+package_variant() {
+    local variant=$1 stage
+    stage="$scratch/stage/$(variant_target "$variant")"
+    mkdir -p "$stage/bin"
+    cp "$(binary_path "$variant")" "$stage/bin/cidx"
+    cp "$repo/LICENSE" "$stage/LICENSE"
+    write_package_readme "$variant" "$stage/bin/cidx" >"$stage/README.md"
+    write_third_party_notices "$variant" "$stage/THIRD-PARTY-LICENSES.txt"
+    COPYFILE_DISABLE=1 tar --create --gzip --no-mac-metadata --uid 0 --gid 0 --uname root --gname wheel \
+        --file "$release_dir/$(tarball_name "$variant")" -C "$stage" bin LICENSE README.md THIRD-PARTY-LICENSES.txt
+    log "packaged $(tarball_name "$variant")"
+}
+
+sha256_of() {
+    shasum -a 256 "$1" | cut -d ' ' -f 1
+}
+
+file_size() {
+    stat -f %z "$1"
+}
+
+check_unpacked_tarball() {
+    local variant=$1 tarball=$2 prefix
+    prefix="$scratch/check/$(variant_target "$variant")"
+    rm -rf "$prefix"
+    mkdir -p "$prefix"
+    [[ "$(tar -tzf "$tarball" | LC_ALL=C sort | tr '\n' ' ')" == "$PACKAGE_ENTRIES" ]] ||
+        die "$tarball does not hold exactly: $PACKAGE_ENTRIES"
+    tar -xzf "$tarball" -C "$prefix"
+    check_binary_version "$variant" "$prefix/bin/cidx"
+    rm -rf "$prefix"
+}
+
+target_entry() {
+    local variant=$1 tarball
+    tarball="$release_dir/$(tarball_name "$variant")"
+    jq -n --arg target "$(variant_target "$variant")" --arg file "$(tarball_name "$variant")" \
+        --arg sha256 "$(sha256_of "$tarball")" --argjson size "$(file_size "$tarball")" \
+        --arg features "$(variant_features "$variant")" \
+        --rawfile requirements <(variant_requirements "$variant" "$(binary_path "$variant")") \
+        '{($target): {file: $file, sha256: $sha256, size: $size, features: [$features],
+          requirements: ($requirements | rtrimstr("\n") | split("\n"))}}'
+}
+
+write_release_manifest() {
+    local variant
+    for variant in "${VARIANTS[@]}"; do
+        target_entry "$variant"
+    done | jq -s --arg version "$version" --arg git_sha "$commit" \
+        --arg built_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        '{name: "cidx", version: $version, git_sha: $git_sha, built_at: $built_at, targets: add}' \
+        >"$release_dir/manifest.json"
+}
+
+write_latest() {
+    jq -n --arg version "$version" \
+        --arg manifest "$PUBLIC_URL/$KEY_PREFIX/releases/$version/manifest.json" \
+        '{version: $version, manifest: $manifest}' >"$out_dir/$KEY_PREFIX/releases/latest.json"
+}
+
+# Each line: key, local file, cache control, content type. Order is upload order.
+release_uploads() {
+    local variant release_key="$KEY_PREFIX/releases/$version"
+    for variant in "${VARIANTS[@]}"; do
+        printf '%s\t%s\t%s\t%s\n' "$release_key/$(tarball_name "$variant")" \
+            "$release_dir/$(tarball_name "$variant")" "$IMMUTABLE_CACHE" application/gzip
+    done
+    printf '%s\t%s\t%s\t%s\n' "$release_key/manifest.json" "$release_dir/manifest.json" \
+        "$IMMUTABLE_CACHE" application/json
+}
+
+pointer_uploads() {
+    printf '%s\t%s\t%s\t%s\n' "$KEY_PREFIX/install.sh" "$out_dir/$KEY_PREFIX/install.sh" \
+        "$SHORT_CACHE" "text/plain; charset=utf-8"
+    printf '%s\t%s\t%s\t%s\n' "$KEY_PREFIX/releases/latest.json" \
+        "$out_dir/$KEY_PREFIX/releases/latest.json" "$SHORT_CACHE" application/json
+}
+
+print_uploads() {
+    local key file cache type
+    while IFS=$'\t' read -r key file cache type; do
+        printf 'wrangler r2 object put %q --file %q --remote --cache-control %q --content-type %q\n' \
+            "$BUCKET/$key" "$file" "$cache" "$type"
+    done
+}
+
+wrangler_dir() {
+    printf '%s/wrangler\n' "$scratch"
+}
+
+# A wrangler config in the working directory or any parent retargets wrangler commands.
+check_wrangler_dir() {
+    local dir
+    dir=$(wrangler_dir)
+    mkdir -p "$dir"
+    while :; do
+        for config in wrangler.toml wrangler.json wrangler.jsonc; do
+            [[ ! -e "$dir/$config" ]] || die "found $dir/$config; wrangler must run without a config"
+        done
+        [[ "$dir" != / ]] || break
+        dir=$(dirname "$dir")
+    done
+}
+
+upload_all() {
+    local key file cache type
+    while IFS=$'\t' read -r key file cache type; do
+        log "uploading $key"
+        (cd "$(wrangler_dir)" && wrangler r2 object put "$BUCKET/$key" --file "$file" --remote \
+            --cache-control "$cache" --content-type "$type" </dev/null)
+    done
+}
+
+download() {
+    curl --fail --silent --show-error --proto '=https' --output "$2" "$1" || die "download failed: $1"
+}
+
+verify_published() {
+    local variant dir url tarball expected
+    dir="$scratch/verify"
+    mkdir -p "$dir"
+    url="$PUBLIC_URL/$KEY_PREFIX/releases/$version"
+    download "$url/manifest.json" "$dir/manifest.json"
+    cmp -s "$dir/manifest.json" "$release_dir/manifest.json" ||
+        die "the published manifest differs from $release_dir/manifest.json"
+    for variant in "${VARIANTS[@]}"; do
+        tarball="$dir/$(tarball_name "$variant")"
+        download "$url/$(tarball_name "$variant")" "$tarball"
+        expected=$(jq -r --arg target "$(variant_target "$variant")" '.targets[$target].sha256' "$dir/manifest.json")
+        [[ "$(sha256_of "$tarball")" == "$expected" ]] || die "published $(tarball_name "$variant") fails its sha256"
+        check_unpacked_tarball "$variant" "$tarball"
+        log "verified $url/$(tarball_name "$variant")"
+    done
+}
+
+check_installer() {
+    local variant prefix flags
+    for variant in "${VARIANTS[@]}"; do
+        prefix="$scratch/install/$variant"
+        flags=()
+        [[ "$variant" == cpu ]] && flags=(--cpu)
+        sh "$out_dir/$KEY_PREFIX/install.sh" --base-url "$PUBLIC_URL/$KEY_PREFIX" \
+            --version "$version" --prefix "$prefix" ${flags[@]+"${flags[@]}"}
+        check_binary_version "$variant" "$prefix/bin/cidx"
+    done
+}
+
+prepare_dirs() {
+    release_dir="$out_dir/$KEY_PREFIX/releases/$version"
+    rm -rf "$release_dir"
+    mkdir -p "$release_dir" "$scratch_root"
+    scratch=$(mktemp -d "$scratch_root/cidx-release.XXXXXX")
+    trap 'rm -rf "$scratch"' EXIT
+    mkdir "$scratch/tmp"
+    export TMPDIR="$scratch/tmp"
+    cp "$repo/scripts/install.sh" "$out_dir/$KEY_PREFIX/install.sh"
+}
+
+main() {
+    parse_args "$@"
+    check_host
+    require_tools
+    version=$(read_version)
+    commit=$(git_repo rev-parse HEAD)
+    check_clean_tree
+    if $allow_untagged; then
+        log "dry run of untagged commit $commit; tag and rust/main checks skipped"
+    else
+        check_release_commit
+    fi
+    check_unpublished
+    prepare_dirs
+
+    local variant
+    for variant in "${VARIANTS[@]}"; do
+        $skip_build || build_variant "$variant"
+        check_binary "$variant"
+        package_variant "$variant"
+        check_unpacked_tarball "$variant" "$release_dir/$(tarball_name "$variant")"
+    done
+    write_release_manifest
+    write_latest
+
+    if $dry_run; then
+        log "dry run: wrote $out_dir/$KEY_PREFIX; these uploads were not made:"
+        { release_uploads; pointer_uploads; } | print_uploads
+        return
+    fi
+    check_wrangler_dir
+    release_uploads | upload_all
+    verify_published
+    check_installer
+    pointer_uploads | upload_all
+    log "published cidx $version: $PUBLIC_URL/$KEY_PREFIX/releases/$version/manifest.json"
+}
+
+main "$@"
