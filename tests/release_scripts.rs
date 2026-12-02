@@ -851,9 +851,11 @@ cp "$FAKE_CDN/$key" "$out"
 "#;
 
 const STUB_WRANGLER: &str = r#"#!/bin/bash
-# Records each put and stores the object in $FAKE_CDN.
-echo "$4" >>"$FAKE_CDN.puts"
+# Records each put and stores the object in $FAKE_CDN, and fails the put of the key that
+# $FAKE_CDN.fail names.
 key=${4#fugl-cdn/}
+if [[ -f "$FAKE_CDN.fail" && "$(cat "$FAKE_CDN.fail")" == "$key" ]]; then echo "stub put of $key failed" >&2; exit 1; fi
+echo "$4" >>"$FAKE_CDN.puts"
 mkdir -p "$(dirname "$FAKE_CDN/$key")"
 cp "$6" "$FAKE_CDN/$key"
 "#;
@@ -912,6 +914,54 @@ done | upload_release_objects"#
         "{}",
         stderr(&output)
     );
+}
+
+#[test]
+fn release_stops_before_the_manifest_when_a_put_fails() {
+    let scratch = TempDir::new().unwrap();
+    let stubs = scratch.path().join("stubs");
+    fs::create_dir(&stubs).unwrap();
+    write_executable(&stubs.join("curl"), STUB_CURL);
+    write_executable(&stubs.join("wrangler"), STUB_WRANGLER);
+    let cdn = scratch.path().join("cdn");
+    let local = scratch.path().join("local");
+    fs::create_dir(&cdn).unwrap();
+    fs::create_dir(&local).unwrap();
+    let release_key = format!("cidx/releases/{VERSION}");
+    for name in ["mlx.tar.gz", "cpu.tar.gz", "manifest.json"] {
+        fs::write(local.join(name), name).unwrap();
+    }
+    fs::write(
+        scratch.path().join("cdn.fail"),
+        format!("{release_key}/cpu.tar.gz"),
+    )
+    .unwrap();
+    let output = release(
+        &format!(
+            r#"resume=false scratch=$SCRATCH
+for name in mlx.tar.gz cpu.tar.gz manifest.json; do
+    printf '%s\t%s\tcache\ttype\n' "{release_key}/$name" "$LOCAL/$name"
+done | upload_release_objects
+echo "continued after the failed put""#
+        ),
+        Some(&stubs),
+        &[
+            ("SCRATCH", scratch.path()),
+            ("LOCAL", &local),
+            ("FAKE_CDN", &cdn),
+        ],
+    );
+    assert_fails_with(&output, "stub put of");
+    assert!(
+        output.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(
+        fs::read_to_string(scratch.path().join("cdn.puts")).unwrap(),
+        format!("fugl-cdn/{release_key}/mlx.tar.gz\n")
+    );
+    assert!(!cdn.join(&release_key).join("manifest.json").exists());
 }
 
 /// A canned response: request path without its query, status and body.
@@ -1551,9 +1601,11 @@ fn install_refuses_a_tarball_holding_a_link_anywhere() {
 
 const STUB_RUNTIME_WRANGLER: &str = r#"#!/bin/bash
 # Reports $STUB_WRANGLER_VERSION, and records each put with its cache control and content type
-# and stores the object under $FAKE_CDN, which the loopback server serves.
+# and stores the object under $FAKE_CDN, which the loopback server serves. It fails the put of
+# the key that $FAKE_CDN.fail names.
 if [[ $1 == --version ]]; then echo "$STUB_WRANGLER_VERSION"; exit 0; fi
 key=${4#fugl-cdn/}
+if [[ -f "$FAKE_CDN.fail" && "$(cat "$FAKE_CDN.fail")" == "$key" ]]; then echo "stub put of $key failed" >&2; exit 1; fi
 shift 4
 while (($#)); do
     case $1 in
@@ -1787,6 +1839,20 @@ fn publish_runtime_uploads_immutably_with_the_manifest_last_and_fetches_it_back(
     fs::write(&license, "synthetic LICENSE-mlx\n").unwrap();
     write_runtime_manifest(&package, &STUB_PACKAGE_FILES);
     assert_eq!(puts(), "");
+
+    let fail = root.join("cdn.fail");
+    fs::write(&fail, format!("{prefix}/mlx.metallib")).unwrap();
+    assert_fails_with(&publish(&args, "4.118.0", None), "stub put of");
+    let attempted: Vec<String> = puts()
+        .lines()
+        .map(|line| line.split('\t').next().unwrap().to_owned())
+        .collect();
+    assert_eq!(attempted, expected[..2]);
+    assert!(!cdn.join(prefix).join("manifest.json").exists());
+    assert_eq!(logged(), "");
+    fs::remove_file(&fail).unwrap();
+    fs::remove_dir_all(cdn.join("runtimes")).unwrap();
+    fs::remove_file(root.join("cdn.puts")).unwrap();
 
     let published = publish(&args, "4.118.0", None);
     assert!(published.status.success(), "{}", stderr(&published));
