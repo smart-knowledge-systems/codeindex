@@ -973,6 +973,92 @@ mod tests {
         assert!(err.to_string().contains("limit of 512 tokens"), "{err}");
     }
 
+    /// Counts tokens at any length, as the chunker needs to size whole files, and refuses to
+    /// embed what the light model refuses: more than its token limit or a prompt over 32 KiB.
+    struct LightModel(FixtureModel);
+
+    impl DocumentModel for LightModel {
+        fn token_count(&self, input: Input<'_>) -> gemlet::Result<usize> {
+            self.0.token_count(input)
+        }
+
+        fn max_tokens(&self) -> usize {
+            gemlet::Qqi::MAX_TOKENS
+        }
+
+        fn embed(&self, inputs: &[Input<'_>]) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
+            for &input in inputs {
+                let Input::Document { text, title } = input else {
+                    panic!("index writes embed documents");
+                };
+                let prompt = format!("title: {} | text: {text}", title.unwrap_or("none"));
+                let tokens = self.token_count(input)?;
+                if prompt.len() > gemlet::Qqi::MAX_INPUT_BYTES || tokens > self.max_tokens() {
+                    return Err(format!(
+                        "the light model refuses {} bytes in {tokens} tokens",
+                        prompt.len()
+                    )
+                    .into());
+                }
+            }
+            self.0.embed(inputs)
+        }
+    }
+
+    #[test]
+    fn a_light_model_write_splits_files_past_its_input_limit_and_skips_long_subjects() {
+        let over_limit = 2 * gemlet::Qqi::MAX_INPUT_BYTES;
+        let paragraph = "Indexing splits this section into chunks before embedding it.\n";
+        let section = paragraph.repeat(over_limit / paragraph.len());
+        let markdown = format!("# Guide\n\n{section}\n## Details\n\n{section}");
+        let scratch = tempfile::tempdir().unwrap();
+        let repository = scratch.path().join("repo");
+        std::fs::create_dir(&repository).unwrap();
+        git(&repository, &["init", "-q"]);
+        std::fs::write(repository.join("README.md"), &markdown).unwrap();
+        std::fs::write(repository.join("NOTES"), &section).unwrap();
+        git(&repository, &["add", "."]);
+        git(&repository, &["commit", "-qm", "initial"]);
+        // Redaction replaces subjects over 4 KiB, so this one stays under that and over 512 words.
+        let subject = "long ".repeat(800);
+        git(
+            &repository,
+            &["commit", "-q", "--allow-empty", "-m", &subject],
+        );
+        let db = scratch.path().join("index.db");
+        let location = Location::open(&repository, Some(&db), false).unwrap();
+
+        let report = persist_with(
+            &location,
+            &LightModel(FixtureModel::word_level()),
+            &shared_checks::identity("light"),
+            gemlet::Qqi::MAX_TOKENS,
+            ModelPolicy::RequireMatch,
+            None,
+            1_000,
+        )
+        .unwrap();
+
+        assert_eq!(
+            (
+                report.commit_subjects_embedded,
+                report.skipped_commit_subjects
+            ),
+            (1, 1)
+        );
+        let connection = rusqlite::Connection::open(&db).unwrap();
+        for path in ["README.md", "NOTES"] {
+            let chunks: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM embeddings WHERE kind = 'chunk' AND key = ?1",
+                    [path],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(chunks > 2, "{path}: {chunks} chunks");
+        }
+    }
+
     fn git(repository: &Path, args: &[&str]) -> String {
         let output = Command::new("git")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
