@@ -687,11 +687,16 @@ mod resolution {
         }
     }
 
+    /// Why cidx passed over a pinned candidate. Only a digest mismatch means the runtime differs;
+    /// a missing, unreadable or linked file leads with that reason.
     fn skip_note(candidate: &Candidate, error: &RuntimeError) -> String {
-        let note = format!(
-            "{} differs from the tested one, so cidx skipped it without loading it ({error})",
-            candidate.origin.describe()
-        );
+        let runtime = candidate.origin.describe();
+        let note = match error {
+            RuntimeError::Mismatch { .. } => format!(
+                "{runtime} differs from the tested one, so cidx skipped it without loading it ({error})"
+            ),
+            _ => format!("{error}, so cidx skipped {runtime} without loading it"),
+        };
         match candidate.origin {
             RuntimeOrigin::DataDir => {
                 format!("{note}; remove it with cidx runtime remove {VERSION} and fetch it again")
@@ -1463,10 +1468,15 @@ mod tests {
             );
             assert!(refused.found.is_err());
             assert!(
-                refused.skipped[0].contains(&format!(
+                refused.skipped[0].starts_with(&format!(
                     "cannot read libmlxc.dylib in the MLX runtime in {}: it is a symbolic link",
                     linked.display()
                 )),
+                "{:?}",
+                refused.skipped
+            );
+            assert!(
+                !refused.skipped[0].contains("differs"),
                 "{:?}",
                 refused.skipped
             );
