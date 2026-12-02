@@ -441,6 +441,59 @@ fn release_notices_use_shipped_files_then_standard_texts_and_gate_foreign_code()
 }
 
 #[test]
+fn release_notices_leave_out_proc_macros_and_what_only_they_use() {
+    if jq_missing() {
+        return;
+    }
+    let package = |name: &str, kinds: &[&str]| {
+        json!({
+            "id": name,
+            "name": name,
+            "version": "1.0.0",
+            "source": CRATES_IO,
+            "license": "MIT",
+            "links": null,
+            "manifest_path": format!("/crates/{name}/Cargo.toml"),
+            "authors": [],
+            "repository": null,
+            "targets": kinds.iter().map(|kind| json!({"kind": [kind]})).collect::<Vec<_>>(),
+        })
+    };
+    let node = |name: &str, deps: &[&str]| {
+        let deps = deps
+            .iter()
+            .map(|dep| json!({"pkg": dep, "dep_kinds": [{"kind": null}]}))
+            .collect::<Vec<_>>();
+        json!({"id": name, "deps": deps})
+    };
+    let metadata = json!({
+        "packages": [
+            package("cidx", &["bin"]),
+            package("derive", &["proc-macro", "custom-build"]),
+            package("syn", &["lib"]),
+            package("shared", &["lib"]),
+            package("runtime", &["lib"]),
+        ],
+        "resolve": {"root": "cidx", "nodes": [
+            node("cidx", &["derive", "shared"]),
+            node("derive", &["syn", "shared"]),
+            node("syn", &[]),
+            node("shared", &["runtime"]),
+            node("runtime", &[]),
+        ]},
+    });
+    let scratch = TempDir::new().unwrap();
+    let path = scratch.path().join("metadata.json");
+    fs::write(&path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+    let output = release(
+        r#"crate_notices_table "$METADATA" | cut -d $'\x1f' -f 1"#,
+        None,
+        &[("METADATA", &path)],
+    );
+    assert_eq!(stdout(&output), "runtime\nshared\n");
+}
+
+#[test]
 fn release_notices_gate_crates_that_ship_prebuilt_binaries() {
     if jq_missing() {
         return;

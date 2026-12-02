@@ -412,7 +412,8 @@ write_variant_metadata() {
 }
 
 # One record per linked crate from a cargo metadata file, fields separated by the ASCII unit
-# separator so empty fields survive read. The review key is the version of a crates.io crate,
+# separator so empty fields survive read. A proc-macro crate and what it alone depends on run
+# in the compiler and never reach the binary. The review key is the version of a crates.io crate,
 # whose published versions never change, and the full source of any other crate, so a git
 # dependency that moves to another commit under the same version needs a new review.
 crate_notices_table() {
@@ -428,10 +429,13 @@ crate_notices_table() {
             if (.source // "" | crates_io) then .version
             elif .source then .source
             else "path+" + (.manifest_path | rtrimstr("/Cargo.toml") | ltrimstr($repo + "/")) end;
-          (.resolve.nodes | map({key: .id, value: normal_deps}) | from_entries) as $graph
-          | (.packages | map({key: .id, value: .}) | from_entries) as $packages
+          def proc_macro: any(.targets[]; .kind == ["proc-macro"]);
+          (.packages | map({key: .id, value: .}) | from_entries) as $packages
+          | (.resolve.nodes
+             | map({key: .id, value: (if $packages[.id] | proc_macro then [] else normal_deps end)})
+             | from_entries) as $graph
           | reach($graph; [.resolve.root]; [])
-          | map($packages[.] | select(any(.targets[]; .kind != ["proc-macro"])))
+          | map($packages[.] | select(proc_macro | not))
           | sort_by(.name, .version)[]
           | [.name, .version, review_key, (.license // "unspecified"), (.manifest_path | rtrimstr("/Cargo.toml")),
              (if .authors == [] then "its authors" else .authors | join(", ") end),
