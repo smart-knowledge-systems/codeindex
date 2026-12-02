@@ -475,7 +475,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "climate-embed-engine"
 version = "0.1.0"
-source = "git+ssh://git@git.fugl.dev/sks/gemlet?rev=139e9a7fcb2974974f6da756d01a7fd0b2fa1cc2#139e9a7fcb2974974f6da756d01a7fd0b2fa1cc2"
+source = "git+ssh://git@git.fugl.dev/sks/gemlet?rev=fa39f57c8770aa75f9356fe3b51dc86dea9de54b#fa39f57c8770aa75f9356fe3b51dc86dea9de54b"
 
 [[package]]
 name = "cmov"
@@ -1020,11 +1020,12 @@ dependencies = [
 [[package]]
 name = "gemlet"
 version = "0.1.1"
-source = "git+ssh://git@git.fugl.dev/sks/gemlet?rev=139e9a7fcb2974974f6da756d01a7fd0b2fa1cc2#139e9a7fcb2974974f6da756d01a7fd0b2fa1cc2"
+source = "git+ssh://git@git.fugl.dev/sks/gemlet?rev=fa39f57c8770aa75f9356fe3b51dc86dea9de54b#fa39f57c8770aa75f9356fe3b51dc86dea9de54b"
 dependencies = [
  "candle-core",
  "candle-nn",
  "climate-embed-engine",
+ "libloading",
  "serde",
  "serde_json",
  "sha2 0.10.9",
