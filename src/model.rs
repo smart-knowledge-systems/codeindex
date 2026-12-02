@@ -589,23 +589,27 @@ mod tests {
 
     #[test]
     fn light_device_follows_this_build() {
-        let preferred = gemlet::QqiDevice::preferred();
-        assert_eq!(cfg!(feature = "mlx"), mlx_support() != MlxSupport::NotBuilt);
+        // The expectation comes from cidx's own resolution, so it holds whichever runtime this
+        // machine and environment offer, including none.
+        let support = mlx_support();
+        assert_eq!(cfg!(feature = "mlx"), support != MlxSupport::NotBuilt);
+        let sustained = match support {
+            MlxSupport::Ready => gemlet::QqiDevice::Mlx,
+            _ => gemlet::QqiDevice::Cpu,
+        };
         for workload in [Workload::OneShot, Workload::Sustained] {
             assert_eq!(
                 light_device(QqiDevice::Cpu, workload),
                 Ok(gemlet::QqiDevice::Cpu)
             );
             let forced = light_device(QqiDevice::Mlx, workload);
-            if cfg!(not(feature = "mlx")) {
-                assert_eq!(
+            match &support {
+                MlxSupport::Ready => assert_eq!(forced, Ok(gemlet::QqiDevice::Mlx)),
+                MlxSupport::NotBuilt => assert_eq!(
                     forced.unwrap_err(),
                     "CIDX_QQI_DEVICE=mlx needs a cidx built with --features mlx"
-                );
-            } else if preferred == gemlet::QqiDevice::Mlx {
-                assert_eq!(forced, Ok(gemlet::QqiDevice::Mlx));
-            } else {
-                assert!(forced.is_err());
+                ),
+                MlxSupport::NoRuntime(_) | MlxSupport::NoGpu => assert!(forced.is_err()),
             }
         }
         assert_eq!(
@@ -614,7 +618,7 @@ mod tests {
         );
         assert_eq!(
             light_device(QqiDevice::Auto, Workload::Sustained),
-            Ok(preferred)
+            Ok(sustained)
         );
     }
 
