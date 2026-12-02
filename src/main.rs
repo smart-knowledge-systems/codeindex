@@ -1228,7 +1228,7 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
         } => {
             let models = ModelSettings::resolve(&models, model_dir.as_deref())?;
             let location = store.locate(&path)?;
-            let runtime = doctor_runtime(&models, model_dir.as_deref())?;
+            let runtime = doctor_runtime(&models, model_dir.as_deref());
             let report = health::doctor(&location, describe_models(&models, model_dir), runtime);
             if json {
                 write_report(&report)?;
@@ -1871,28 +1871,32 @@ fn describe_model(model_dir: Option<PathBuf>) -> Result<String, String> {
 }
 
 /// The MLX runtime check for `doctor`: required when a configured model needs MLX, a warning
-/// when the light model would only prefer it, and absent when nothing would use it.
+/// when the light model would only prefer it, and absent when nothing would use it. An invalid
+/// `CIDX_QQI_DEVICE` fails the check, since no light model can load until it is fixed.
 #[cfg(feature = "mlx")]
 fn doctor_runtime(
     models: &ModelSettings,
     model_dir: Option<&Path>,
-) -> io::Result<Option<(bool, Result<String, String>)>> {
-    let device = model_settings::qqi_device()?.value;
-    Ok(match runtime::mlx_use(models, model_dir, device) {
+) -> Option<(bool, Result<String, String>)> {
+    let device = match model_settings::qqi_device() {
+        Ok(device) => device.value,
+        Err(error) => return Some((true, Err(error.to_string()))),
+    };
+    match runtime::mlx_use(models, model_dir, device) {
         runtime::MlxUse::Unused => None,
         uses => Some((
             uses == runtime::MlxUse::Required,
             runtime::RuntimeReport::current().summary(),
         )),
-    })
+    }
 }
 
 #[cfg(not(feature = "mlx"))]
 fn doctor_runtime(
     _models: &ModelSettings,
     _model_dir: Option<&Path>,
-) -> io::Result<Option<(bool, Result<String, String>)>> {
-    Ok(None)
+) -> Option<(bool, Result<String, String>)> {
+    None
 }
 
 /// Finds the configured index model, and a separate query model, without loading weights.

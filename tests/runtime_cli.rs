@@ -511,6 +511,17 @@ mod resolution {
         let forced = doctor(&["--model-level", "light"], "mlx").expect("mlx needs MLX");
         assert_eq!(forced["required"], true);
         assert_eq!(doctor(&["--model-level", "light"], "cpu"), None);
+        let invalid =
+            doctor(&["--model-level", "light"], "gpu").expect("an invalid device is reported");
+        assert_eq!(invalid["required"], true);
+        assert_eq!(invalid["passed"], false);
+        assert!(
+            invalid["message"]
+                .as_str()
+                .unwrap()
+                .contains("CIDX_QQI_DEVICE: expected auto, cpu or mlx"),
+            "{invalid}"
+        );
     }
 
     #[test]
