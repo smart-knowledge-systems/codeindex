@@ -3,6 +3,10 @@
 //! loading them, so a stub runtime whose constructor writes a marker shows whether one was
 //! opened.
 
+mod common;
+
+use common::HermeticEnv;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -14,17 +18,10 @@ use tempfile::TempDir;
 
 const PACKAGE: [&str; 2] = ["mlx", "mlx-c-0.8.0-1"];
 
-/// cidx with no inherited `CIDX_*` setting and no runtime override, writing only to `data`.
+/// cidx with no inherited configuration, so no runtime override, writing only to `data`.
 fn cidx(data: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_cidx"));
-    for (key, _) in std::env::vars_os() {
-        if key.to_str().is_some_and(|key| key.starts_with("CIDX_")) {
-            command.env_remove(key);
-        }
-    }
-    command
-        .env_remove("GEMLET_MLX_DIR")
-        .env("CIDX_DATA_DIR", data);
+    command.hermetic().env("CIDX_DATA_DIR", data);
     command
 }
 
