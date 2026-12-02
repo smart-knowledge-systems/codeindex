@@ -1080,9 +1080,15 @@ mod tests {
         const CHILD: &str = "runtime::tests::search::child_searches_stub_runtimes";
         const LOAD_CHILD: &str =
             "runtime::tests::search::child_loads_the_pinned_runtime_from_a_data_dir";
+        const UNPINNED_CHILD: &str =
+            "runtime::tests::search::child_resolves_a_complete_stub_from_cidx_mlx_dir";
 
         /// Runs the ignored test `test` alone in a fresh test process, with `root` for its files.
         fn run_child(test: &str, root: &Path) {
+            run_child_with(test, root, &[]);
+        }
+
+        fn run_child_with(test: &str, root: &Path, envs: &[(&str, &Path)]) {
             let child = Command::new(std::env::current_exe().unwrap())
                 .args([
                     test,
@@ -1092,6 +1098,7 @@ mod tests {
                     "--test-threads=1",
                 ])
                 .env(ROOT_ENV, root)
+                .envs(envs.iter().copied())
                 .output()
                 .unwrap();
             assert!(
@@ -1261,6 +1268,101 @@ mod tests {
             let prefix = &incompatible[..incompatible.find("it lacks").unwrap()];
             assert!(error.to_string().contains(prefix), "{error}");
             assert!(mlx_runtime::loaded().is_none());
+        }
+
+        /// A runtime directory whose `libmlxc` exports every symbol in `symbols` and reports MLX
+        /// 0.32, so gemlet accepts it without anything ever calling into it, and whose
+        /// constructor writes `opened` beside it.
+        fn complete_stub_runtime(dir: &Path, symbols: &[&str]) {
+            fs::create_dir_all(dir).unwrap();
+            let marker = dir.join("opened");
+            let reported = [
+                "mlx_version",
+                "mlx_string_new",
+                "mlx_string_data",
+                "mlx_string_free",
+            ];
+            let others: String = symbols
+                .iter()
+                .filter(|symbol| !reported.contains(symbol))
+                .map(|symbol| format!("int {symbol}(void) {{ return 0; }}\n"))
+                .collect();
+            let source = dir.join("stub.c");
+            fs::write(
+                &source,
+                format!(
+                    "#include <stdio.h>\n\
+                     typedef struct {{ const void *ctx; }} handle;\n\
+                     __attribute__((constructor)) static void opened(void) {{\n\
+                       FILE *f = fopen({marker:?}, \"w\"); if (f) fclose(f);\n\
+                     }}\n\
+                     handle mlx_string_new(void) {{ handle h = {{0}}; return h; }}\n\
+                     int mlx_version(handle *s) {{ s->ctx = \"0.32.0-stub\"; return 0; }}\n\
+                     const char *mlx_string_data(handle s) {{ return s.ctx; }}\n\
+                     int mlx_string_free(handle s) {{ (void)s; return 0; }}\n\
+                     {others}",
+                    marker = marker.to_str().unwrap()
+                ),
+            )
+            .unwrap();
+            let status = Command::new("cc")
+                .args(["-dynamiclib", "-o"])
+                .arg(dir.join(mlx_runtime::LIBRARY))
+                .arg(&source)
+                .status()
+                .expect("cc builds the stub runtime");
+            assert!(status.success());
+            fs::write(dir.join("libmlx.dylib"), "libmlx unpinned").unwrap();
+            fs::write(dir.join("mlx.metallib"), "metallib unpinned").unwrap();
+        }
+
+        /// `CIDX_MLX_DIR` loads a runtime whose digests match nothing, and reports it as an
+        /// unpinned runtime this process loaded.
+        #[test]
+        fn cidx_mlx_dir_loads_without_digests_and_reports_unpinned() {
+            let root = tempfile::tempdir().unwrap();
+            let probe = root.path().join("probe");
+            stub_runtime(&probe, "probe");
+            let unpinned = root.path().join("unpinned");
+            run_child_with(UNPINNED_CHILD, root.path(), &[("CIDX_MLX_DIR", &unpinned)]);
+            assert!(probe.join("opened").exists());
+            assert!(unpinned.join("opened").exists());
+            let digest = mlx_runtime::digest(&unpinned.join(mlx_runtime::LIBRARY)).unwrap();
+            assert_ne!(digest, super::super::PINNED[0].sha256);
+        }
+
+        #[test]
+        #[ignore = "cidx_mlx_dir_loads_without_digests_and_reports_unpinned runs it in its own process"]
+        fn child_resolves_a_complete_stub_from_cidx_mlx_dir() {
+            let Some(root) = std::env::var_os(ROOT_ENV) else {
+                return;
+            };
+            let root = Path::new(&root);
+            let probe = Candidate {
+                origin: RuntimeOrigin::CidxDir,
+                dir: root.join("probe"),
+            };
+            let Err(RuntimeError::MissingSymbols { symbols, .. }) = load(&probe, &[]) else {
+                panic!("a one-symbol stub opens and lacks the rest of gemlet's table");
+            };
+            let unpinned = root.join("unpinned");
+            complete_stub_runtime(&unpinned, &[&["mlx_version"][..], &symbols].concat());
+
+            let resolved = super::super::resolve().expect("CIDX_MLX_DIR loads without digests");
+            assert_eq!(resolved.origin, RuntimeOrigin::CidxDir);
+            assert_eq!(resolved.dir, unpinned);
+            assert_eq!(resolved.mlx_version, "0.32.0-stub");
+            let report = super::super::RuntimeReport::current();
+            assert_eq!(report.source, "CIDX_MLX_DIR");
+            assert_eq!(report.verification, Some("unpinned"));
+            assert_eq!(report.loaded, Some(true));
+            assert!(
+                report
+                    .warning
+                    .as_deref()
+                    .is_some_and(|warning| warning.contains("names an unpinned MLX runtime")),
+                "{report:?}"
+            );
         }
 
         #[test]
