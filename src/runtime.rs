@@ -928,7 +928,8 @@ mod tests {
 
     /// Every runtime package version cidx has pinned, with its digests in gemlet's `FILES`
     /// order. A published version is immutable, so a row never changes: a different runtime
-    /// adds a row under a new version.
+    /// adds a row under a new version. Two rows may hold the same digests, because a revision
+    /// that changes only the notices keeps the runtime.
     const RELEASED_RUNTIMES: &[(&str, [&str; 3])] = &[(
         "mlx-c-0.8.0-1",
         [
@@ -980,13 +981,9 @@ mod tests {
             *released, digests,
             "{VERSION} is published with other digests; pin a new runtime under a new version"
         );
-        for (index, (version, digests)) in RELEASED_RUNTIMES.iter().enumerate() {
-            for (other, other_digests) in &RELEASED_RUNTIMES[index + 1..] {
+        for (index, (version, _)) in RELEASED_RUNTIMES.iter().enumerate() {
+            for (other, _) in &RELEASED_RUNTIMES[index + 1..] {
                 assert_ne!(version, other, "{version} is listed twice");
-                assert_ne!(
-                    digests, other_digests,
-                    "{version} and {other} hold the same runtime"
-                );
             }
         }
         assert_eq!(
