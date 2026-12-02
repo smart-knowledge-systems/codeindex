@@ -16,8 +16,6 @@ readonly VERSION_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0
 readonly NOTICE_SEPARATOR="================================================================"
 readonly REQUIRED_NOTICE_CRATES=(clap gemlet rusqlite serde tree-sitter)
 readonly PACKAGE_ENTRIES="LICENSE README.md THIRD-PARTY-LICENSES.txt bin/ bin/cidx "
-# gemlet's build script links the MLX build against Ollama's runtime through this rpath.
-readonly OLLAMA_MLX_DIR=/Applications/Ollama.app/Contents/Resources/mlx_metal_v3
 
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
 readonly repo
@@ -31,6 +29,7 @@ out_dir="$repo/target/release-dist"
 scratch_root="${CIDX_RELEASE_SCRATCH:-$repo/target}"
 scratch=""
 release_dir=""
+mlx_runtime_dir=""
 foreign_code_list="$repo/scripts/licenses/foreign-code.tsv"
 foreign_notices_dir="$repo/scripts/licenses/notices"
 
@@ -123,6 +122,15 @@ require_tools() {
 check_host() {
     [[ "$(uname -s) $(uname -m)" == "Darwin arm64" ]] ||
         die "releases are built on macOS arm64; this host is $(uname -s) $(uname -m)"
+}
+
+# gemlet links the MLX build against Ollama's runtime through an rpath, which must match the
+# directory the installer checks; scripts/install.sh holds the one copy of that path.
+read_mlx_runtime_dir() {
+    local dir
+    dir=$(sed -n 's/^MLX_RUNTIME_DIR="\(.*\)"$/\1/p' "$repo/scripts/install.sh") || exit
+    [[ "$dir" == /* && "$dir" != *$'\n'* ]] || die "scripts/install.sh sets no single absolute MLX_RUNTIME_DIR"
+    printf '%s\n' "$dir"
 }
 
 git_repo() {
@@ -322,7 +330,7 @@ variant_requirements() {
     minos=$(minimum_macos "$binary") || exit
     printf 'macOS %s or later on Apple Silicon (arm64)\n' "$minos"
     if [[ "$variant" == mlx ]]; then
-        printf 'Ollama installed as /Applications/Ollama.app; this build loads its MLX runtime (libmlxc) from %s\n' "$OLLAMA_MLX_DIR"
+        printf 'Ollama installed as /Applications/Ollama.app; this build loads its MLX runtime (libmlxc) from %s\n' "$mlx_runtime_dir"
     fi
 }
 
@@ -365,8 +373,8 @@ check_linkage() {
     done <<<"$dependencies"
     if [[ "$variant" == mlx ]]; then
         rpaths=$(binary_rpaths "$binary")
-        [[ "$rpaths" == "$OLLAMA_MLX_DIR" ]] ||
-            die "$binary must have the single rpath $OLLAMA_MLX_DIR"
+        [[ "$rpaths" == "$mlx_runtime_dir" ]] ||
+            die "$binary must have the single rpath $mlx_runtime_dir"
     fi
 }
 
@@ -768,6 +776,7 @@ main() {
     cd "$repo"
     check_host
     require_tools
+    mlx_runtime_dir=$(read_mlx_runtime_dir)
     version=$(read_version)
     valid_version "$version" || die "Cargo.toml version '$version' is not X.Y.Z or X.Y.Z-prerelease"
     commit=$(git_repo rev-parse HEAD)
