@@ -326,10 +326,14 @@ variant_requirements() {
     fi
 }
 
+# Ambient flags, a target override or a wrapper would change what the release binary contains.
 build_variant() {
     local variant=$1
     log "building $(variant_target "$variant") with --features $(variant_features "$variant")"
-    env -u MLX_LIB_DIR CIDX_BUILD_COMMIT="$commit" \
+    env -u MLX_LIB_DIR -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS \
+        -u CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS -u CARGO_BUILD_TARGET -u CARGO_TARGET_DIR \
+        -u RUSTC_WRAPPER -u CARGO_BUILD_RUSTC_WRAPPER \
+        CIDX_BUILD_COMMIT="$commit" SOURCE_DATE_EPOCH="$source_date_epoch" \
         cargo build --manifest-path "$repo/Cargo.toml" --release --locked \
         --target "$RUST_TARGET" --features "$(variant_features "$variant")" \
         --target-dir "$repo/target/release-build/$variant"
@@ -557,6 +561,17 @@ cidx is licensed under LICENSE. THIRD-PARTY-LICENSES.txt holds the licenses of t
 EOF
 }
 
+# Fixed modes and the commit time as every mtime, with gzip storing no name or time, so the same
+# binaries package to the same bytes.
+normalize_stage() {
+    local stage=$1 stamp
+    stamp=$(TZ=UTC date -r "$source_date_epoch" +%Y%m%d%H%M.%S) || die "invalid SOURCE_DATE_EPOCH"
+    chmod 755 "$stage/bin" "$stage/bin/cidx"
+    chmod 644 "$stage/LICENSE" "$stage/README.md" "$stage/THIRD-PARTY-LICENSES.txt"
+    TZ=UTC touch -h -t "$stamp" "$stage/bin/cidx" "$stage/LICENSE" "$stage/README.md" \
+        "$stage/THIRD-PARTY-LICENSES.txt" "$stage/bin"
+}
+
 package_variant() {
     local variant=$1 stage
     stage="$scratch/stage/$(variant_target "$variant")"
@@ -565,8 +580,10 @@ package_variant() {
     cp "$repo/LICENSE" "$stage/LICENSE"
     write_package_readme "$variant" "$stage/bin/cidx" >"$stage/README.md"
     write_third_party_notices "$variant" "$stage/THIRD-PARTY-LICENSES.txt"
-    COPYFILE_DISABLE=1 tar --create --gzip --no-mac-metadata --uid 0 --gid 0 --uname root --gname wheel \
-        --file "$release_dir/$(tarball_name "$variant")" -C "$stage" bin LICENSE README.md THIRD-PARTY-LICENSES.txt
+    normalize_stage "$stage"
+    COPYFILE_DISABLE=1 tar --create --format ustar --no-recursion --no-mac-metadata --uid 0 --gid 0 --uname root --gname wheel \
+        --file - -C "$stage" bin bin/cidx LICENSE README.md THIRD-PARTY-LICENSES.txt |
+        gzip -n -9 >"$release_dir/$(tarball_name "$variant")"
     log "packaged $(tarball_name "$variant")"
 }
 
@@ -754,6 +771,8 @@ main() {
     version=$(read_version)
     valid_version "$version" || die "Cargo.toml version '$version' is not X.Y.Z or X.Y.Z-prerelease"
     commit=$(git_repo rev-parse HEAD)
+    source_date_epoch=$(git_repo show -s --format=%ct HEAD)
+    [[ "$source_date_epoch" =~ ^[0-9]+$ ]] || die "could not read the commit time of HEAD"
     check_clean_tree
     $dry_run || check_wrangler_context "$scratch_root"
     if $allow_untagged; then
