@@ -446,10 +446,23 @@ enum IndexStep {
     Rebuild(storage::ModelPolicy),
 }
 
+/// When setup fetches the MLX runtime.
+#[cfg(feature = "inference")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RuntimeFetch {
+    /// A runtime already matches, `CIDX_MLX_DIR` replaces the search, or no model uses MLX.
+    Skip,
+    /// Before any model loads, because a configured model would use MLX.
+    First,
+    /// After the model fetches, if a fetched model is a full model. On `CIDX_QQI_DEVICE=cpu` a
+    /// model whose manifest is unknown until it is fetched counts as light, and only a full model
+    /// would then use MLX.
+    IfFetchedModelIsFull,
+}
+
 #[cfg(feature = "inference")]
 struct SetupPlan {
-    /// Whether setup fetches the MLX runtime before loading any model.
-    fetch_runtime: bool,
+    fetch_runtime: RuntimeFetch,
     /// Configured models that setup fetches before indexing.
     fetch: Vec<ModelRef>,
     /// The chunk budget the snapshot recorded.
@@ -590,15 +603,18 @@ impl Setup {
         };
         let query = &models.query_model.value;
         let fetch_query = models.is_split() && models::CachedModel::locate(query)?.is_none();
-        let fetch = [(fetch_index, index), (fetch_query, query)]
+        let fetch: Vec<ModelRef> = [(fetch_index, index), (fetch_query, query)]
             .into_iter()
             .filter(|(missing, _)| *missing)
             .map(|(_, model)| model.clone())
             .collect();
-        let fetch_runtime = self.needs_runtime(&models)?;
+        let fetch_runtime = self.runtime_fetch(&models, &fetch)?;
         // Only an existing snapshot needs the model's identity before any write, and a model
         // loaded before the runtime arrives could pick the wrong device.
-        let model = match (&snapshot, fetch_index || fetch_runtime) {
+        let model = match (
+            &snapshot,
+            fetch_index || fetch_runtime == RuntimeFetch::First,
+        ) {
             (Some(_), false) => Some(self.load_model()?),
             _ => None,
         };
@@ -641,16 +657,58 @@ impl Setup {
     /// Setup fetches the MLX runtime when an `mlx` build would use MLX for these models and no
     /// runtime matches, so indexing never runs on the CPU only for want of a download. It checks
     /// without loading, and never fetches a package that a set `CIDX_MLX_DIR` would not use.
+    /// `fetching` lists the models setup fetches, whose backend may be unknown until then.
     #[cfg(feature = "mlx")]
-    fn needs_runtime(&self, models: &crate::model_settings::ModelSettings) -> io::Result<bool> {
+    fn runtime_fetch(
+        &self,
+        models: &crate::model_settings::ModelSettings,
+        fetching: &[ModelRef],
+    ) -> io::Result<RuntimeFetch> {
+        use crate::runtime::MlxUse;
         let device = qqi_device()?.value;
-        let uses = crate::runtime::mlx_use(models, self.local.model_dir.as_deref(), device);
-        Ok(uses != crate::runtime::MlxUse::Unused && crate::runtime::probe().wants_package())
+        if !crate::runtime::probe().wants_package() {
+            return Ok(RuntimeFetch::Skip);
+        }
+        Ok(
+            match crate::runtime::mlx_use(models, self.local.model_dir.as_deref(), device) {
+                MlxUse::Required | MlxUse::Preferred => RuntimeFetch::First,
+                MlxUse::Unused
+                    if fetching
+                        .iter()
+                        .any(|model| !model.is_default() && !model.is_light_preset()) =>
+                {
+                    RuntimeFetch::IfFetchedModelIsFull
+                }
+                MlxUse::Unused => RuntimeFetch::Skip,
+            },
+        )
     }
 
     #[cfg(all(feature = "inference", not(feature = "mlx")))]
-    fn needs_runtime(&self, _models: &crate::model_settings::ModelSettings) -> io::Result<bool> {
-        Ok(false)
+    fn runtime_fetch(
+        &self,
+        _models: &crate::model_settings::ModelSettings,
+        _fetching: &[ModelRef],
+    ) -> io::Result<RuntimeFetch> {
+        Ok(RuntimeFetch::Skip)
+    }
+
+    #[cfg(feature = "mlx")]
+    fn fetch_runtime() -> Result<(), Box<dyn Error>> {
+        models::Cache::runtimes_from_env()?.fetch_checked(
+            crate::runtime::NAME,
+            crate::runtime::VERSION,
+            &crate::runtime::base_url(None)?,
+            None,
+            crate::runtime::check_package,
+        )?;
+        write_text("Fetched the MLX runtime.\n")?;
+        Ok(())
+    }
+
+    #[cfg(all(feature = "inference", not(feature = "mlx")))]
+    fn fetch_runtime() -> Result<(), Box<dyn Error>> {
+        unreachable!("a build without mlx never plans a runtime fetch")
     }
 
     #[cfg(feature = "inference")]
@@ -675,16 +733,18 @@ impl Setup {
             storage::Target::Sqlite(db) => format!("SQLite at {}", db.display()),
         };
         let mut text = format!("Set up {}\n", location.root.path().display());
-        if plan.fetch_runtime {
-            let _ = writeln!(
-                text,
-                "  runtime fetch {}/{}",
-                crate::runtime::NAME,
-                crate::runtime::VERSION
-            );
+        let runtime = format!("{}/{}", crate::runtime::NAME, crate::runtime::VERSION);
+        if plan.fetch_runtime == RuntimeFetch::First {
+            let _ = writeln!(text, "  runtime fetch {runtime}");
         }
         for model in &plan.fetch {
             let _ = writeln!(text, "  model fetch {model}");
+        }
+        if plan.fetch_runtime == RuntimeFetch::IfFetchedModelIsFull {
+            let _ = writeln!(
+                text,
+                "  runtime fetch {runtime} if a fetched model is a full model, which runs only on MLX"
+            );
         }
         if let Some(model) = &self.local.model_dir {
             let _ = writeln!(text, "  model directory {}", model.display());
@@ -700,10 +760,10 @@ impl Setup {
                 "index (rebuild the snapshot with the selected model, replacing the model that wrote it)"
             }
             None if self.replace_model => {
-                "update if the fetched model wrote the snapshot, otherwise rebuild it with that model"
+                "update if the index model wrote the snapshot, otherwise rebuild it with that model"
             }
             None => {
-                "update if the fetched model wrote the snapshot, otherwise stop before indexing. Pass --replace-model to rebuild it instead"
+                "update if the index model wrote the snapshot, otherwise stop before indexing. Pass --replace-model to rebuild it instead"
             }
         };
         let budget = match plan.budget {
@@ -719,16 +779,8 @@ impl Setup {
 
     #[cfg(feature = "inference")]
     fn apply(&self, location: &location::Location, plan: SetupPlan) -> Result<(), Box<dyn Error>> {
-        #[cfg(feature = "mlx")]
-        if plan.fetch_runtime {
-            models::Cache::runtimes_from_env()?.fetch_checked(
-                crate::runtime::NAME,
-                crate::runtime::VERSION,
-                &crate::runtime::base_url(None)?,
-                None,
-                crate::runtime::check_package,
-            )?;
-            write_text("Fetched the MLX runtime.\n")?;
+        if plan.fetch_runtime == RuntimeFetch::First {
+            Self::fetch_runtime()?;
         }
         for model in &plan.fetch {
             models::Cache::from_env()?.fetch(
@@ -742,6 +794,11 @@ impl Setup {
             } else {
                 write_text(&format!("Fetched model {model}.\n"))?;
             }
+        }
+        if plan.fetch_runtime == RuntimeFetch::IfFetchedModelIsFull
+            && self.runtime_fetch(&self.local.models()?, &[])? == RuntimeFetch::First
+        {
+            Self::fetch_runtime()?;
         }
         let (model, identity) = match plan.model {
             Some(loaded) => loaded,

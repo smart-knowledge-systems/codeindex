@@ -48,6 +48,15 @@ impl ModelRef {
     pub(crate) fn is_default(&self) -> bool {
         *self == Self::full()
     }
+
+    /// The light preset's model, a light model whatever its cache holds.
+    #[cfg_attr(
+        not(feature = "mlx"),
+        allow(dead_code, reason = "only setup's MLX runtime plan asks")
+    )]
+    pub(crate) fn is_light_preset(&self) -> bool {
+        *self == Self::light()
+    }
 }
 
 impl FromStr for ModelRef {

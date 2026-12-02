@@ -632,6 +632,72 @@ mod resolution {
         );
     }
 
+    /// On `CIDX_QQI_DEVICE=cpu` a custom model counts as light until its manifest arrives, so
+    /// setup checks again after fetching it and fetches the runtime for a full model.
+    #[test]
+    fn setup_fetches_the_runtime_after_a_custom_model_that_is_full() {
+        let data = TempDir::new().unwrap();
+        let repo = git_repository();
+        let empty = TempDir::new().unwrap();
+        let scratch = TempDir::new().unwrap();
+        let publish = publish_stub_package(data.path(), scratch.path());
+        let weights = scratch.path().join("weights.bin");
+        fs::write(&weights, "synthetic weights").unwrap();
+        let license = scratch.path().join("LICENSE");
+        fs::write(&license, "synthetic license").unwrap();
+        json(
+            &cidx(data.path())
+                .args(["model", "package", "--name", "custom", "--version", "1"])
+                .args(["--backend", "full", "--file"])
+                .arg(format!("weights.bin={}", weights.display()))
+                .arg("--file")
+                .arg(format!("LICENSE={}", license.display()))
+                .arg("--out")
+                .arg(publish.join("models"))
+                .output()
+                .unwrap(),
+        );
+        let server = Server::serve_dir(&publish);
+        let setup = |args: &[&str]| {
+            cidx(data.path())
+                .arg("setup")
+                .args(args)
+                .env("GEMLET_MLX_DIR", empty.path())
+                .env("HOME", scratch.path())
+                .env("CIDX_MODEL_BASE_URL", server.url("models"))
+                .env("CIDX_INDEX_MODEL", "custom/1")
+                .env("CIDX_QUERY_MODEL", "custom/1")
+                .env("CIDX_QQI_DEVICE", "cpu")
+                .current_dir(repo.path())
+                .output()
+                .unwrap()
+        };
+        let plan = setup(&["--dry-run"]);
+        assert!(plan.status.success(), "{}", stderr(&plan));
+        let plan = String::from_utf8(plan.stdout).unwrap();
+        let model = plan
+            .find("  model fetch custom/1\n")
+            .unwrap_or_else(|| panic!("{plan}"));
+        let runtime = plan
+            .find("  runtime fetch mlx/mlx-c-0.8.0-1 if a fetched model is a full model")
+            .unwrap_or_else(|| panic!("{plan}"));
+        assert!(model < runtime, "{plan}");
+
+        let applied = setup(&["--yes"]);
+        drop(server);
+        assert!(!applied.status.success());
+        assert!(
+            String::from_utf8_lossy(&applied.stdout).contains("Fetched model custom/1."),
+            "{}",
+            stderr(&applied)
+        );
+        assert!(
+            stderr(&applied).contains("differs from the pinned runtime"),
+            "{}",
+            stderr(&applied)
+        );
+    }
+
     #[test]
     fn the_full_model_fails_with_the_fetch_hint_without_a_runtime() {
         let data = TempDir::new().unwrap();
