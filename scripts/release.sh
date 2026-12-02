@@ -402,20 +402,28 @@ write_variant_metadata() {
 }
 
 # One record per linked crate from a cargo metadata file, fields separated by the ASCII unit
-# separator so empty fields survive read.
+# separator so empty fields survive read. The review key is the version of a crates.io crate,
+# whose published versions never change, and the full source of any other crate, so a git
+# dependency that moves to another commit under the same version needs a new review.
 crate_notices_table() {
-    jq -r '
+    jq -r --arg repo "$repo" '
           def normal_deps: [.deps[] | select(any(.dep_kinds[]; .kind == null)) | .pkg];
           def reach($graph; $frontier; $seen):
             if ($frontier | length) == 0 then $seen
             else ([$frontier[] | $graph[.][]] | unique - $seen) as $next
               | reach($graph; $next; $seen + $next) end;
+          def crates_io:
+            . == "registry+https://github.com/rust-lang/crates.io-index" or . == "sparse+https://index.crates.io/";
+          def review_key:
+            if (.source // "" | crates_io) then .version
+            elif .source then .source
+            else "path+" + (.manifest_path | rtrimstr("/Cargo.toml") | ltrimstr($repo + "/")) end;
           (.resolve.nodes | map({key: .id, value: normal_deps}) | from_entries) as $graph
           | (.packages | map({key: .id, value: .}) | from_entries) as $packages
           | reach($graph; [.resolve.root]; [])
           | map($packages[.] | select(any(.targets[]; .kind != ["proc-macro"])))
           | sort_by(.name, .version)[]
-          | [.name, .version, (.license // "unspecified"), (.manifest_path | rtrimstr("/Cargo.toml")),
+          | [.name, .version, review_key, (.license // "unspecified"), (.manifest_path | rtrimstr("/Cargo.toml")),
              (if .authors == [] then "its authors" else .authors | join(", ") end),
              (.repository // "no repository listed"), (.links // "")]
           | join("\u001f")' "$1"
@@ -460,16 +468,16 @@ check_foreign_code_list() {
 }
 
 foreign_code_entries() {
-    awk -F '\t' -v name="$1" -v version="$2" '!/^#/ && $1 == name && $2 == version { print $3 "\t" $4 }' \
+    awk -F '\t' -v name="$1" -v key="$2" '!/^#/ && $1 == name && $2 == key { print $3 "\t" $4 }' \
         "$foreign_code_list"
 }
 
 print_foreign_notices() {
-    local name=$1 crate_version=$2 dir=$3 links=$4 entries kind value
-    entries=$(foreign_code_entries "$name" "$crate_version") || die "could not read $foreign_code_list"
+    local name=$1 crate_version=$2 key=$3 dir=$4 links=$5 entries kind value
+    entries=$(foreign_code_entries "$name" "$key") || die "could not read $foreign_code_list"
     if [[ -z "$entries" ]]; then
         ! bundles_foreign_code "$name" "$links" "$dir" ||
-            die "$name $crate_version bundles foreign code and has no reviewed row in $foreign_code_list"
+            die "$name $key bundles foreign code and has no reviewed row in $foreign_code_list"
         return 0
     fi
     while IFS=$'\t' read -r kind value; do
@@ -490,7 +498,7 @@ print_foreign_notices() {
 }
 
 print_crate_license() {
-    local name=$1 crate_version=$2 license=$3 dir=$4 authors=$5 repository=$6 links=$7 file files id
+    local name=$1 crate_version=$2 key=$3 license=$4 dir=$5 authors=$6 repository=$7 links=$8 file files id
     [[ -d "$dir" ]] || die "$name $crate_version has no source directory at $dir"
     files=$(license_files "$dir") || die "could not list the license files of $name $crate_version"
     printf '\n%s\n%s %s\nLicense: %s\n' "$NOTICE_SEPARATOR" "$name" "$crate_version" "$license"
@@ -506,11 +514,11 @@ print_crate_license() {
             "$authors" "$repository" "$id"
         printf '%s\n' "$id" >>"$scratch/standard-licenses"
     fi
-    print_foreign_notices "$name" "$crate_version" "$dir" "$links"
+    print_foreign_notices "$name" "$crate_version" "$key" "$dir" "$links"
 }
 
 write_third_party_notices() {
-    local variant=$1 output=$2 metadata table name crate_version license dir authors repository links id
+    local variant=$1 output=$2 metadata table name crate_version key license dir authors repository links id
     check_foreign_code_list
     metadata="$scratch/metadata-$variant.json"
     write_variant_metadata "$variant" "$metadata"
@@ -523,8 +531,8 @@ write_third_party_notices() {
         if [[ "$variant" == mlx ]]; then
             printf 'The MLX build loads the MLX runtime from Ollama at run time; no MLX library is included.\n'
         fi
-        while IFS=$'\x1f' read -r name crate_version license dir authors repository links; do
-            print_crate_license "$name" "$crate_version" "$license" "$dir" "$authors" "$repository" "$links"
+        while IFS=$'\x1f' read -r name crate_version key license dir authors repository links; do
+            print_crate_license "$name" "$crate_version" "$key" "$license" "$dir" "$authors" "$repository" "$links"
         done <<<"$table"
         while read -r id; do
             [[ -n "$id" ]] || continue

@@ -113,10 +113,15 @@ fn release_moves_latest_only_forward_and_to_prereleases_on_request() {
 /// A crate package for the notice fixtures: its files and the metadata cargo would report.
 struct Crate<'a> {
     name: &'a str,
+    /// The cargo metadata source; `None` is crates.io.
+    source: Option<&'a str>,
     license: &'a str,
     links: Option<&'a str>,
     files: &'a [(&'a str, &'a str)],
 }
+
+const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
+const GIT_SOURCE: &str = "git+ssh://git@example.invalid/vendored?rev=abc123#abc123";
 
 /// Writes the crates under `root` and a cargo metadata document whose root depends on each.
 fn write_metadata(root: &Path, crates: &[Crate<'_>]) -> PathBuf {
@@ -135,6 +140,7 @@ fn write_metadata(root: &Path, crates: &[Crate<'_>]) -> PathBuf {
                 "id": id(krate.name),
                 "name": krate.name,
                 "version": "1.0.0",
+                "source": krate.source.unwrap_or(CRATES_IO),
                 "license": krate.license,
                 "links": krate.links,
                 "manifest_path": dir.join("Cargo.toml"),
@@ -147,6 +153,7 @@ fn write_metadata(root: &Path, crates: &[Crate<'_>]) -> PathBuf {
             "id": "path+fixture#cidx@0.1.0",
             "name": "cidx",
             "version": "0.1.0",
+            "source": null,
             "license": null,
             "links": null,
             "manifest_path": root.join("cidx/Cargo.toml"),
@@ -180,8 +187,8 @@ foreign_notices_dir=$FOREIGN_NOTICES
 : >"$scratch/standard-licenses"
 check_foreign_code_list
 table=$(crate_notices_table "$METADATA")
-while IFS=$'\x1f' read -r name crate_version license dir authors repository links; do
-    print_crate_license "$name" "$crate_version" "$license" "$dir" "$authors" "$repository" "$links"
+while IFS=$'\x1f' read -r name crate_version key license dir authors repository links; do
+    print_crate_license "$name" "$crate_version" "$key" "$license" "$dir" "$authors" "$repository" "$links"
 done <<<"$table"
 echo "standard: $(sort -u "$scratch/standard-licenses" | tr '\n' ' ')""#;
 
@@ -225,18 +232,21 @@ fn release_notices_use_shipped_files_then_standard_texts_and_gate_foreign_code()
     let fixture = NoticeFixture::new(&[
         Crate {
             name: "shipped",
+            source: None,
             license: "MIT",
             links: None,
             files: &[("LICENSE-MIT", "Shipped license text\n")],
         },
         Crate {
             name: "fallback",
+            source: None,
             license: "Apache-2.0 OR MIT",
             links: None,
             files: &[("src/lib.rs", "")],
         },
         Crate {
             name: "vendor-sys",
+            source: None,
             license: "MIT",
             links: Some("vendor"),
             files: &[
@@ -247,16 +257,28 @@ fn release_notices_use_shipped_files_then_standard_texts_and_gate_foreign_code()
         },
         Crate {
             name: "shaders",
+            source: None,
             license: "MIT",
             links: None,
             files: &[("LICENSE", "Shader crate license\n"), ("src/k.metal", "")],
         },
+        Crate {
+            name: "pinned",
+            source: Some(GIT_SOURCE),
+            license: "MIT",
+            links: None,
+            files: &[("LICENSE", "Pinned license\n"), ("reference/api.h", "")],
+        },
     ]);
-    let reviewed = "# reviewed\n\
-        vendor-sys\t1.0.0\tfile\tvendor/COPYING\n\
-        shaders\t1.0.0\ttext\tvendored.txt\n";
+    let pinned =
+        format!("pinned\t{GIT_SOURCE}\tnone\treference holds headers that are not built.\n");
+    let reviewed = format!(
+        "# reviewed\n\
+         vendor-sys\t1.0.0\tfile\tvendor/COPYING\n\
+         shaders\t1.0.0\ttext\tvendored.txt\n{pinned}"
+    );
 
-    let notices = stdout(&fixture.print(reviewed));
+    let notices = stdout(&fixture.print(&reviewed));
     for expected in [
         "fallback 1.0.0\nLicense: Apache-2.0 OR MIT\n\nThe crate ships no license file. Copyright Fixture Author (https://example.invalid/fixture). Used under Apache-2.0;",
         "shipped 1.0.0\nLicense: MIT\n\n--- LICENSE-MIT ---\n\nShipped license text\n",
@@ -270,26 +292,41 @@ fn release_notices_use_shipped_files_then_standard_texts_and_gate_foreign_code()
         );
     }
 
+    let others = "vendor-sys\t1.0.0\tfile\tvendor/COPYING\nshaders\t1.0.0\ttext\tvendored.txt\n";
+    let pinned_rev =
+        "pinned git+ssh://git@example.invalid/vendored?rev=abc123#abc123 bundles foreign code";
     for (list, error) in [
         (
-            "shaders\t1.0.0\ttext\tvendored.txt\n",
+            format!("shaders\t1.0.0\ttext\tvendored.txt\n{pinned}"),
             "vendor-sys 1.0.0 bundles foreign code and has no reviewed row",
         ),
         (
-            "vendor-sys\t1.0.0\tfile\tvendor/COPYING\n",
+            format!("vendor-sys\t1.0.0\tfile\tvendor/COPYING\n{pinned}"),
             "shaders 1.0.0 bundles foreign code and has no reviewed row",
         ),
         (
-            "vendor-sys\t0.9.0\tfile\tvendor/COPYING\nshaders\t1.0.0\ttext\tvendored.txt\n",
+            format!(
+                "vendor-sys\t0.9.0\tfile\tvendor/COPYING\nshaders\t1.0.0\ttext\tvendored.txt\n{pinned}"
+            ),
             "vendor-sys 1.0.0 bundles foreign code and has no reviewed row",
         ),
         (
-            "vendor-sys\t1.0.0\tfile\tvendor/MISSING\nshaders\t1.0.0\ttext\tvendored.txt\n",
+            format!("{others}pinned\t1.0.0\tnone\treviewed by version only.\n"),
+            pinned_rev,
+        ),
+        (
+            format!("{others}{}", pinned.replace("abc123", "def456")),
+            pinned_rev,
+        ),
+        (
+            format!(
+                "vendor-sys\t1.0.0\tfile\tvendor/MISSING\nshaders\t1.0.0\ttext\tvendored.txt\n{pinned}"
+            ),
             "vendor-sys 1.0.0 has no vendor/MISSING",
         ),
-        ("vendor-sys\t1.0.0\tfile\n", "is malformed"),
+        ("vendor-sys\t1.0.0\tfile\n".to_owned(), "is malformed"),
     ] {
-        let output = fixture.print(list);
+        let output = fixture.print(&list);
         assert!(!output.status.success(), "{list:?} passed");
         assert!(stderr(&output).contains(error), "{}", stderr(&output));
     }
@@ -299,6 +336,7 @@ fn release_notices_use_shipped_files_then_standard_texts_and_gate_foreign_code()
 fn release_notices_refuse_an_unknown_license_and_a_graph_missing_core_crates() {
     let fixture = NoticeFixture::new(&[Crate {
         name: "copyleft",
+        source: None,
         license: "GPL-3.0-only",
         links: None,
         files: &[("src/lib.rs", "")],
