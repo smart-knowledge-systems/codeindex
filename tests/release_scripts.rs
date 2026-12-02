@@ -66,6 +66,18 @@ fn script_command(shell: &str) -> Command {
     command
 }
 
+/// Keeps git on fixture repositories from reading the caller's GIT_* variables or configuration.
+fn isolate_git(command: &mut Command) -> &mut Command {
+    for (name, _) in std::env::vars_os() {
+        if name.as_encoded_bytes().starts_with(b"GIT_") {
+            command.env_remove(name);
+        }
+    }
+    command
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+}
+
 /// Whether jq is missing, in which case the calling test skips.
 fn jq_missing() -> bool {
     let missing = !Command::new("jq")
@@ -80,8 +92,18 @@ fn jq_missing() -> bool {
 
 /// Runs `script` in bash after sourcing release.sh, with `stubs` first on PATH.
 fn release(script: &str, stubs: Option<&Path>, envs: &[(&str, &Path)]) -> Output {
+    release_in(Path::new(REPOSITORY), script, stubs, envs)
+}
+
+/// Like `release`, from the copy of release.sh in `repository`, which it treats as its repository.
+fn release_in(
+    repository: &Path,
+    script: &str,
+    stubs: Option<&Path>,
+    envs: &[(&str, &Path)],
+) -> Output {
     let mut command = script_command("/bin/bash");
-    command.current_dir(REPOSITORY);
+    isolate_git(&mut command).current_dir(repository);
     if let Some(stubs) = stubs {
         let path = std::env::var("PATH").unwrap();
         command.env("PATH", format!("{}:{path}", stubs.display()));
@@ -915,6 +937,74 @@ fn release_resumes_only_a_local_tree_that_matches_its_manifest() {
     )
     .unwrap();
     assert_fails_with(&run(), "does not match");
+}
+
+fn git(repository: &Path, args: &[&str]) -> String {
+    let output = isolate_git(&mut Command::new("git"))
+        .current_dir(repository)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    stdout(&output).trim().to_owned()
+}
+
+#[test]
+fn release_requires_a_pushed_tag_on_a_commit_reachable_from_rust_main() {
+    let scratch = TempDir::new().unwrap();
+    let origin = scratch.path().join("origin.git");
+    let work = scratch.path().join("work");
+    fs::create_dir_all(work.join("scripts")).unwrap();
+    git(
+        scratch.path(),
+        &["init", "-q", "--bare", origin.to_str().unwrap()],
+    );
+    git(&work, &["init", "-q", "-b", "rust/main"]);
+    fs::copy(
+        Path::new(REPOSITORY).join("scripts/release.sh"),
+        work.join("scripts/release.sh"),
+    )
+    .unwrap();
+    git(&work, &["add", "scripts"]);
+    git(&work, &["commit", "-q", "-m", "release"]);
+    git(
+        &work,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&work, &["push", "-q", "origin", "rust/main"]);
+    let check = |version: &str| {
+        release_in(
+            &work,
+            &format!(
+                "version={version} commit=$(git rev-parse HEAD)\n\
+                 check_release_commit && echo releasable"
+            ),
+            None,
+            &[],
+        )
+    };
+
+    git(&work, &["tag", "v9.9.9"]);
+    git(&work, &["push", "-q", "origin", "v9.9.9"]);
+    assert_eq!(stdout(&check("9.9.9")), "releasable\n");
+
+    git(&work, &["checkout", "-q", "-b", "side"]);
+    git(&work, &["commit", "-q", "--allow-empty", "-m", "unmerged"]);
+    assert_fails_with(&check("9.9.8"), "HEAD is not tagged v9.9.8");
+    git(&work, &["tag", "v9.9.8"]);
+    assert_fails_with(&check("9.9.8"), "origin has no tag v9.9.8 at HEAD");
+    git(&work, &["push", "-q", "origin", "v9.9.8"]);
+    assert_fails_with(
+        &check("9.9.8"),
+        "HEAD is not reachable from origin/rust/main",
+    );
 }
 
 /// A synthetic release on a loopback server, and stubs that make this Mac look like any platform.
