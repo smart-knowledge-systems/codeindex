@@ -903,6 +903,21 @@ fn install_refuses_bad_versions_tampered_tarballs_and_old_macos() {
     assert!(!output.status.success());
     assert!(!install.installed());
 
+    let unbounded = Install::new(|manifest| {
+        manifest["targets"][TARGET]
+            .as_object_mut()
+            .unwrap()
+            .remove("minimum_macos");
+    });
+    let output = unbounded.run(&["--base-url", &unbounded.server.base_url()], &[]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("lists no minimum macOS for aarch64-apple-darwin-mlx"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!unbounded.installed());
+
     let tampered = Install::new(|manifest| {
         manifest["targets"][TARGET]["sha256"] = json!("0".repeat(64));
     });

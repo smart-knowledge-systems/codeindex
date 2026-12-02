@@ -63,7 +63,8 @@ version_at_least() {
 }
 
 check_macos_version() {
-    minimum=$(json_value "$1" "targets.$2.minimum_macos") || return 0
+    minimum=$(json_value "$1" "targets.$2.minimum_macos") ||
+        die "release $version lists no minimum macOS for $2"
     current=$(sw_vers -productVersion) || die "could not read the macOS version"
     for value in "$minimum" "$current"; do
         case "$value" in "" | *[!0-9.]* | .* | *. | *..*) die "unreadable macOS version '$value'" ;; esac
