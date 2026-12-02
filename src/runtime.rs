@@ -682,6 +682,7 @@ mod resolution {
         pins: &[PinnedFile<'_>],
     ) -> Result<&'static RuntimeInfo, RuntimeError> {
         if candidate.origin.pinned() {
+            regular_files(&candidate.dir)?;
             mlx_runtime::load_verified(&candidate.dir, pins)
         } else {
             mlx_runtime::load(&candidate.dir)
@@ -689,12 +690,37 @@ mod resolution {
     }
 
     /// Checks a candidate as [`load`] would, without opening anything.
-    fn check(candidate: &Candidate, pins: &[PinnedFile<'_>]) -> Result<(), RuntimeError> {
+    pub(super) fn check(
+        candidate: &Candidate,
+        pins: &[PinnedFile<'_>],
+    ) -> Result<(), RuntimeError> {
         if candidate.origin.pinned() {
+            regular_files(&candidate.dir)?;
             mlx_runtime::verify(&candidate.dir, pins)
         } else {
             mlx_runtime::present(&candidate.dir)
         }
+    }
+
+    /// Refuses a runtime file that is a symbolic link. dyld resolves `libmlxc`'s
+    /// `@loader_path` from the file a link points to, so a linked `libmlxc` would load the
+    /// `libmlx` and kernels beside its target, which the digest check never read.
+    fn regular_files(dir: &Path) -> Result<(), RuntimeError> {
+        for file in mlx_runtime::FILES {
+            match std::fs::symlink_metadata(dir.join(file)) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err(RuntimeError::Unreadable {
+                        dir: dir.to_path_buf(),
+                        file,
+                        message:
+                            "it is a symbolic link, and cidx loads only regular files it has hashed"
+                                .to_owned(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// The directories to try in order, as absolute paths, and why cidx's package could not be
@@ -1048,7 +1074,7 @@ mod tests {
         use gemlet::mlx_runtime::{self, PinnedFile, RuntimeError};
 
         use super::super::RuntimeOrigin;
-        use super::super::resolution::{Candidate, load, search};
+        use super::super::resolution::{Candidate, check, load, search};
 
         const ROOT_ENV: &str = "CIDX_TEST_RUNTIME_SEARCH_ROOT";
         const CHILD: &str = "runtime::tests::search::child_searches_stub_runtimes";
@@ -1235,6 +1261,47 @@ mod tests {
             let prefix = &incompatible[..incompatible.find("it lacks").unwrap()];
             assert!(error.to_string().contains(prefix), "{error}");
             assert!(mlx_runtime::loaded().is_none());
+        }
+
+        #[test]
+        fn a_pinned_runtime_with_a_linked_file_is_skipped() {
+            let root = tempfile::tempdir().unwrap();
+            let real = root.path().join("real");
+            let linked = root.path().join("linked");
+            for dir in [&real, &linked] {
+                fs::create_dir_all(dir).unwrap();
+                for file in mlx_runtime::FILES {
+                    fs::write(dir.join(file), file).unwrap();
+                }
+            }
+            fs::remove_file(linked.join(mlx_runtime::LIBRARY)).unwrap();
+            std::os::unix::fs::symlink(
+                real.join(mlx_runtime::LIBRARY),
+                linked.join(mlx_runtime::LIBRARY),
+            )
+            .unwrap();
+            let pins = pins_of(&real);
+            assert_eq!(pins_of(&linked), pins, "the link reads as the same bytes");
+            let candidate = |dir: &Path, origin| Candidate {
+                origin,
+                dir: dir.to_path_buf(),
+            };
+            check(&candidate(&real, RuntimeOrigin::DataDir), &as_pins(&pins)).unwrap();
+            let refused = search(
+                &[candidate(&linked, RuntimeOrigin::DataDir)],
+                Vec::new(),
+                |candidate| check(candidate, &as_pins(&pins)),
+            );
+            assert!(refused.found.is_err());
+            assert!(
+                refused.skipped[0].contains(&format!(
+                    "cannot read libmlxc.dylib in the MLX runtime in {}: it is a symbolic link",
+                    linked.display()
+                )),
+                "{:?}",
+                refused.skipped
+            );
+            check(&candidate(&linked, RuntimeOrigin::CidxDir), &[]).unwrap();
         }
 
         #[test]
