@@ -586,6 +586,47 @@ fn release_builds_with_only_the_allowed_caller_variables() {
 }
 
 #[test]
+fn release_packages_the_same_stage_to_the_same_bytes() {
+    let scratch = TempDir::new().unwrap();
+    let stage = scratch.path().join("stage");
+    fs::create_dir_all(stage.join("bin")).unwrap();
+    write_executable(&stage.join("bin/cidx"), FIXTURE_BINARY);
+    for doc in ["LICENSE", "README.md", "THIRD-PARTY-LICENSES.txt"] {
+        fs::write(stage.join(doc), doc).unwrap();
+    }
+    let package = |stage: &Path, output: &str| {
+        let output = scratch.path().join(output);
+        let run = release(
+            r#"source_date_epoch=1700000000
+               write_tarball "$STAGE" "$OUTPUT"
+               [[ "$(tar -tzf "$OUTPUT" | LC_ALL=C sort | tr '\n' ' ')" == "$PACKAGE_ENTRIES" ]] || echo "wrong entries""#,
+            None,
+            &[("STAGE", stage), ("OUTPUT", &output)],
+        );
+        assert_eq!(stdout(&run), "");
+        fs::read(output).unwrap()
+    };
+    let first = package(&stage, "first.tar.gz");
+
+    let moved = scratch.path().join("moved");
+    fs::rename(&stage, &moved).unwrap();
+    for (file, mode) in [("bin/cidx", 0o700), ("LICENSE", 0o600), ("bin", 0o700)] {
+        fs::set_permissions(moved.join(file), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let touched = Command::new("touch")
+        .args(["-t", "202001020304.05"])
+        .arg(moved.join("README.md"))
+        .arg(moved.join("bin/cidx"))
+        .status()
+        .unwrap();
+    assert!(touched.success());
+    assert!(
+        first == package(&moved, "second.tar.gz"),
+        "the tarballs differ"
+    );
+}
+
+#[test]
 fn release_refuses_wrangler_configs_and_variables() {
     let scratch = TempDir::new().unwrap();
     let nested = scratch.path().join("a/b");
