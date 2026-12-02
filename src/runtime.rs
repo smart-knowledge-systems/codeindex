@@ -1008,6 +1008,30 @@ mod tests {
         );
     }
 
+    /// gemlet fixes the Ollama directory it searches and the MLX minor release it accepts, so
+    /// pinning a runtime outside them needs a gemlet change first.
+    #[test]
+    fn gemlet_searches_and_accepts_the_pinned_runtime() {
+        let (major, minor) = gemlet::mlx_runtime::SUPPORTED_MLX;
+        assert!(
+            PINNED_RUNTIME
+                .mlx_version
+                .starts_with(&format!("{major}.{minor}.")),
+            "gemlet accepts MLX {major}.{minor}.x only"
+        );
+        let resources = Path::new("Ollama.app/Contents/Resources").join(PINNED_RUNTIME.ollama_dir);
+        for candidate in gemlet::mlx_runtime::default_candidates()
+            .into_iter()
+            .filter(|candidate| candidate.source == gemlet::mlx_runtime::RuntimeSource::Ollama)
+        {
+            assert!(
+                candidate.dir.ends_with(&resources),
+                "{}",
+                candidate.dir.display()
+            );
+        }
+    }
+
     #[test]
     fn the_notice_lists_every_license_and_the_pinned_build() {
         let pinned = &PINNED_RUNTIME;
