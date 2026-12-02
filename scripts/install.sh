@@ -44,11 +44,29 @@ check_version() {
         die "invalid version '$1'; expected X.Y.Z"
 }
 
+refuse_base_url() {
+    die "refusing base URL '$1'; use HTTPS or an HTTP loopback address"
+}
+
+# Userinfo in the authority would let a loopback-looking prefix name another host, so the
+# authority must hold no @ and an HTTP host must be exactly a loopback name with an optional port.
 check_base_url() {
     case "$1" in
-    https://*) ;;
-    http://127.0.0.1:* | http://127.0.0.1/* | http://localhost:* | http://localhost/* | http://\[::1\]:* | http://\[::1\]/*) ;;
-    *) die "refusing base URL '$1'; use HTTPS or an HTTP loopback address" ;;
+    https://*) rest=${1#https://} ;;
+    http://*) rest=${1#http://} ;;
+    *) refuse_base_url "$1" ;;
+    esac
+    authority=${rest%%/*}
+    case "$authority" in
+    "" | *@* | *[!A-Za-z0-9.:\[\]_~%-]*) refuse_base_url "$1" ;;
+    esac
+    case "$1" in https://*) return 0 ;; esac
+    case "$authority" in
+    127.0.0.1 | localhost | "[::1]") ;;
+    127.0.0.1:* | localhost:* | "[::1]:"*)
+        case "${authority##*:}" in "" | *[!0-9]*) refuse_base_url "$1" ;; esac
+        ;;
+    *) refuse_base_url "$1" ;;
     esac
 }
 
