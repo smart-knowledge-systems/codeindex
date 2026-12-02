@@ -27,6 +27,8 @@ mod secrets;
 mod source;
 mod storage;
 mod summaries;
+#[cfg(all(test, feature = "inference"))]
+mod test_env;
 mod timestamp;
 mod walker;
 

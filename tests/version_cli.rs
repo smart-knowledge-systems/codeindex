@@ -1,3 +1,7 @@
+mod common;
+
+use common::HermeticEnv;
+
 use std::process::Command;
 
 fn expected_features() -> &'static str {
@@ -13,6 +17,7 @@ fn expected_features() -> &'static str {
 #[test]
 fn version_names_package_build_commit_and_features() {
     let output = Command::new(env!("CARGO_BIN_EXE_cidx"))
+        .hermetic()
         .arg("--version")
         .output()
         .unwrap();

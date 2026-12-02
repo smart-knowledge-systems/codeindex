@@ -1,3 +1,7 @@
+mod common;
+
+use common::HermeticEnv;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -11,6 +15,7 @@ fn fixture(name: &str) -> PathBuf {
 
 fn chunks(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_cidx"))
+        .hermetic()
         .arg("chunks")
         .arg(fixture("chunks.rs"))
         .args(args)
@@ -84,6 +89,7 @@ fn chunks_extensionless_text_at_line_boundaries_with_file_context() {
     std::fs::write(&file, format!("{first}{second}")).unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_cidx"))
+        .hermetic()
         .arg("chunks")
         .arg(file)
         .arg("--tokenizer")

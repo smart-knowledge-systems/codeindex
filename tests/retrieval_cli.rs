@@ -1,5 +1,9 @@
 #![cfg(feature = "inference")]
 
+mod common;
+
+use common::HermeticEnv;
+
 use std::{
     io::{BufRead, BufReader, Write},
     process::{Child, Command, Stdio},
@@ -78,6 +82,7 @@ fn validates_search_inputs_and_keeps_the_mcp_scope_fixed() {
     let missing_model = scratch.path().join("model-not-installed");
     let binary = env!("CARGO_BIN_EXE_cidx");
     let cli = Command::new(binary)
+        .hermetic()
         .args(["search", " ", "--model-dir"])
         .arg(&missing_model)
         .output()
@@ -87,6 +92,7 @@ fn validates_search_inputs_and_keeps_the_mcp_scope_fixed() {
 
     let (mut child, output, reader) = initialize(
         Command::new(binary)
+            .hermetic()
             .args(["mcp", "--path"])
             .arg(&repository)
             .arg("--model-dir")
@@ -154,6 +160,7 @@ fn shares_search_option_validation_between_the_cli_and_both_mcp_tools() {
     let binary = env!("CARGO_BIN_EXE_cidx");
     let cli = |flags: &[&str]| {
         let output = Command::new(binary)
+            .hermetic()
             .args(["search", "parse source"])
             .args(flags)
             .arg("--model-dir")
@@ -240,6 +247,7 @@ fn shares_search_option_validation_between_the_cli_and_both_mcp_tools() {
 
     let (mut child, output, reader) = initialize(
         Command::new(binary)
+            .hermetic()
             .args(["mcp", "--path"])
             .arg(scratch.path())
             .arg("--model-dir")
@@ -416,6 +424,7 @@ fn mcp_reports_a_failed_cache_verification_without_its_path() {
 
     let (mut child, output, reader) = initialize(
         Command::new(env!("CARGO_BIN_EXE_cidx"))
+            .hermetic()
             .env("CIDX_DATA_DIR", scratch.path().join("data"))
             .args(["mcp", "--path"])
             .arg(&repository),
@@ -444,14 +453,9 @@ fn mcp_reports_a_failed_cache_verification_without_its_path() {
 /// Flags, environment variables and the expected diagnostic.
 type Case<'a> = (&'a [&'a str], &'a [(&'a str, &'a str)], &'a str);
 
-const MODEL_VARS: [&str; 3] = ["CIDX_MODEL_LEVEL", "CIDX_INDEX_MODEL", "CIDX_QUERY_MODEL"];
-
 fn cidx_with_models(data: &std::path::Path, env: &[(&str, &str)]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_cidx"));
-    command.env("CIDX_DATA_DIR", data);
-    for name in MODEL_VARS {
-        command.env_remove(name);
-    }
+    command.hermetic().env("CIDX_DATA_DIR", data);
     command.envs(env.iter().copied());
     command
 }

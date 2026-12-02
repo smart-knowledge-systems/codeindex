@@ -1,3 +1,7 @@
+mod common;
+
+use common::HermeticEnv;
+
 use std::{
     path::{Path, PathBuf},
     process::{Command, Output},
@@ -20,6 +24,7 @@ const GIT_LOCATION_VARIABLES: &[&str] = &[
 /// Keeps the developer's global and system Git configuration, such as hooks, templates or
 /// `core.hooksPath`, out of the scratch repositories.
 fn isolate(command: &mut Command) -> &mut Command {
+    command.hermetic();
     for name in GIT_LOCATION_VARIABLES {
         command.env_remove(name);
     }

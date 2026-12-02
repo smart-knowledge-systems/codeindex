@@ -17,6 +17,7 @@ use crate::{
         registry::{self, Repository},
         shared_checks,
     },
+    test_env::HermeticEnv,
 };
 
 const CHILD_ARGS: &str = "CIDX_TEST_SCOPED_RETRIEVAL_CHILD_ARGS";
@@ -96,6 +97,7 @@ fn command(args: &[&str], root: &Path, db: &Path) -> Command {
     ]);
     let mut child = Command::new(std::env::current_exe().unwrap());
     child
+        .hermetic()
         .args([
             "--exact",
             "retrieval::scoped_tests::scoped_search",

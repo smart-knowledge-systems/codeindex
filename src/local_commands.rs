@@ -830,6 +830,12 @@ mod tests {
     fn mcp_config_launch_arguments_parse() {
         use clap::Parser;
 
+        if crate::test_env::rerun_hermetic(
+            "local_commands::tests::mcp_config_launch_arguments_parse",
+        ) {
+            return;
+        }
+
         let models = [
             ["--model-dir", "model"].as_slice(),
             &["--model-level", "hybrid"],

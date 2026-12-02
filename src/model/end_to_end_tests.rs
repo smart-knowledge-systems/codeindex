@@ -19,6 +19,7 @@ use crate::{
     model_settings::ModelRef,
     models::{CompatibleModel, ModelBackend, ModelMetadata, install_fixture},
     run, storage,
+    test_env::HermeticEnv,
 };
 
 const CHILD_ARGS: &str = "CIDX_TEST_MODEL_END_TO_END_CHILD_ARGS";
@@ -95,23 +96,14 @@ impl Fixture {
     fn command(&self, args: &[&str]) -> Command {
         let mut child = Command::new(std::env::current_exe().unwrap());
         child
+            .hermetic()
             .args([
                 "--exact",
                 "model::end_to_end_tests::model_end_to_end_child",
                 "--nocapture",
             ])
             .env(CHILD_ARGS, serde_json::to_string(args).unwrap())
-            .env("CIDX_DATA_DIR", &self.data)
-            .env_remove("CIDX_DATABASE_URL");
-        for name in [
-            "CIDX_MODEL_LEVEL",
-            "CIDX_INDEX_MODEL",
-            "CIDX_QUERY_MODEL",
-            "CIDX_EMBED_THREADS",
-            "CIDX_QQI_DEVICE",
-        ] {
-            child.env_remove(name);
-        }
+            .env("CIDX_DATA_DIR", &self.data);
         child
     }
 
