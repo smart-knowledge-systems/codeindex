@@ -407,4 +407,13 @@ cargo test --workspace --locked --features mlx
 
 `cargo lint` runs Clippy on all workspace targets with the lockfile enforced and warnings denied. Rustfmt uses the 2024 style edition. The default build leaves out model loading, search, indexing and the MCP server, so the last two commands check them with `mlx` on Apple Silicon. On other platforms, run the same two commands with `--features inference` instead.
 
-`cargo test` on macOS also runs `tests/release_scripts.rs`, which exercises `scripts/release.sh` and `scripts/install.sh` offline: release functions from a sourced copy of the script with stubbed `curl`, `wrangler`, `otool` and `cargo`, or with real `curl` against a loopback server and real `git` against scratch repositories, and the installer whole against a loopback server with stubbed `uname`, `sysctl` and `sw_vers`. The scripts run under `/bin/bash` 3.2 and `/bin/sh`, curl reaches the loopback servers with every proxy variable cleared, and tests that need `jq` skip with a message when it is missing. The tests remove every `CIDX_*`, `QQI_*`, `GEMMA_*` and `GEMLET_*` variable from the commands they run, so a shell that exports cidx settings does not change their results.
+`cargo test` on macOS also runs `tests/release_scripts.rs`, which exercises `scripts/release.sh`, `scripts/publish-runtime.sh` and `scripts/install.sh` offline: release functions from a sourced copy of the script with stubbed `curl`, `wrangler`, `otool` and `cargo`, or with real `curl` against a loopback server and real `git` against scratch repositories, and the installer whole against a loopback server with stubbed `uname`, `sysctl` and `sw_vers`. The scripts run under `/bin/bash` 3.2 and `/bin/sh`, curl reaches the loopback servers with every proxy variable cleared, and tests that need `jq` skip with a message when it is missing. The tests remove every `CIDX_*`, `QQI_*`, `GEMMA_*` and `GEMLET_*` variable from the commands they run, so a shell that exports cidx settings does not change their results.
+
+Two `mlx` tests load the real pinned MLX runtime and are ignored by default, because they need Ollama 0.40.19's `mlx_metal_v3` in `/Applications` or `~/Applications`. On a Mac that has it, run them with:
+
+```sh
+cargo test --locked --features mlx --bin cidx runtime::tests::search::a_verified_data_dir_package_loads -- --ignored
+cargo test --locked --features mlx --test runtime_cli a_fetched_pinned_package -- --ignored
+```
+
+They fail rather than pass when the runtime is missing or differs.

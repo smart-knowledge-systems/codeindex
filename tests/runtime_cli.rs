@@ -712,13 +712,12 @@ mod resolution {
     }
 
     #[test]
+    #[ignore = "needs Ollama 0.40.19's MLX runtime in /Applications or ~/Applications; run with --ignored"]
     fn a_fetched_pinned_package_is_selected_verified_and_removable() {
         let data = TempDir::new().unwrap();
         let scratch = TempDir::new().unwrap();
-        let Some(ollama) = pinned_ollama(data.path()) else {
-            eprintln!("no pinned MLX runtime in Ollama on this machine; skipped the real package");
-            return;
-        };
+        let ollama = pinned_ollama(data.path())
+            .expect("Ollama's pinned MLX runtime, which this test packages");
         let publish = scratch.path().join("publish");
         let packaged = json(
             &cidx(data.path())

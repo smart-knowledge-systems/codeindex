@@ -1442,6 +1442,7 @@ mod tests {
         }
 
         #[test]
+        #[ignore = "needs Ollama 0.40.19's MLX runtime in /Applications or ~/Applications; run with --ignored"]
         fn a_verified_data_dir_package_loads() {
             let root = tempfile::tempdir().unwrap();
             run_child(LOAD_CHILD, root.path());
@@ -1461,10 +1462,7 @@ mod tests {
                     mlx_runtime::digest(&dir.join(mlx_runtime::LIBRARY))
                         .is_ok_and(|digest| digest == super::super::PINNED[0].sha256)
                 });
-            let Some(source) = source else {
-                eprintln!("no pinned MLX runtime in Ollama on this machine; skipped the real load");
-                return;
-            };
+            let source = source.expect("Ollama's pinned MLX runtime, which this test copies");
             let package = Path::new(&root).join("data/runtimes/mlx/mlx-c-0.8.0-1");
             fs::create_dir_all(&package).unwrap();
             for file in mlx_runtime::FILES {
