@@ -209,6 +209,11 @@ main() {
     download "$release_url/$file" "$work/$file"
     actual=$(sha256_of "$work/$file")
     [ "$actual" = "$expected" ] || die "sha256 mismatch for $file: expected $expected, got $actual"
+    # A link in the tarball could point an installed file anywhere on this Mac.
+    listing=$(tar -tvzf "$work/$file") || die "could not list $file"
+    if printf '%s\n' "$listing" | grep -qv '^[-d]'; then
+        die "$file holds a link or special file; only regular files and directories are allowed"
+    fi
 
     mkdir "$work/unpacked"
     tar -xzf "$work/$file" -C "$work/unpacked" bin/cidx LICENSE README.md THIRD-PARTY-LICENSES.txt

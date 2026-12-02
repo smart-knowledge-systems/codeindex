@@ -727,6 +727,10 @@ const TARGET: &str = "aarch64-apple-darwin-mlx";
 
 impl Install {
     fn new(edit_manifest: impl FnOnce(&mut Value)) -> Self {
+        Self::with_stage(|_| {}, edit_manifest)
+    }
+
+    fn with_stage(edit_stage: impl FnOnce(&Path), edit_manifest: impl FnOnce(&mut Value)) -> Self {
         let scratch = TempDir::new().unwrap();
         let stage = scratch.path().join("stage");
         fs::create_dir_all(stage.join("bin")).unwrap();
@@ -734,6 +738,7 @@ impl Install {
         for doc in ["LICENSE", "README.md", "THIRD-PARTY-LICENSES.txt"] {
             fs::write(stage.join(doc), doc).unwrap();
         }
+        edit_stage(&stage);
         let file = format!("cidx-{VERSION}-{TARGET}.tar.gz");
         let tarball = scratch.path().join(&file);
         let status = Command::new("tar")
@@ -977,5 +982,27 @@ fn install_fails_and_installs_nothing_when_the_script_is_truncated() {
                 stderr(&output)
             );
         }
+    }
+}
+
+#[test]
+fn install_refuses_a_tarball_holding_a_link_anywhere() {
+    for (member, target) in [("README.md", "/etc/hosts"), ("bin/extra", "/")] {
+        let install = Install::with_stage(
+            |stage| {
+                let link = stage.join(member);
+                let _ = fs::remove_file(&link);
+                std::os::unix::fs::symlink(target, link).unwrap();
+            },
+            |_| {},
+        );
+        let output = install.run(&["--base-url", &install.server.base_url()], &[]);
+        assert!(!output.status.success(), "{member} link installed");
+        assert!(
+            stderr(&output).contains("holds a link or special file"),
+            "{}",
+            stderr(&output)
+        );
+        assert!(!install.installed());
     }
 }
