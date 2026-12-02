@@ -616,11 +616,16 @@ package_variant() {
     cp "$repo/LICENSE" "$stage/LICENSE"
     write_package_readme "$variant" "$stage/bin/cidx" >"$stage/README.md"
     write_third_party_notices "$variant" "$stage/THIRD-PARTY-LICENSES.txt"
+    write_tarball "$stage" "$release_dir/$(tarball_name "$variant")"
+    log "packaged $(tarball_name "$variant")"
+}
+
+write_tarball() {
+    local stage=$1 output=$2
     normalize_stage "$stage"
     COPYFILE_DISABLE=1 tar --create --format ustar --no-recursion --no-mac-metadata --uid 0 --gid 0 --uname root --gname wheel \
         --file - -C "$stage" bin bin/cidx LICENSE README.md THIRD-PARTY-LICENSES.txt |
-        gzip -n -9 >"$release_dir/$(tarball_name "$variant")"
-    log "packaged $(tarball_name "$variant")"
+        gzip -n -9 >"$output"
 }
 
 sha256_of() {
