@@ -308,10 +308,10 @@ struct Notice {
 }
 
 /// Every notice the pinned runtime needs. MLX compiles in metal-cpp, fmt, nlohmann/json and the
-/// code from MLX's own sources listed in `packaging/mlx-runtime/README.md`, whose notices Ollama
-/// does not ship.
+/// third-party code listed in `packaging/mlx-runtime/README.md`, whose notices Ollama does not
+/// ship.
 #[cfg(feature = "mlx")]
-const NOTICES: [Notice; 18] = [
+const NOTICES: [Notice; 19] = [
     Notice {
         packaged: "LICENSE-mlx",
         ollama: Some("MLX_LICENSE"),
@@ -336,6 +336,11 @@ const NOTICES: [Notice; 18] = [
         packaged: "LICENSE-json.txt",
         ollama: Some("JSON_LICENSE.MIT"),
         covers: "nlohmann/json, MIT License",
+    },
+    Notice {
+        packaged: "LICENSE-json-third-party",
+        ollama: None,
+        covers: "Björn Hoehrmann's UTF-8 decoder and Florian Loitsch's Grisu2, which nlohmann/json contains, MIT License",
     },
     Notice {
         packaged: "LICENSE-pocketfft",

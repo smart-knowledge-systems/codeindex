@@ -1,6 +1,6 @@
 # MLX runtime packaging inputs
 
-`cidx runtime package` takes the MLX, mlx-c, metal-cpp, fmt and nlohmann/json licenses from the Ollama app that supplies the runtime. MLX compiles in more third-party code whose notices Ollama does not ship, so these files carry them. The first five are the notices in the MLX source at `fc344c986c4169d99f76b5d95ae6b4a58a359a63`, the commit the pinned runtime was built from, with comment markers removed. The rest come from the upstream projects that the MLX source cites, as the table says.
+`cidx runtime package` takes the MLX, mlx-c, metal-cpp, fmt and nlohmann/json licenses from the Ollama app that supplies the runtime. MLX and those libraries compile in more third-party code whose notices Ollama does not ship, so these files carry them. The first five are the notices in the MLX source at `fc344c986c4169d99f76b5d95ae6b4a58a359a63`, the commit the pinned runtime was built from, with comment markers removed. The rest come from the upstream projects that the MLX or library source cites, as the table says.
 
 | File | Source | What MLX compiles in | Compiled into |
 | --- | --- | --- | --- |
@@ -17,6 +17,7 @@
 | `LICENSE-numpy` | NumPy `LICENSE.txt` at `1d49c7f7ff527c696fc26ab2278ad51632a66660`, the commit `mlx/einsum.cpp` cites (BSD-3-Clause) | the einsum path search | `libmlx.dylib` |
 | `LICENSE-opt_einsum` | dgasmith/opt_einsum `LICENSE` (MIT) | the same search, which NumPy's comes from | `libmlx.dylib` |
 | `LICENSE-supervised-lda` | angeloskath/supervised-lda `LICENSE` (MIT) | the `.npy` reader `mlx/io/load.cpp` adapts | `libmlx.dylib` |
+| `LICENSE-json-third-party` | the License section of nlohmann/json's `README.md` at `v3.11.3`, which MLX's `CMakeLists.txt` fetches, and the MIT text from that tag's `LICENSES/MIT.txt` with the copyright lines of the `SPDX-FileCopyrightText` headers in `serializer.hpp` and `to_chars.hpp` | Björn Hoehrmann's UTF-8 decoder (`serializer::decode`) and Florian Loitsch's Grisu2 (`dtoa_impl::grisu2`), which `nm` shows in the binary | `libmlx.dylib` |
 
 Pass them when packaging:
 
@@ -26,6 +27,19 @@ cidx runtime package "$@" --out "$OUT"
 ```
 
 The audit also found references that cite an algorithm or a document rather than copied code, which need no notice: VkFFT and Eric Bainville's page for the Metal FFT, CUB's merge sort for the Metal sort, JAX's PRNG design and the Random123 paper for Threefry, a TensorFlow gradient formula, and an OpenCV CMake file. MLX's Metal `erf` follows a Stack Overflow answer by Norbert Juffa, which `NOTICE.md` credits. mlx-c at `a26f2d584a14ec619ae8db9a09be03becd47598a` cites no third-party code. The runtime does not compile in gguflib: the binary reports that GGUF needs `MLX_BUILD_GGUF=ON`. Re-audit the MLX and mlx-c sources and run `strings` on all three files when the pinned runtime changes.
+
+The Hadamard transform's tables in MLX's `backend/common/hadamard.h` are the literal ±1 matrices of orders 12, 20 and 28, copied from Neil Sloane's library at <http://neilsloane.com/hadamard/>, which states no license, and `libmlx.dylib` embeds them. They need no notice, because a Hadamard matrix of a given order is a mathematical object with no expressive choice in it.
+
+### Bundled libraries
+
+MLX fetches its libraries in its `CMakeLists.txt`. On macOS the pinned runtime compiles in three of them and takes BLAS, LAPACK, Metal, Foundation and QuartzCore from the system. `nm -C` on both slices of `libmlx.dylib` shows which, and `libmlxc.dylib` holds none of them. Each library's own sources were searched for embedded third-party code at the version MLX pins:
+
+- nlohmann/json `v3.11.3`. Ollama ships Niels Lohmann's license. Its README credits Björn Hoehrmann's UTF-8 decoder and Florian Loitsch's Grisu2, both compiled in, so `LICENSE-json-third-party` carries them. It also contains Hedley, which is CC0-1.0 and asks for no notice, and Abseil's `integer_sequence` (Apache-2.0), which `cpp_future.hpp` compiles only before C++14. MLX builds as C++20, so json uses `std::index_sequence` instead. The jaccl backend fetches the same release.
+- fmt `12.1.0`, header-only. Its `LICENSE` matches the one Ollama ships. Its Dragonbox float formatting is compiled in, and fmt's source credits it only with a link to jk-jeon/dragonbox, under fmt's own license. MLX includes only `fmt/format.h`, so Paul Dreik's `safe_duration_cast` and Pavel Novikov's digit writer in `chrono.h` are not compiled in. fmt's license also waives the notice for portions embedded in object code.
+- metal-cpp from `metal-cpp_26.zip`. Every header is Apple's under Apache-2.0, its `LICENSE.txt` is byte-identical to the one Ollama ships, and it has no `NOTICE` file.
+- pocketfft, vendored as `mlx/3rdparty/pocketfft.h`. `LICENSE-pocketfft` already names Matteo Frigo and the Massachusetts Institute of Technology for its DCT-IV code.
+
+The rest are not built into this runtime: OpenBLAS and dlfcn-win32 are Windows-only, CCCL, NVTX, the cuDNN frontend and CUTLASS belong to the CUDA backend, nanobind to the Python bindings, doctest to the tests, and gguf-tools to `MLX_BUILD_GGUF`.
 
 ## Changing the pinned runtime
 
