@@ -203,23 +203,30 @@ mod resolution {
         }
     }
 
-    /// The license files `cidx runtime package` takes from beside Ollama's runtime, as synthetic
-    /// text.
+    /// Every license `cidx runtime package` requires, from the repository and synthetic text.
     fn license_flags(scratch: &Path) -> Vec<String> {
-        [
+        let packaging = Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/mlx-runtime");
+        let shipped_by_ollama = [
             "LICENSE-mlx",
             "LICENSE-mlx-c",
             "LICENSE-metal-cpp.txt",
             "LICENSE-fmt",
             "LICENSE-json.txt",
-        ]
-        .into_iter()
-        .map(|name| {
+        ];
+        let mut flags = Vec::new();
+        for name in shipped_by_ollama {
             let path = scratch.join(name);
             fs::write(&path, format!("{name} text\n")).unwrap();
-            format!("--file={name}={}", path.display())
-        })
-        .collect()
+            flags.push(format!("--file={name}={}", path.display()));
+        }
+        for entry in fs::read_dir(packaging).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            if name.starts_with("LICENSE-") {
+                flags.push(format!("--file={name}={}", path.display()));
+            }
+        }
+        flags
     }
 
     /// A runtime directory whose `libmlxc` writes `opened` beside itself when anything loads it.
@@ -571,26 +578,50 @@ mod resolution {
     }
 
     #[test]
-    fn package_refuses_a_runtime_that_differs_from_the_pinned_one() {
+    fn package_requires_every_license_and_the_pinned_runtime() {
         let data = TempDir::new().unwrap();
         let scratch = TempDir::new().unwrap();
         let stub = stub_runtime(scratch.path(), "runtime");
         let publish = scratch.path().join("publish");
-        let package = cidx(data.path())
-            .args(["runtime", "package", "--from"])
-            .arg(&stub)
-            .args(license_flags(scratch.path()))
-            .arg("--out")
-            .arg(&publish)
-            .output()
-            .unwrap();
-        assert!(!package.status.success());
+        let package = |flags: &[String]| {
+            cidx(data.path())
+                .args(["runtime", "package", "--from"])
+                .arg(&stub)
+                .args(flags)
+                .arg("--out")
+                .arg(&publish)
+                .output()
+                .unwrap()
+        };
+        let unlicensed = package(&[]);
+        assert!(!unlicensed.status.success());
         assert!(
-            stderr(&package).contains("differs from the pinned runtime"),
+            stderr(&unlicensed).contains("the runtime package needs LICENSE-mlx"),
             "{}",
-            stderr(&package)
+            stderr(&unlicensed)
         );
-        assert!(stderr(&package).contains("cidx packages only the runtime it was tested with"));
+        let flags = license_flags(scratch.path());
+        let without_pocketfft: Vec<String> = flags
+            .iter()
+            .filter(|flag| !flag.contains("LICENSE-pocketfft="))
+            .cloned()
+            .collect();
+        let no_pocketfft = package(&without_pocketfft);
+        assert!(
+            stderr(&no_pocketfft).contains(
+                "add it with --file LICENSE-pocketfft=packaging/mlx-runtime/LICENSE-pocketfft"
+            ),
+            "{}",
+            stderr(&no_pocketfft)
+        );
+        let licensed = package(&flags);
+        assert!(!licensed.status.success());
+        assert!(
+            stderr(&licensed).contains("differs from the pinned runtime"),
+            "{}",
+            stderr(&licensed)
+        );
+        assert!(stderr(&licensed).contains("cidx packages only the runtime it was tested with"));
         assert!(!publish.exists());
         assert!(!opened(&stub), "package loaded the runtime it checks");
     }

@@ -237,24 +237,76 @@ pub(crate) fn check_package(dir: &Path) -> io::Result<()> {
     })
 }
 
-/// License files Ollama ships beside its runtime, and their names in a runtime package. MLX
-/// compiles in metal-cpp, fmt and nlohmann/json.
+/// A license file a runtime package carries: its name in the package, its name beside Ollama's
+/// runtime when Ollama ships it, and what it covers.
 #[cfg(feature = "mlx")]
-const OLLAMA_NOTICES: [(&str, &str); 5] = [
-    ("MLX_LICENSE", "LICENSE-mlx"),
-    ("MLX_C_LICENSE", "LICENSE-mlx-c"),
-    ("METAL_CPP_LICENSE.txt", "LICENSE-metal-cpp.txt"),
-    ("FMT_LICENSE", "LICENSE-fmt"),
-    ("JSON_LICENSE.MIT", "LICENSE-json.txt"),
+struct Notice {
+    packaged: &'static str,
+    ollama: Option<&'static str>,
+    covers: &'static str,
+}
+
+/// Every notice the pinned runtime needs. MLX compiles in metal-cpp, fmt, nlohmann/json and the
+/// code from MLX's own sources listed in `packaging/mlx-runtime/README.md`, whose notices Ollama
+/// does not ship.
+#[cfg(feature = "mlx")]
+const NOTICES: [Notice; 10] = [
+    Notice {
+        packaged: "LICENSE-mlx",
+        ollama: Some("MLX_LICENSE"),
+        covers: "MLX, Copyright © 2023 Apple Inc., MIT License",
+    },
+    Notice {
+        packaged: "LICENSE-mlx-c",
+        ollama: Some("MLX_C_LICENSE"),
+        covers: "mlx-c, Copyright (c) 2023 ml-explore, MIT License",
+    },
+    Notice {
+        packaged: "LICENSE-metal-cpp.txt",
+        ollama: Some("METAL_CPP_LICENSE.txt"),
+        covers: "metal-cpp, Apache License 2.0",
+    },
+    Notice {
+        packaged: "LICENSE-fmt",
+        ollama: Some("FMT_LICENSE"),
+        covers: "fmt, MIT License",
+    },
+    Notice {
+        packaged: "LICENSE-json.txt",
+        ollama: Some("JSON_LICENSE.MIT"),
+        covers: "nlohmann/json, MIT License",
+    },
+    Notice {
+        packaged: "LICENSE-pocketfft",
+        ollama: None,
+        covers: "pocketfft, MLX's CPU FFT, BSD-3-Clause",
+    },
+    Notice {
+        packaged: "LICENSE-small_vector",
+        ollama: None,
+        covers: "V8's small vector, BSD-3-Clause",
+    },
+    Notice {
+        packaged: "LICENSE-threadpool",
+        ollama: None,
+        covers: "progschj/ThreadPool, zlib License",
+    },
+    Notice {
+        packaged: "LICENSE-expm1f",
+        ollama: None,
+        covers: "Norbert Juffa's expm1f in the Metal kernels, BSD-2-Clause",
+    },
+    Notice {
+        packaged: "LICENSE-cexpf",
+        ollama: None,
+        covers: "NVIDIA Thrust's cexpf in the Metal kernels, Apache License 2.0",
+    },
 ];
-/// MIT requires its text with every copy, so a package always carries these two.
-#[cfg(feature = "mlx")]
-const REQUIRED_NOTICES: [&str; 2] = ["LICENSE-mlx", "LICENSE-mlx-c"];
 #[cfg(feature = "mlx")]
 const NOTICE: &str = "NOTICE.md";
 
-/// Packages the runtime in `from`, or Ollama's when absent, as `<out>/mlx/<version>/` with
-/// Ollama's license files, a generated provenance notice and `files`. It refuses a runtime that
+/// Packages the runtime in `from`, or Ollama's when absent, as `<out>/mlx/<version>/` with every
+/// license in [`NOTICES`], a generated provenance notice and `files`. It refuses a runtime that
 /// differs from [`PINNED`] without loading it, so a published package always holds the tested
 /// runtime.
 #[cfg(feature = "mlx")]
@@ -275,47 +327,50 @@ pub(crate) fn package(
             .find(|dir| mlx_runtime::present(dir).is_ok())
             .ok_or("no Ollama MLX runtime found; pass --from DIR")?,
     };
-    mlx_runtime::verify(&dir, &PINNED)
-        .map_err(|error| format!("{error}. cidx packages only the runtime it was tested with"))?;
     let search: Vec<PathBuf> = std::iter::once(dir.clone())
         .chain(dir.parent().map(Path::to_path_buf))
         .collect();
-    let notices: Vec<(&str, PathBuf)> = OLLAMA_NOTICES
-        .into_iter()
-        .filter_map(|(source, packaged)| {
+    let named = |path: &str| files.iter().any(|file| file.path() == path);
+    let shipped: Vec<models::PackageFile> = NOTICES
+        .iter()
+        .filter(|notice| !named(notice.packaged))
+        .filter_map(|notice| {
+            let source = notice.ollama?;
             search
                 .iter()
                 .map(|dir| dir.join(source))
                 .find(|path| path.is_file())
-                .map(|path| (packaged, path))
+                .map(|path| models::PackageFile::new(notice.packaged, path))
         })
         .collect();
-    let notice_dir = tempfile::tempdir()?;
-    let notice = notice_dir.path().join(NOTICE);
-    std::fs::write(&notice, notice_text(&dir, PINNED_MLX_VERSION, &notices))?;
-    let named = |path: &str| files.iter().any(|file| file.path() == path);
-    let all: Vec<models::PackageFile> = mlx_runtime::FILES
-        .into_iter()
-        .map(|file| models::PackageFile::new(file, dir.join(file)))
-        .chain(
-            notices
-                .iter()
-                .filter(|(packaged, _)| !named(packaged))
-                .map(|(packaged, path)| models::PackageFile::new(packaged, path.clone())),
-        )
-        .chain((!named(NOTICE)).then(|| models::PackageFile::new(NOTICE, notice.clone())))
-        .chain(files.iter().cloned())
-        .collect();
-    if let Some(missing) = REQUIRED_NOTICES
-        .into_iter()
-        .find(|required| !all.iter().any(|file| file.path() == *required))
-    {
+    let supplied = |notice: &&Notice| {
+        named(notice.packaged) || shipped.iter().any(|file| file.path() == notice.packaged)
+    };
+    if let Some(missing) = NOTICES.iter().find(|notice| !supplied(notice)) {
+        let source = match missing.ollama {
+            Some(_) => "<path>".to_owned(),
+            None => format!("packaging/mlx-runtime/{}", missing.packaged),
+        };
         return Err(format!(
-            "the runtime package needs {missing}, which {} lacks; add it with --file {missing}=<path>",
-            dir.display()
+            "the runtime package needs {}, which {} lacks; add it with --file {}={source}",
+            missing.packaged,
+            dir.display(),
+            missing.packaged
         )
         .into());
     }
+    mlx_runtime::verify(&dir, &PINNED)
+        .map_err(|error| format!("{error}. cidx packages only the runtime it was tested with"))?;
+    let notice_dir = tempfile::tempdir()?;
+    let notice = notice_dir.path().join(NOTICE);
+    std::fs::write(&notice, notice_text(ollama_version(&dir).as_deref()))?;
+    let all: Vec<models::PackageFile> = mlx_runtime::FILES
+        .into_iter()
+        .map(|file| models::PackageFile::new(file, dir.join(file)))
+        .chain(shipped)
+        .chain((!named(NOTICE)).then(|| models::PackageFile::new(NOTICE, notice.clone())))
+        .chain(files.iter().cloned())
+        .collect();
     Ok(models::package(
         None,
         &all,
@@ -326,25 +381,33 @@ pub(crate) fn package(
     )?)
 }
 
-/// Provenance for a package: what it holds, which MLX it reports, and who built it.
+/// Provenance for a package of the pinned runtime, naming the Ollama version it came from when
+/// known.
 #[cfg(feature = "mlx")]
-fn notice_text(dir: &Path, mlx_version: &str, notices: &[(&str, PathBuf)]) -> String {
-    let build = match ollama_version(dir) {
+fn notice_text(ollama: Option<&str>) -> String {
+    let copied = match ollama {
         Some(version) => format!(
-            "Copied unmodified from the runtime bundled with Ollama {version} (`Ollama.app/Contents/Resources/{}`), which Ollama builds from MLX and mlx-c sources.",
-            dir.file_name()
-                .map(|name| name.to_string_lossy())
-                .unwrap_or_default()
+            "the runtime bundled with Ollama {version} (`Ollama.app/Contents/Resources/mlx_metal_v3`)"
         ),
-        None => "Copied unmodified from a local MLX runtime directory.".to_owned(),
+        None => "a local runtime directory whose files match those digests".to_owned(),
     };
-    let licenses = notices
+    let licenses: String = NOTICES
         .iter()
-        .map(|(packaged, _)| format!("`{packaged}`"))
-        .collect::<Vec<_>>()
-        .join(", ");
+        .map(|notice| format!("- `{}`: {}.\n", notice.packaged, notice.covers))
+        .collect();
+    let digests: String = PINNED
+        .iter()
+        .map(|pin| format!("- `{}`: `{}`\n", pin.file, pin.sha256))
+        .collect();
     format!(
-        "# MLX runtime for cidx\n\nThis package holds the MLX runtime that an `mlx` build of cidx loads at run time: `libmlxc.dylib` (mlx-c, the C API), `libmlx.dylib` and `mlx.metallib` (MLX and its Metal kernels). MLX and mlx-c are Copyright © Apple Inc. and licensed under the MIT License.\n\n- MLX version, as `mlx_version` reports it: `{mlx_version}`.\n- C API the loading bindings target: {}.\n- Build: {build}\n- License files: {licenses}.\n",
+        "# MLX runtime for cidx\n\n\
+         This package holds the MLX runtime that an `mlx` build of cidx loads at run time: `libmlxc.dylib` (mlx-c, the C API), `libmlx.dylib` and `mlx.metallib` (MLX and its Metal kernels). cidx loads these files only when their SHA-256 digests match the ones compiled into it:\n\n{digests}\n\
+         ## Build\n\n\
+         - MLX `fc344c986c4169d99f76b5d95ae6b4a58a359a63`, which `mlx_version` reports as `{PINNED_MLX_VERSION}`, and mlx-c `a26f2d584a14ec619ae8db9a09be03becd47598a` (v0.8.0), as Ollama 0.40.19 pins them in `MLX_VERSION` and `MLX_C_VERSION`.\n\
+         - Copied unmodified from {copied}. The libraries are universal (x86_64 and arm64), as Ollama ships them.\n\
+         - C API the loading bindings target: {}.\n\n\
+         ## Licenses\n\n{licenses}\n\
+         MLX's Metal `erf` follows code Norbert Juffa posted at <https://stackoverflow.com/a/35148199>.\n",
         gemlet::mlx_runtime::BINDINGS
     )
 }
@@ -694,6 +757,34 @@ mod tests {
             ("http://127.0.0.1:8000/", "http://127.0.0.1:8000/runtimes"),
         ] {
             assert_eq!(sibling(model), runtime, "{model}");
+        }
+    }
+
+    #[test]
+    fn the_notice_lists_every_license_and_the_pinned_build() {
+        let notice = notice_text(Some("0.40.19"));
+        for license in &NOTICES {
+            assert!(
+                notice.contains(&format!("`{}`", license.packaged)),
+                "{}",
+                license.packaged
+            );
+        }
+        for pin in PINNED {
+            assert!(notice.contains(pin.sha256));
+        }
+        assert!(notice.contains("Copyright (c) 2023 ml-explore"));
+        assert!(notice.contains("fc344c986c4169d99f76b5d95ae6b4a58a359a63"));
+        assert!(notice.contains("a26f2d584a14ec619ae8db9a09be03becd47598a"));
+        assert!(notice.contains("Ollama 0.40.19 (`Ollama.app/Contents/Resources/mlx_metal_v3`)"));
+        assert!(notice_text(None).contains("a local runtime directory"));
+    }
+
+    #[test]
+    fn the_licenses_ollama_lacks_ship_in_the_repository() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/mlx-runtime");
+        for notice in NOTICES.iter().filter(|notice| notice.ollama.is_none()) {
+            assert!(root.join(notice.packaged).is_file(), "{}", notice.packaged);
         }
     }
 
