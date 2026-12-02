@@ -145,13 +145,22 @@ install_files() {
 
 # The installed cidx checks the runtime itself, so the installer holds no copy of the pinned digests.
 report_runtime() {
-    runtime_status=$("$prefix/bin/cidx" runtime status 2>/dev/null) || runtime_status=""
+    if ! runtime_status=$("$prefix/bin/cidx" runtime status 2>/dev/null); then
+        say "warning: cidx runtime status failed, so the installer could not tell whether cidx finds"
+        say "an MLX runtime. Run cidx runtime status to see why."
+        return
+    fi
     case "$runtime_status" in
     *'"verification": "sha256"'*)
         say "cidx found an MLX runtime that matches the one it was tested with."
         ;;
     *'"verification": "unpinned"'*)
         say "CIDX_MLX_DIR names the MLX runtime cidx loads; cidx runs it without checking its digests."
+        ;;
+    *'"error": "no usable MLX runtime: CIDX_MLX_DIR'*)
+        say "cidx cannot use the MLX runtime CIDX_MLX_DIR names, and tries no other place while it is"
+        say "set. Set CIDX_MLX_DIR to the absolute path of a complete runtime, or unset it so cidx uses"
+        say "Ollama's runtime or the one cidx runtime fetch installs. cidx runtime status shows why."
         ;;
     *)
         say "cidx found no MLX runtime that matches the one it was tested with: Ollama is missing from"

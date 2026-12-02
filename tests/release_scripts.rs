@@ -1440,39 +1440,127 @@ fn install_reads_the_latest_version_and_installs_the_binary_and_notices() {
     assert_eq!(leftovers, 1);
 }
 
-#[test]
-fn install_reports_whether_the_installed_cidx_finds_the_tested_runtime() {
-    let missing = Install::new(|_| {});
-    let output = missing.run(&["--base-url", &missing.server.base_url()], &[]);
-    assert!(output.status.success(), "{}", stderr(&output));
-    assert!(
-        stderr(&output)
-            .contains("cidx found no MLX runtime that matches the one it was tested with"),
-        "{}",
-        stderr(&output)
-    );
-    assert!(stderr(&output).contains("Run\ncidx-install: cidx runtime fetch"));
+/// `cidx runtime status` output, in the shape an mlx build prints, for each state the installer
+/// reports.
+const STATUS_VERIFIED: &str = r#"{
+  "runtime": {
+    "value": "/Applications/Ollama.app/Contents/Resources/mlx_metal_v3",
+    "source": "Ollama",
+    "verification": "sha256",
+    "loaded": false,
+    "mlx_version": "0.32.4-82-gfc344c9",
+    "package": "mlx/mlx-c-0.8.0-1"
+  },
+  "cached": []
+}"#;
+const STATUS_UNPINNED: &str = r#"{
+  "runtime": {
+    "value": "/opt/mlx",
+    "source": "CIDX_MLX_DIR",
+    "verification": "unpinned",
+    "loaded": false,
+    "package": "mlx/mlx-c-0.8.0-1",
+    "warning": "CIDX_MLX_DIR names an unpinned MLX runtime in /opt/mlx: cidx runs it without checking its digests and tries no other place"
+  },
+  "cached": []
+}"#;
+const STATUS_RELATIVE_MLX_DIR: &str = r#"{
+  "runtime": {
+    "value": null,
+    "source": "none",
+    "loaded": false,
+    "package": "mlx/mlx-c-0.8.0-1",
+    "error": "no usable MLX runtime: CIDX_MLX_DIR must name an absolute directory, not rel. Set CIDX_MLX_DIR to an absolute path, or unset it to use Ollama's runtime or the package cidx runtime fetch installs"
+  },
+  "cached": []
+}"#;
+const STATUS_MISSING_MLX_DIR: &str = r#"{
+  "runtime": {
+    "value": null,
+    "source": "none",
+    "loaded": false,
+    "package": "mlx/mlx-c-0.8.0-1",
+    "error": "no usable MLX runtime: CIDX_MLX_DIR is set, so cidx tried only /opt/nope and no other place: no MLX runtime found; looked for libmlxc.dylib in /opt/nope. Unset CIDX_MLX_DIR to use Ollama's runtime or the package cidx runtime fetch installs"
+  },
+  "cached": []
+}"#;
+const STATUS_NONE: &str = r#"{
+  "runtime": {
+    "value": null,
+    "source": "none",
+    "loaded": false,
+    "package": "mlx/mlx-c-0.8.0-1",
+    "error": "no usable MLX runtime: none found in /Applications/Ollama.app/Contents/Resources/mlx_metal_v3, /Users/me/.cidx/runtimes/mlx/mlx-c-0.8.0-1. Run cidx runtime fetch to install one"
+  },
+  "cached": []
+}"#;
 
-    let matching = Install::with_stage(
+/// The installer's stderr after installing a cidx whose `runtime status` prints `status` and
+/// exits with `code`.
+fn install_reporting(status: &str, code: u8) -> String {
+    let install = Install::with_stage(
         |stage| {
             write_executable(
                 &stage.join("bin/cidx"),
-                "#!/bin/sh\nif [ \"$1 $2\" = 'runtime status' ]; then\n\
-                 printf '{\\n  \"runtime\": {\\n    \"verification\": \"sha256\"\\n  }\\n}\\n'\n\
-                 else echo 'cidx 9.9.9 (fixture)'; fi\n",
+                &format!(
+                    "#!/bin/sh\nif [ \"$1 $2\" = 'runtime status' ]; then\n\
+                     cat <<'JSON'\n{status}\nJSON\n\
+                     [ {code} -eq 0 ] || echo 'cidx: Not a directory (os error 20)' >&2\n\
+                     exit {code}\nfi\necho 'cidx 9.9.9 (fixture)'\n"
+                ),
             );
         },
         |_| {},
     );
-    let output = matching.run(&["--base-url", &matching.server.base_url()], &[]);
+    let output = install.run(&["--base-url", &install.server.base_url()], &[]);
     assert!(output.status.success(), "{}", stderr(&output));
+    stderr(&output)
+}
+
+#[test]
+fn install_reports_whether_the_installed_cidx_finds_the_tested_runtime() {
+    let none = install_reporting(STATUS_NONE, 0);
     assert!(
-        stderr(&output)
-            .contains("cidx found an MLX runtime that matches the one it was tested with"),
-        "{}",
-        stderr(&output)
+        none.contains("cidx found no MLX runtime that matches the one it was tested with"),
+        "{none}"
     );
-    assert!(!stderr(&output).contains("runtime fetch"));
+    assert!(
+        none.contains("Run\ncidx-install: cidx runtime fetch"),
+        "{none}"
+    );
+
+    let verified = install_reporting(STATUS_VERIFIED, 0);
+    assert!(
+        verified.contains("cidx found an MLX runtime that matches the one it was tested with"),
+        "{verified}"
+    );
+    assert!(!verified.contains("runtime fetch"), "{verified}");
+
+    let unpinned = install_reporting(STATUS_UNPINNED, 0);
+    assert!(
+        unpinned.contains("CIDX_MLX_DIR names the MLX runtime cidx loads"),
+        "{unpinned}"
+    );
+    assert!(!unpinned.contains("runtime fetch"), "{unpinned}");
+
+    for status in [STATUS_RELATIVE_MLX_DIR, STATUS_MISSING_MLX_DIR] {
+        let broken = install_reporting(status, 0);
+        assert!(
+            broken.contains("cidx cannot use the MLX runtime CIDX_MLX_DIR names"),
+            "{broken}"
+        );
+        assert!(
+            !broken.contains("Run\ncidx-install: cidx runtime fetch"),
+            "{broken}"
+        );
+    }
+
+    let failed = install_reporting("", 1);
+    assert!(
+        failed.contains("warning: cidx runtime status failed"),
+        "{failed}"
+    );
+    assert!(!failed.contains("runtime fetch"), "{failed}");
 }
 
 #[test]
