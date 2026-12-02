@@ -698,15 +698,26 @@ mod resolution {
     }
 
     /// The directories to try in order, as absolute paths, and why cidx's package could not be
-    /// located when it cannot.
-    fn located() -> (Vec<Candidate>, Vec<String>) {
+    /// located when it cannot. A relative `CIDX_MLX_DIR` is refused rather than resolved against
+    /// the working directory, since cidx would run whatever runtime it found there unchecked.
+    fn located() -> Result<(Vec<Candidate>, Vec<String>), Unavailable> {
         let absolute = |dir: PathBuf| std::path::absolute(&dir).unwrap_or(dir);
         if let Some(dir) = std::env::var_os(DIR_ENV).filter(|dir| !dir.is_empty()) {
+            let dir = PathBuf::from(dir);
+            if !dir.is_absolute() {
+                return Err(Unavailable {
+                    reason: format!(
+                        "{DIR_ENV} must name an absolute directory, not {}",
+                        dir.display()
+                    ),
+                    hint: "Set CIDX_MLX_DIR to an absolute path, or unset it to use Ollama's runtime or the package cidx runtime fetch installs",
+                });
+            }
             let candidate = Candidate {
                 origin: RuntimeOrigin::CidxDir,
-                dir: absolute(dir.into()),
+                dir,
             };
-            return (vec![candidate], Vec::new());
+            return Ok((vec![candidate], Vec::new()));
         }
         let mut candidates: Vec<_> = mlx_runtime::default_candidates()
             .into_iter()
@@ -730,7 +741,7 @@ mod resolution {
                 "cidx's MLX runtime package was not searched because its data directory is unusable: {error}"
             )],
         };
-        (candidates, unlocated)
+        Ok((candidates, unlocated))
     }
 
     static RESOLVED: OnceLock<Result<Resolved, Unavailable>> = OnceLock::new();
@@ -742,7 +753,7 @@ mod resolution {
     pub(crate) fn resolve() -> Result<&'static Resolved, &'static Unavailable> {
         RESOLVED
             .get_or_init(|| {
-                let (candidates, unlocated) = located();
+                let (candidates, unlocated) = located()?;
                 let found = search(&candidates, unlocated, |candidate| load(candidate, &PINNED));
                 for note in &found.skipped {
                     eprintln!("cidx: {note}");
@@ -780,7 +791,15 @@ mod resolution {
 
     pub(crate) fn probe() -> &'static Probe {
         PROBED.get_or_init(|| {
-            let (candidates, unlocated) = located();
+            let (candidates, unlocated) = match located() {
+                Ok(located) => located,
+                Err(error) => {
+                    return Probe {
+                        found: Err(error),
+                        skipped: Vec::new(),
+                    };
+                }
+            };
             let found = search(&candidates, unlocated, |candidate| {
                 check(candidate, &PINNED)
             });

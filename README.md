@@ -92,7 +92,7 @@ A build with `mlx` runs the full model, and the light model's sustained work, on
 
 cidx runs only the runtime it was tested with: MLX `fc344c98` (0.32.4-82) and mlx-c v0.8.0 as Ollama 0.40.19 ships them in `mlx_metal_v3`. It compiles in the SHA-256 digest of each of the three files and hashes every file of a candidate before it opens any of them, so a runtime that differs is never loaded, not even to check it. It uses the first of these places that holds a runtime and passes:
 
-1. `CIDX_MLX_DIR`, when set and nonempty. This is an explicit override that cidx trusts without checking digests. It replaces every other place: cidx tries nothing else, and a runtime missing or failing there is an error that says so. `runtime status`, `config`, `doctor` and stderr report it as `unpinned`.
+1. `CIDX_MLX_DIR`, when set and nonempty. It must be an absolute path. This is an explicit override that cidx trusts without checking digests. It replaces every other place: cidx tries nothing else, and a runtime missing or failing there is an error that says so. `runtime status`, `config`, `doctor` and stderr report it as `unpinned`.
 2. Ollama's runtime in `/Applications/Ollama.app/Contents/Resources/mlx_metal_v3` and then the same path under `~/Applications`, or the directory in `GEMLET_MLX_DIR` instead of both when that is set and nonempty. It is used only when its digests match. Otherwise cidx skips it without loading it and says so on stderr, for example after an Ollama upgrade changes the runtime. Setting `GEMLET_MLX_DIR` to an empty directory hides Ollama.
 3. cidx's own package in `<data-dir>/runtimes/mlx/mlx-c-0.8.0-1`, under the same digest check before every load. A package that differs is skipped with a hint to remove it and fetch it again.
 

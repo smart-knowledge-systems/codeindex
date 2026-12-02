@@ -328,6 +328,13 @@ mod resolution {
         ));
         assert!(skipped(&cidx_dir_only).is_empty());
 
+        let (relative, _) = status(data.path(), &[("CIDX_MLX_DIR", OsStr::new("runtime"))]);
+        assert!(
+            error(&relative).contains("CIDX_MLX_DIR must name an absolute directory, not runtime"),
+            "{relative}"
+        );
+        assert!(error(&relative).ends_with("Set CIDX_MLX_DIR to an absolute path, or unset it to use Ollama's runtime or the package cidx runtime fetch installs"));
+
         let (unpinned, warned) = status(data.path(), &[("CIDX_MLX_DIR", differing.as_os_str())]);
         assert_eq!(unpinned["value"], differing.to_str().unwrap());
         assert_eq!(unpinned["source"], "CIDX_MLX_DIR");
