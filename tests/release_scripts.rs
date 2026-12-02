@@ -779,6 +779,144 @@ impl Drop for Server {
     }
 }
 
+const LOOPBACK_CURL: &str = r#"#!/bin/bash
+# Sends https://cdn.fugl.dev requests over plain HTTP to the loopback server at $CDN_ORIGIN.
+args=()
+for arg; do
+    case $arg in
+    https://cdn.fugl.dev/*) args+=("http://$CDN_ORIGIN/${arg#https://cdn.fugl.dev/}") ;;
+    =https) args+=(=http) ;;
+    *) args+=("$arg") ;;
+    esac
+done
+exec /usr/bin/curl "${args[@]}"
+"#;
+
+/// Runs `script` after sourcing release.sh, with real curl sending its CDN requests to a loopback
+/// server for `routes`.
+fn release_against_cdn(routes: Vec<Route>, script: &str) -> Output {
+    let server = Server::start(routes);
+    let stubs = TempDir::new().unwrap();
+    write_executable(&stubs.path().join("curl"), LOOPBACK_CURL);
+    let origin = server.addr.to_string();
+    release(
+        script,
+        Some(stubs.path()),
+        &[("CDN_ORIGIN", Path::new(&origin))],
+    )
+}
+
+fn assert_fails_with(output: &Output, error: &str) {
+    assert!(!output.status.success(), "passed: {}", stderr(output));
+    assert!(stderr(output).contains(error), "{}", stderr(output));
+}
+
+#[test]
+fn release_requires_every_release_file_to_be_missing_from_the_cdn() {
+    let check = "version=9.9.9 release_dir=/local\ncheck_unpublished && echo unpublished";
+    assert_eq!(stdout(&release_against_cdn(vec![], check)), "unpublished\n");
+    let manifest = "/cidx/releases/9.9.9/manifest.json";
+    for (status, error) in [
+        (
+            200,
+            "https://cdn.fugl.dev/cidx/releases/9.9.9/manifest.json already exists; finish that release with --resume",
+        ),
+        (
+            503,
+            "unexpected HTTP 503 from https://cdn.fugl.dev/cidx/releases/9.9.9/manifest.json",
+        ),
+    ] {
+        let output = release_against_cdn(vec![(manifest.into(), status, Vec::new())], check);
+        assert_fails_with(&output, error);
+    }
+}
+
+#[test]
+fn release_reads_the_published_latest_version_and_refuses_a_malformed_one() {
+    if jq_missing() {
+        return;
+    }
+    let latest = "/cidx/releases/latest.json";
+    let check = "published_latest_version; echo \"exit $?\"";
+    assert_eq!(stdout(&release_against_cdn(vec![], check)), "exit 0\n");
+    let published = br#"{"version": "1.2.3", "manifest": "elsewhere"}"#.to_vec();
+    assert_eq!(
+        stdout(&release_against_cdn(
+            vec![(latest.into(), 200, published)],
+            check
+        )),
+        "1.2.3\nexit 0\n"
+    );
+    for (status, body, error) in [
+        (200, &b"<html>moved</html>"[..], "latest.json is not JSON"),
+        (
+            200,
+            br#"{"version": "1.2"}"#,
+            "latest.json names an invalid version '1.2'",
+        ),
+        (200, b"{}", "latest.json names an invalid version ''"),
+        (500, b"", "unexpected HTTP 500"),
+    ] {
+        let output = release_against_cdn(vec![(latest.into(), status, body.to_vec())], check);
+        assert_fails_with(&output, error);
+    }
+}
+
+#[test]
+fn release_resumes_only_a_local_tree_that_matches_its_manifest() {
+    if jq_missing() {
+        return;
+    }
+    let scratch = TempDir::new().unwrap();
+    let release_dir = scratch.path().join("release");
+    fs::create_dir(&release_dir).unwrap();
+    let check = "version=9.9.9 commit=c0ffee release_dir=$RELEASE_DIR\n\
+                 check_resumable && echo resumable";
+    let run = || release(check, None, &[("RELEASE_DIR", &release_dir)]);
+    assert_fails_with(&run(), "/manifest.json to resume");
+
+    let targets = ["aarch64-apple-darwin-mlx", "aarch64-apple-darwin-cpu"];
+    let write_manifest = |version: &str, commit: &str| {
+        let entries = targets
+            .iter()
+            .map(|target| {
+                let tarball = format!("{target} bytes");
+                (
+                    target.to_string(),
+                    json!({"sha256": format!("{:x}", Sha256::digest(tarball.as_bytes()))}),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>();
+        let manifest = json!({"version": version, "git_sha": commit, "targets": entries});
+        fs::write(
+            release_dir.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+    };
+    write_manifest("9.9.9", "deadbeef");
+    assert_fails_with(&run(), "describes another version or commit");
+    write_manifest("9.9.8", "c0ffee");
+    assert_fails_with(&run(), "describes another version or commit");
+
+    write_manifest("9.9.9", "c0ffee");
+    assert_fails_with(&run(), "error: missing ");
+    for target in targets {
+        fs::write(
+            release_dir.join(format!("cidx-9.9.9-{target}.tar.gz")),
+            format!("{target} bytes"),
+        )
+        .unwrap();
+    }
+    assert_eq!(stdout(&run()), "resumable\n");
+    fs::write(
+        release_dir.join("cidx-9.9.9-aarch64-apple-darwin-cpu.tar.gz"),
+        "other bytes",
+    )
+    .unwrap();
+    assert_fails_with(&run(), "does not match");
+}
+
 /// A synthetic release on a loopback server, and stubs that make this Mac look like any platform.
 struct Install {
     scratch: TempDir,
