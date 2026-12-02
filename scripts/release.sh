@@ -17,7 +17,7 @@ readonly NOTICE_SEPARATOR="=====================================================
 readonly REQUIRED_NOTICE_CRATES=(clap gemlet rusqlite serde tree-sitter)
 readonly PACKAGE_ENTRIES="LICENSE README.md THIRD-PARTY-LICENSES.txt bin/ bin/cidx "
 
-repo=$(cd "$(dirname "$0")/.." && pwd -P)
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 readonly repo
 dry_run=false
 skip_build=false
@@ -825,4 +825,7 @@ main() {
     log "published cidx $version: $PUBLIC_URL/$KEY_PREFIX/releases/$version/manifest.json"
 }
 
-main "$@"
+# Sourcing defines the functions without running a release, which the script tests rely on.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

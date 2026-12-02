@@ -1,0 +1,777 @@
+//! Offline tests of scripts/release.sh and scripts/install.sh. The release functions run from a
+//! sourced copy of the script; the installer runs whole against a loopback server, with uname,
+//! sysctl and sw_vers stubbed. Both scripts support only macOS, and release.sh needs jq.
+#![cfg(target_os = "macos")]
+
+mod common;
+
+use common::HermeticEnv;
+
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+
+const REPOSITORY: &str = env!("CARGO_MANIFEST_DIR");
+const VERSION: &str = "9.9.9";
+const FIXTURE_BINARY: &str = "#!/bin/sh\necho 'cidx 9.9.9 (fixture)'\n";
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn stdout(output: &Output) -> String {
+    assert!(output.status.success(), "{}", stderr(output));
+    String::from_utf8(output.stdout.clone()).unwrap()
+}
+
+fn write_executable(path: &Path, text: &str) {
+    fs::write(path, text).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Runs `script` in bash after sourcing release.sh, with `stubs` first on PATH.
+fn release(script: &str, stubs: Option<&Path>, envs: &[(&str, &Path)]) -> Output {
+    let mut command = Command::new("bash");
+    command.hermetic().current_dir(REPOSITORY);
+    if let Some(stubs) = stubs {
+        let path = std::env::var("PATH").unwrap();
+        command.env("PATH", format!("{}:{path}", stubs.display()));
+    }
+    command
+        .envs(envs.iter().copied())
+        .arg("-c")
+        .arg(format!("source scripts/release.sh\n{script}"))
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn release_accepts_only_strict_versions() {
+    let output = release(
+        r#"for v in 0.1.0 1.2.3-rc.1 1.0.0-alpha.beta-2 "" 1.2 01.2.3 1.2.3- "1.2.3/../x" $'1.2.3\n4.5.6'; do
+               if valid_version "$v"; then echo "accept $v"; else echo "refuse $v"; fi
+           done | tr '\n' ' '"#,
+        None,
+        &[],
+    );
+    assert_eq!(
+        stdout(&output),
+        "accept 0.1.0 accept 1.2.3-rc.1 accept 1.0.0-alpha.beta-2 refuse  refuse 1.2 refuse 01.2.3 \
+         refuse 1.2.3- refuse 1.2.3/../x refuse 1.2.3 4.5.6 "
+    );
+}
+
+#[test]
+fn release_moves_latest_only_forward_and_to_prereleases_on_request() {
+    let output = release(
+        r#"for pair in "1.0.0-alpha 1.0.0-alpha.1" "1.0.0-alpha.1 1.0.0-alpha.beta" "1.0.0-alpha.beta 1.0.0-beta" \
+                       "1.0.0-beta.2 1.0.0-beta.11" "1.0.0-rc.1 1.0.0" "0.2.0 0.10.0" "1.10.0 1.9.0" "1.0.0 1.0.0"; do
+               set -- $pair
+               printf '%s ' "$(compare_versions "$1" "$2")"
+           done
+           echo
+           for case in "0.1.0 -" "0.2.0 0.1.0" "0.1.0 0.2.0" "0.2.0-rc.1 0.1.0" "0.1.0 0.1.0"; do
+               set -- $case
+               version=$1 update_latest=false
+               current=$2
+               [[ "$current" != - ]] || current=""
+               decide_latest "$current" 2>/dev/null
+               printf '%s ' "$update_latest"
+           done
+           echo
+           force_latest=true version=0.2.0-rc.1 update_latest=false
+           decide_latest 0.1.0
+           echo "$update_latest"
+           version=0.1.0
+           decide_latest 0.2.0"#,
+        None,
+        &[],
+    );
+    assert!(!output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "-1 -1 -1 -1 -1 -1 1 0 \ntrue true false false true \ntrue\n"
+    );
+    assert!(
+        stderr(&output).contains("--latest cannot move latest.json back from 0.2.0 to 0.1.0"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+/// A crate package for the notice fixtures: its files and the metadata cargo would report.
+struct Crate<'a> {
+    name: &'a str,
+    license: &'a str,
+    links: Option<&'a str>,
+    files: &'a [(&'a str, &'a str)],
+}
+
+/// Writes the crates under `root` and a cargo metadata document whose root depends on each.
+fn write_metadata(root: &Path, crates: &[Crate<'_>]) -> PathBuf {
+    let id = |name: &str| format!("registry+fixture#{name}@1.0.0");
+    let packages = crates
+        .iter()
+        .map(|krate| {
+            let dir = root.join(krate.name);
+            for (path, text) in krate.files {
+                let path = dir.join(path);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, text).unwrap();
+            }
+            fs::create_dir_all(&dir).unwrap();
+            json!({
+                "id": id(krate.name),
+                "name": krate.name,
+                "version": "1.0.0",
+                "license": krate.license,
+                "links": krate.links,
+                "manifest_path": dir.join("Cargo.toml"),
+                "authors": ["Fixture Author"],
+                "repository": "https://example.invalid/fixture",
+                "targets": [{"kind": ["lib"]}],
+            })
+        })
+        .chain([json!({
+            "id": "path+fixture#cidx@0.1.0",
+            "name": "cidx",
+            "version": "0.1.0",
+            "license": null,
+            "links": null,
+            "manifest_path": root.join("cidx/Cargo.toml"),
+            "authors": [],
+            "repository": null,
+            "targets": [{"kind": ["bin"]}],
+        })])
+        .collect::<Vec<_>>();
+    let deps = crates
+        .iter()
+        .map(|krate| json!({"pkg": id(krate.name), "dep_kinds": [{"kind": null}]}))
+        .collect::<Vec<_>>();
+    let mut nodes = vec![json!({"id": "path+fixture#cidx@0.1.0", "deps": deps})];
+    nodes.extend(
+        crates
+            .iter()
+            .map(|krate| json!({"id": id(krate.name), "deps": []})),
+    );
+    let metadata = json!({
+        "packages": packages,
+        "resolve": {"root": "path+fixture#cidx@0.1.0", "nodes": nodes},
+    });
+    let path = root.join("metadata.json");
+    fs::write(&path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+    path
+}
+
+const PRINT_NOTICES: &str = r#"scratch=$SCRATCH
+foreign_code_list=$FOREIGN_LIST
+foreign_notices_dir=$FOREIGN_NOTICES
+: >"$scratch/standard-licenses"
+check_foreign_code_list
+table=$(crate_notices_table "$METADATA")
+while IFS=$'\x1f' read -r name crate_version license dir authors repository links; do
+    print_crate_license "$name" "$crate_version" "$license" "$dir" "$authors" "$repository" "$links"
+done <<<"$table"
+echo "standard: $(sort -u "$scratch/standard-licenses" | tr '\n' ' ')""#;
+
+struct NoticeFixture {
+    scratch: TempDir,
+    metadata: PathBuf,
+}
+
+impl NoticeFixture {
+    fn new(crates: &[Crate<'_>]) -> Self {
+        let scratch = TempDir::new().unwrap();
+        let metadata = write_metadata(&scratch.path().join("crates"), crates);
+        fs::create_dir(scratch.path().join("notices")).unwrap();
+        fs::write(
+            scratch.path().join("notices/vendored.txt"),
+            "Vendored library notice\n",
+        )
+        .unwrap();
+        Self { scratch, metadata }
+    }
+
+    fn print(&self, foreign_list: &str) -> Output {
+        let list = self.scratch.path().join("foreign-code.tsv");
+        fs::write(&list, foreign_list).unwrap();
+        let notices = self.scratch.path().join("notices");
+        release(
+            PRINT_NOTICES,
+            None,
+            &[
+                ("SCRATCH", self.scratch.path()),
+                ("METADATA", &self.metadata),
+                ("FOREIGN_LIST", &list),
+                ("FOREIGN_NOTICES", &notices),
+            ],
+        )
+    }
+}
+
+#[test]
+fn release_notices_use_shipped_files_then_standard_texts_and_gate_foreign_code() {
+    let fixture = NoticeFixture::new(&[
+        Crate {
+            name: "shipped",
+            license: "MIT",
+            links: None,
+            files: &[("LICENSE-MIT", "Shipped license text\n")],
+        },
+        Crate {
+            name: "fallback",
+            license: "Apache-2.0 OR MIT",
+            links: None,
+            files: &[("src/lib.rs", "")],
+        },
+        Crate {
+            name: "vendor-sys",
+            license: "MIT",
+            links: Some("vendor"),
+            files: &[
+                ("LICENSE", "Binding license\n"),
+                ("vendor/COPYING", "Bundled library license\n"),
+                ("vendor/lib.c", "int f(void) { return 0; }\n"),
+            ],
+        },
+        Crate {
+            name: "shaders",
+            license: "MIT",
+            links: None,
+            files: &[("LICENSE", "Shader crate license\n"), ("src/k.metal", "")],
+        },
+    ]);
+    let reviewed = "# reviewed\n\
+        vendor-sys\t1.0.0\tfile\tvendor/COPYING\n\
+        shaders\t1.0.0\ttext\tvendored.txt\n";
+
+    let notices = stdout(&fixture.print(reviewed));
+    for expected in [
+        "fallback 1.0.0\nLicense: Apache-2.0 OR MIT\n\nThe crate ships no license file. Copyright Fixture Author (https://example.invalid/fixture). Used under Apache-2.0;",
+        "shipped 1.0.0\nLicense: MIT\n\n--- LICENSE-MIT ---\n\nShipped license text\n",
+        "--- LICENSE ---\n\nBinding license\n\n--- bundled code: vendor/COPYING ---\n\nBundled library license\n",
+        "--- LICENSE ---\n\nShader crate license\n\n--- bundled code ---\n\nVendored library notice\n",
+        "standard: Apache-2.0 \n",
+    ] {
+        assert!(
+            notices.contains(expected),
+            "missing {expected:?} in\n{notices}"
+        );
+    }
+
+    for (list, error) in [
+        (
+            "shaders\t1.0.0\ttext\tvendored.txt\n",
+            "vendor-sys 1.0.0 bundles foreign code and has no reviewed row",
+        ),
+        (
+            "vendor-sys\t1.0.0\tfile\tvendor/COPYING\n",
+            "shaders 1.0.0 bundles foreign code and has no reviewed row",
+        ),
+        (
+            "vendor-sys\t0.9.0\tfile\tvendor/COPYING\nshaders\t1.0.0\ttext\tvendored.txt\n",
+            "vendor-sys 1.0.0 bundles foreign code and has no reviewed row",
+        ),
+        (
+            "vendor-sys\t1.0.0\tfile\tvendor/MISSING\nshaders\t1.0.0\ttext\tvendored.txt\n",
+            "vendor-sys 1.0.0 has no vendor/MISSING",
+        ),
+        ("vendor-sys\t1.0.0\tfile\n", "is malformed"),
+    ] {
+        let output = fixture.print(list);
+        assert!(!output.status.success(), "{list:?} passed");
+        assert!(stderr(&output).contains(error), "{}", stderr(&output));
+    }
+}
+
+#[test]
+fn release_notices_refuse_an_unknown_license_and_a_graph_missing_core_crates() {
+    let fixture = NoticeFixture::new(&[Crate {
+        name: "copyleft",
+        license: "GPL-3.0-only",
+        links: None,
+        files: &[("src/lib.rs", "")],
+    }]);
+    let output = fixture.print("");
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains(
+            "copyleft 1.0.0 ships no license file and declares 'GPL-3.0-only', which has no text"
+        ),
+        "{}",
+        stderr(&output)
+    );
+
+    let notices = fixture.scratch.path().join("notices.txt");
+    fs::write(&notices, "").unwrap();
+    let output = release(
+        r#"check_notices "$NOTICES" "$(crate_notices_table "$METADATA")""#,
+        None,
+        &[("NOTICES", &notices), ("METADATA", &fixture.metadata)],
+    );
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("cargo metadata lists only 1 crates"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn release_refuses_a_failing_otool_and_cargo_metadata() {
+    let scratch = TempDir::new().unwrap();
+    write_executable(&scratch.path().join("otool"), "#!/bin/sh\nexit 0\n");
+    write_executable(&scratch.path().join("cargo"), "#!/bin/sh\nexit 3\n");
+    let output = release(
+        "check_linkage cpu /bin/ls; echo unreachable",
+        Some(scratch.path()),
+        &[],
+    );
+    assert!(
+        stderr(&output).contains("otool -L lists no libraries for /bin/ls"),
+        "{}",
+        stderr(&output)
+    );
+    let output = release(
+        r#"requirements=$(variant_requirements cpu /bin/ls) || echo "capture failed""#,
+        Some(scratch.path()),
+        &[],
+    );
+    assert_eq!(stdout(&output), "capture failed\n");
+    let output = release(
+        r#"write_variant_metadata cpu "$OUT"; echo unreachable"#,
+        Some(scratch.path()),
+        &[("OUT", &scratch.path().join("metadata.json"))],
+    );
+    assert!(
+        stderr(&output).contains("cargo metadata failed for aarch64-apple-darwin-cpu"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("unreachable"));
+}
+
+#[test]
+fn release_refuses_wrangler_configs_and_variables() {
+    let scratch = TempDir::new().unwrap();
+    let nested = scratch.path().join("a/b");
+    fs::create_dir_all(&nested).unwrap();
+    let check = |envs: &[(&str, &str)]| {
+        let mut command = Command::new("bash");
+        command.hermetic();
+        for (name, _) in std::env::vars_os() {
+            let bytes = name.as_encoded_bytes();
+            if bytes.starts_with(b"CLOUDFLARE_") || bytes.starts_with(b"WRANGLER_") {
+                command.env_remove(name);
+            }
+        }
+        command
+            .current_dir(REPOSITORY)
+            .env("DIR", &nested)
+            .envs(envs.iter().copied())
+            .args([
+                "-c",
+                r#"source scripts/release.sh; check_wrangler_context "$DIR" && echo clean"#,
+            ])
+            .output()
+            .unwrap()
+    };
+    assert_eq!(stdout(&check(&[])), "clean\n");
+    let auth = [
+        ("CLOUDFLARE_API_TOKEN", "x"),
+        ("CLOUDFLARE_ACCOUNT_ID", "y"),
+    ];
+    assert_eq!(stdout(&check(&auth)), "clean\n");
+
+    for name in ["WRANGLER_LOG", "CLOUDFLARE_API_BASE_URL"] {
+        let output = check(&[(name, "x")]);
+        assert!(
+            stderr(&output).contains(&format!("unset {name}")),
+            "{}",
+            stderr(&output)
+        );
+    }
+    for config in ["a/.wrangler/deploy/config.json", "wrangler.toml"] {
+        let path = scratch.path().join(config);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "").unwrap();
+        let output = check(&[]);
+        assert!(
+            stderr(&output).contains(&format!("found {}", path.display())),
+            "{}",
+            stderr(&output)
+        );
+        fs::remove_file(path).unwrap();
+    }
+}
+
+const STUB_CURL: &str = r#"#!/bin/bash
+# Serves $FAKE_CDN as https://cdn.fugl.dev: HEAD prints the status, GET copies the file.
+url=${@: -1}
+key=${url#https://cdn.fugl.dev/}
+key=${key%%\?*}
+head=false out=""
+while (($#)); do
+    case $1 in --head) head=true ;; --output) out=$2; shift ;; esac
+    shift
+done
+if $head; then
+    if [[ -f "$FAKE_CDN/$key" ]]; then printf 200; else printf 404; fi
+    exit 0
+fi
+[[ -f "$FAKE_CDN/$key" ]] || exit 22
+cp "$FAKE_CDN/$key" "$out"
+"#;
+
+const STUB_WRANGLER: &str = r#"#!/bin/bash
+# Records each put and stores the object in $FAKE_CDN.
+echo "$4" >>"$FAKE_CDN.puts"
+key=${4#fugl-cdn/}
+mkdir -p "$(dirname "$FAKE_CDN/$key")"
+cp "$6" "$FAKE_CDN/$key"
+"#;
+
+#[test]
+fn release_never_replaces_an_uploaded_object_and_resumes_only_matching_ones() {
+    let scratch = TempDir::new().unwrap();
+    let stubs = scratch.path().join("stubs");
+    fs::create_dir(&stubs).unwrap();
+    write_executable(&stubs.join("curl"), STUB_CURL);
+    write_executable(&stubs.join("wrangler"), STUB_WRANGLER);
+    let cdn = scratch.path().join("cdn");
+    let release_key = format!("cidx/releases/{VERSION}");
+    let local = scratch.path().join("local");
+    fs::create_dir_all(cdn.join(&release_key)).unwrap();
+    fs::create_dir(&local).unwrap();
+    for name in ["mlx.tar.gz", "cpu.tar.gz", "manifest.json"] {
+        fs::write(local.join(name), name).unwrap();
+    }
+    fs::write(cdn.join(&release_key).join("mlx.tar.gz"), "mlx.tar.gz").unwrap();
+    let uploads = format!(
+        r#"scratch=$SCRATCH
+for name in mlx.tar.gz cpu.tar.gz manifest.json; do
+    printf '%s\t%s\tcache\ttype\n' "{release_key}/$name" "$LOCAL/$name"
+done | upload_release_objects"#
+    );
+    let run = |resume: bool| {
+        release(
+            &format!("resume={resume}\n{uploads}"),
+            Some(&stubs),
+            &[
+                ("SCRATCH", scratch.path()),
+                ("LOCAL", &local),
+                ("FAKE_CDN", &cdn),
+            ],
+        )
+    };
+    let puts = || fs::read_to_string(scratch.path().join("cdn.puts")).unwrap_or_default();
+
+    let output = run(false);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("appeared during this run; refusing to replace it"));
+    assert_eq!(puts(), "");
+
+    stdout(&run(true));
+    assert_eq!(
+        puts(),
+        format!("fugl-cdn/{release_key}/cpu.tar.gz\nfugl-cdn/{release_key}/manifest.json\n")
+    );
+
+    fs::write(cdn.join(&release_key).join("manifest.json"), "other bytes").unwrap();
+    let output = run(true);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("manifest.json differs from"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+/// Serves `routes` over loopback HTTP until dropped.
+struct Server {
+    addr: SocketAddr,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Server {
+    fn start(routes: Vec<(String, Vec<u8>)>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let worker = thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = BufReader::new(&mut stream);
+                let mut line = String::new();
+                if request.read_line(&mut line).unwrap() == 0 {
+                    return;
+                }
+                let target = line.split_whitespace().nth(1).unwrap_or("").to_owned();
+                loop {
+                    line.clear();
+                    if request.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                match routes.iter().find(|(path, _)| *path == target) {
+                    Some((_, body)) => {
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .unwrap();
+                        stream.write_all(body).unwrap();
+                    }
+                    None => stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .unwrap(),
+                }
+            }
+        });
+        Self {
+            addr,
+            worker: Some(worker),
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}/cidx", self.addr)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = TcpStream::connect(self.addr);
+        self.worker.take().unwrap().join().unwrap();
+    }
+}
+
+/// A synthetic release on a loopback server, and stubs that make this Mac look like any platform.
+struct Install {
+    scratch: TempDir,
+    server: Server,
+}
+
+const TARGET: &str = "aarch64-apple-darwin-mlx";
+
+impl Install {
+    fn new(edit_manifest: impl FnOnce(&mut Value)) -> Self {
+        let scratch = TempDir::new().unwrap();
+        let stage = scratch.path().join("stage");
+        fs::create_dir_all(stage.join("bin")).unwrap();
+        write_executable(&stage.join("bin/cidx"), FIXTURE_BINARY);
+        for doc in ["LICENSE", "README.md", "THIRD-PARTY-LICENSES.txt"] {
+            fs::write(stage.join(doc), doc).unwrap();
+        }
+        let file = format!("cidx-{VERSION}-{TARGET}.tar.gz");
+        let tarball = scratch.path().join(&file);
+        let status = Command::new("tar")
+            .env("COPYFILE_DISABLE", "1")
+            .arg("-czf")
+            .arg(&tarball)
+            .arg("-C")
+            .arg(&stage)
+            .args(["bin", "LICENSE", "README.md", "THIRD-PARTY-LICENSES.txt"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let bytes = fs::read(&tarball).unwrap();
+        let mut manifest = json!({
+            "name": "cidx",
+            "version": VERSION,
+            "targets": {TARGET: {
+                "file": file,
+                "sha256": format!("{:x}", Sha256::digest(&bytes)),
+                "size": bytes.len(),
+                "minimum_macos": "11.0",
+                "requirements": ["macOS 11.0 or later on Apple Silicon (arm64)"],
+            }},
+        });
+        edit_manifest(&mut manifest);
+        let release = format!("/cidx/releases/{VERSION}");
+        let server = Server::start(vec![
+            (
+                "/cidx/releases/latest.json".into(),
+                serde_json::to_vec(&json!({"version": VERSION, "manifest": "ignored"})).unwrap(),
+            ),
+            (
+                format!("{release}/manifest.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            ),
+            (format!("{release}/{file}"), bytes),
+        ]);
+
+        let stubs = scratch.path().join("stubs");
+        fs::create_dir(&stubs).unwrap();
+        write_executable(
+            &stubs.join("uname"),
+            "#!/bin/sh\ncase \"$1\" in -s) echo \"${FAKE_OS:-Darwin}\" ;; -m) echo \"${FAKE_ARCH:-arm64}\" ;; esac\n",
+        );
+        write_executable(
+            &stubs.join("sysctl"),
+            "#!/bin/sh\ncase \"$2\" in hw.optional.arm64) echo \"${FAKE_ARM64:-1}\" ;; sysctl.proc_translated) echo \"${FAKE_TRANSLATED:-0}\" ;; *) exit 1 ;; esac\n",
+        );
+        write_executable(
+            &stubs.join("sw_vers"),
+            "#!/bin/sh\necho \"${FAKE_MACOS:-15.0}\"\n",
+        );
+        fs::create_dir(scratch.path().join("tmp")).unwrap();
+        Self { scratch, server }
+    }
+
+    fn prefix(&self) -> PathBuf {
+        self.scratch.path().join("prefix")
+    }
+
+    fn run(&self, args: &[&str], envs: &[(&str, &str)]) -> Output {
+        let path = std::env::var("PATH").unwrap();
+        Command::new("sh")
+            .hermetic()
+            .arg(Path::new(REPOSITORY).join("scripts/install.sh"))
+            .arg("--prefix")
+            .arg(self.prefix())
+            .args(args)
+            .env(
+                "PATH",
+                format!("{}:{path}", self.scratch.path().join("stubs").display()),
+            )
+            .env("TMPDIR", self.scratch.path().join("tmp"))
+            .env("HOME", self.scratch.path())
+            .envs(envs.iter().copied())
+            .output()
+            .unwrap()
+    }
+
+    fn installed(&self) -> bool {
+        self.prefix().join("bin/cidx").exists()
+    }
+}
+
+#[test]
+fn install_reads_the_latest_version_and_installs_the_binary_and_notices() {
+    let install = Install::new(|_| {});
+    let output = install.run(&["--base-url", &install.server.base_url()], &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stderr(&output).contains("cidx 9.9.9 (fixture)"));
+    let installed = Command::new(install.prefix().join("bin/cidx"))
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&installed), "cidx 9.9.9 (fixture)\n");
+    for doc in ["LICENSE", "README.md", "THIRD-PARTY-LICENSES.txt"] {
+        assert_eq!(
+            fs::read_to_string(install.prefix().join("share/doc/cidx").join(doc)).unwrap(),
+            doc
+        );
+    }
+    let leftovers = fs::read_dir(install.prefix().join("bin")).unwrap().count();
+    assert_eq!(leftovers, 1);
+}
+
+#[test]
+fn install_accepts_only_https_and_exact_loopback_base_urls() {
+    let install = Install::new(|_| {});
+    let refused = |url: &str| {
+        let output = install.run(&["--version", VERSION, "--base-url", url], &[]);
+        assert!(!output.status.success(), "{url} installed");
+        stderr(&output).contains("refusing base URL")
+    };
+    for url in [
+        "https://127.0.0.1:1/cidx",
+        "http://127.0.0.1:1/cidx",
+        "http://localhost:1",
+        "http://[::1]:1/cidx",
+    ] {
+        assert!(!refused(url), "{url} was refused");
+    }
+    let port = install.server.addr.port();
+    for url in [
+        format!("http://localhost:{port}@evil.invalid/cidx"),
+        format!("http://127.0.0.1:{port}@evil.invalid/cidx"),
+        "https://cdn.fugl.dev@evil.invalid/cidx".to_owned(),
+        "http://127.0.0.1.evil.invalid/cidx".to_owned(),
+        "http://localhostevil/cidx".to_owned(),
+        "http://localhost:80evil/cidx".to_owned(),
+        "http://localhost?@evil.invalid/".to_owned(),
+        "http://evil.invalid/cidx".to_owned(),
+        "ftp://127.0.0.1/cidx".to_owned(),
+    ] {
+        assert!(refused(&url), "{url} was not refused");
+    }
+    assert!(!install.installed());
+}
+
+#[test]
+fn install_refuses_bad_versions_tampered_tarballs_and_old_macos() {
+    let install = Install::new(|_| {});
+    let base_url = install.server.base_url();
+    for version in ["1.2", "01.2.3", "1.2.3\n4.5.6", "../9.9.9"] {
+        let output = install.run(&["--version", version, "--base-url", &base_url], &[]);
+        assert!(!output.status.success());
+        assert!(
+            stderr(&output).contains("invalid version"),
+            "{}",
+            stderr(&output)
+        );
+    }
+    let output = install.run(&["--base-url", &base_url], &[("FAKE_MACOS", "10.15.7")]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("needs macOS 11.0 or later; this Mac runs 10.15.7"),
+        "{}",
+        stderr(&output)
+    );
+    let output = install.run(&["--prefix", "", "--base-url", &base_url], &[]);
+    assert!(!output.status.success());
+    assert!(!install.installed());
+
+    let tampered = Install::new(|manifest| {
+        manifest["targets"][TARGET]["sha256"] = json!("0".repeat(64));
+    });
+    let output = tampered.run(&["--base-url", &tampered.server.base_url()], &[]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("sha256 mismatch"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!tampered.installed());
+}
+
+#[test]
+fn install_checks_the_hardware_rather_than_the_shell_architecture() {
+    let install = Install::new(|_| {});
+    let base_url = install.server.base_url();
+    let output = install.run(
+        &["--base-url", &base_url],
+        &[("FAKE_ARCH", "x86_64"), ("FAKE_TRANSLATED", "1")],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stderr(&output).contains("runs under Rosetta"));
+
+    for envs in [
+        &[("FAKE_ARCH", "x86_64"), ("FAKE_ARM64", "0")][..],
+        &[("FAKE_OS", "Linux"), ("FAKE_ARCH", "aarch64")][..],
+    ] {
+        let output = install.run(&["--base-url", &base_url], envs);
+        assert!(!output.status.success());
+        assert!(
+            stderr(&output).contains("unsupported platform"),
+            "{}",
+            stderr(&output)
+        );
+    }
+}
