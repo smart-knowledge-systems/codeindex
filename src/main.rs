@@ -42,7 +42,7 @@ use serde::Serialize;
 
 #[derive(Parser)]
 #[command(
-    version,
+    version = env!("CIDX_VERSION"),
     about = "Search tooling for codebases",
     arg_required_else_help = true,
     args_conflicts_with_subcommands = true
