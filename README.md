@@ -316,6 +316,39 @@ cargo run --locked -- eval --dataset eval/codeindex-0732641.json --results ranke
 - `resolve` and `cache`.
 - `--read-only`.
 
+## Releases and installation
+
+Tagged releases ship two macOS arm64 builds. `aarch64-apple-darwin-mlx` is built with `--features mlx` and runs both models on MLX where it can. `aarch64-apple-darwin-cpu` is built with `--features inference` and runs the full model on Candle and the light model on the CPU engine. Install the latest MLX build into `~/.local/bin` with:
+
+```sh
+curl -fsSL https://cdn.fugl.dev/cidx/install.sh | sh -s --
+```
+
+The installer accepts `--version X.Y.Z` (default: the version in `latest.json`), `--cpu` for the CPU build, `--prefix DIR` (default `~/.local`), and `--base-url URL` or `CIDX_RELEASE_BASE_URL` for another release host, which must use HTTPS or loopback HTTP. It downloads the release manifest and tarball, checks the tarball's SHA-256 against the manifest, installs `bin/cidx` under the prefix and the license, README and third-party notices under `<prefix>/share/doc/cidx`, and never uses sudo. It refuses every platform other than macOS on Apple Silicon. Remove cidx by deleting `<prefix>/bin/cidx` and `<prefix>/share/doc/cidx`. As with model fetches, the manifest is unsigned, so the checks give integrity against what the host serves, not proof of who published it, and the binaries are not notarized.
+
+The MLX build does not bundle MLX. It links `libmlxc` through the rpath `/Applications/Ollama.app/Contents/Resources/mlx_metal_v3`, so it needs Ollama installed in `/Applications` and does not start without it, even for `--version`. Use `--cpu` on machines without Ollama. The installer warns when the runtime is missing.
+
+The CDN at `https://cdn.fugl.dev` serves the R2 bucket `fugl-cdn`. Release objects use this layout:
+
+```text
+cidx/install.sh                                         installer, max-age=300
+cidx/releases/latest.json                               {"version", "manifest"}, max-age=300
+cidx/releases/<version>/manifest.json                   release manifest, immutable
+cidx/releases/<version>/cidx-<version>-<target>.tar.gz  one per target, immutable
+```
+
+Each tarball holds `bin/cidx`, `LICENSE`, a `README.md` with the build's requirements, and `THIRD-PARTY-LICENSES.txt` with the license files of every Rust crate linked into the binary. The release manifest records `name`, `version`, the full `git_sha`, `built_at` in UTC, and under `targets` each target's `file`, `sha256`, byte `size`, `features` and `requirements`. `latest.json` names the newest version and its manifest URL, and the installer reads only its `version`, so a `--base-url` override stays on that host. Published versions are immutable and cached for a year, so fix a bad release with a new version.
+
+### Cutting a release
+
+1. Bump `version` in `Cargo.toml` and `Cargo.lock` through a normal PR to `rust/main`.
+2. Tag the merged commit `v<version>` on `rust/main` and push the tag to `origin`.
+3. With that commit checked out and a clean tree, run `scripts/release.sh` on an Apple Silicon Mac with Ollama installed, `jq`, and `wrangler` logged in to the account that owns `fugl-cdn`.
+
+The script refuses unless HEAD carries the tag locally and on `origin`, HEAD is reachable from `origin/rust/main`, the tree is clean, and `cdn.fugl.dev` answers 404 for the version's manifest. It builds both targets with `--release --locked` into `target/release-build/<variant>`, sets `CIDX_BUILD_COMMIT` so `cidx --version` reports the commit, and clears `MLX_LIB_DIR` so the MLX build keeps the Ollama rpath. It checks each binary's linked libraries and version line, packages and unpacks each tarball, and writes the CDN tree under `target/release-dist`. It then uploads the tarballs and the release manifest last with `Cache-Control: public, max-age=31536000, immutable`, downloads each tarball back from `cdn.fugl.dev` to check its SHA-256 and version, runs the new installer against the uploaded release for both targets, and only then uploads `install.sh` and `latest.json` with `max-age=300`. A failure before that last step leaves `latest.json` on the previous release. The script runs wrangler from an empty scratch directory and refuses if that directory or any parent holds a wrangler config, because a config there retargets wrangler commands.
+
+`--dry-run` builds, packages and writes the CDN tree, and prints the uploads instead of making them. `--allow-untagged` skips the tag and `rust/main` checks and is accepted only with `--dry-run`. `--skip-build` repackages the binaries an earlier run built, after checking that they report this commit. `--out DIR` moves the CDN tree. Each run keeps `TMPDIR`, staging and verification files in a fresh `cidx-release.*` directory under `CIDX_RELEASE_SCRATCH`, which defaults to `target`, and removes it on exit. To test the installer against a dry run, serve the `--out` directory over loopback HTTP and run `scripts/install.sh --base-url http://127.0.0.1:<port>/cidx --version <version> --prefix <scratch>`.
+
 ## Development
 
 The minimum Rust version is 1.91.
