@@ -282,10 +282,18 @@ pub(crate) use resolution::{probe, resolve};
 /// Refuses a fetched runtime package whose files differ from [`PINNED`], so `fetch` never
 /// installs a runtime this cidx would refuse to load.
 #[cfg(feature = "mlx")]
-pub(crate) fn check_package(dir: &Path) -> io::Result<()> {
+pub(crate) fn check_package(dir: &Path, fetched: models::Fetched) -> io::Result<()> {
     gemlet::mlx_runtime::verify(dir, &PINNED).map_err(|error| {
+        let next = match fetched {
+            models::Fetched::Staged => format!(
+                "so it installed nothing; fetch {NAME}/{VERSION} from a host that serves that runtime"
+            ),
+            models::Fetched::Installed => format!(
+                "so remove the installed {NAME}/{VERSION} with cidx runtime remove {VERSION} and fetch it again from a host that serves that runtime"
+            ),
+        };
         io::Error::other(format!(
-            "{error}. This cidx loads only the runtime it was tested with; remove the package with cidx runtime remove and fetch it from a host that serves that runtime"
+            "{error}. This cidx loads only the runtime it was tested with, {next}"
         ))
     })
 }
@@ -927,6 +935,33 @@ mod tests {
             "9a5196fef4f35497f0faceabfc47fe7188e78b0f2bb79fcd0349fdc640288977",
         ],
     )];
+
+    #[test]
+    fn a_refused_package_says_whether_it_was_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        for file in gemlet::mlx_runtime::FILES {
+            std::fs::write(dir.path().join(file), file).unwrap();
+        }
+        let refusal = |fetched| check_package(dir.path(), fetched).unwrap_err().to_string();
+        let staged = refusal(models::Fetched::Staged);
+        assert!(
+            staged.contains("differs from the pinned runtime"),
+            "{staged}"
+        );
+        assert!(
+            staged.ends_with(
+                "so it installed nothing; fetch mlx/mlx-c-0.8.0-1 from a host that serves that runtime"
+            ),
+            "{staged}"
+        );
+        let installed = refusal(models::Fetched::Installed);
+        assert!(
+            installed.contains(
+                "so remove the installed mlx/mlx-c-0.8.0-1 with cidx runtime remove mlx-c-0.8.0-1 and fetch it again"
+            ),
+            "{installed}"
+        );
+    }
 
     #[test]
     fn the_pinned_digests_belong_to_the_pinned_version_alone() {

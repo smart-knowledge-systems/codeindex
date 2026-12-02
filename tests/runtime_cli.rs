@@ -412,6 +412,11 @@ mod resolution {
             stderr(&fetched)
         );
         assert!(stderr(&fetched).contains("loads only the runtime it was tested with"));
+        assert!(
+            stderr(&fetched).contains("so it installed nothing; fetch mlx/mlx-c-0.8.0-1"),
+            "{}",
+            stderr(&fetched)
+        );
         assert!(!installed(data.path()).exists());
         let cached = json(
             &cidx(data.path())

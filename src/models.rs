@@ -191,6 +191,15 @@ pub(crate) struct ModelStatus {
     error: Option<String>,
 }
 
+/// Where a fetched version is when [`Cache::fetch_checked`] asks whether to accept it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fetched {
+    /// Downloaded into a staging directory that a refusal discards, so nothing is installed.
+    Staged,
+    /// Installed already, by an earlier or concurrent fetch.
+    Installed,
+}
+
 /// Verified packages under one directory of the data directory: models, or runtimes.
 pub(crate) struct Cache {
     data_dir: PathBuf,
@@ -228,7 +237,7 @@ impl Cache {
         base_url: &str,
         max_bytes: Option<u64>,
     ) -> io::Result<ModelStatus> {
-        self.fetch_checked(name, version, base_url, max_bytes, |_| Ok(()))
+        self.fetch_checked(name, version, base_url, max_bytes, |_, _| Ok(()))
     }
 
     /// [`Self::fetch`], refusing a version `accept` rejects: before it is published from staging,
@@ -239,7 +248,7 @@ impl Cache {
         version: &str,
         base_url: &str,
         max_bytes: Option<u64>,
-        accept: impl Fn(&Path) -> io::Result<()>,
+        accept: impl Fn(&Path, Fetched) -> io::Result<()>,
     ) -> io::Result<ModelStatus> {
         if !valid_id(name) || !valid_id(version) {
             return Err(invalid("invalid model name or version"));
@@ -253,7 +262,7 @@ impl Cache {
         let path = model_path.join(version);
         if let Some(existing) = open_optional_dir(&model, version)? {
             verify_dir(&existing, Check::Full)?;
-            accept(&path)?;
+            accept(&path, Fetched::Installed)?;
             return Ok(model_status(name, Some(version), path, Ok(())));
         }
 
@@ -309,14 +318,14 @@ impl Cache {
             .file_name()
             .expect("staging directory has a name");
         verify_dir(&model.open_dir_nofollow(stage_name)?, Check::Full)?;
-        accept(stage.path())?;
+        accept(stage.path(), Fetched::Staged)?;
         // Publish the complete tree in one rename. A concurrent winner is verified below.
         if let Err(err) = model.rename(stage_name, &model, version) {
             let Some(existing) = open_optional_dir(&model, version)? else {
                 return Err(err);
             };
             verify_dir(&existing, Check::Full)?;
-            accept(&path)?;
+            accept(&path, Fetched::Installed)?;
         }
         sync_dir(&model_path)?;
         Ok(model_status(name, Some(version), path, Ok(())))
