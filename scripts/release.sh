@@ -27,6 +27,8 @@ allow_untagged=false
 out_dir="$repo/target/release-dist"
 scratch_root="${CIDX_RELEASE_SCRATCH:-$repo/target}"
 scratch=""
+foreign_code_list="$repo/scripts/licenses/foreign-code.tsv"
+foreign_notices_dir="$repo/scripts/licenses/notices"
 
 usage() {
     cat <<'EOF'
@@ -285,7 +287,7 @@ crate_notices_table() {
           | sort_by(.name, .version)[]
           | [.name, .version, (.license // "unspecified"), (.manifest_path | rtrimstr("/Cargo.toml")),
              (if .authors == [] then "its authors" else .authors | join(", ") end),
-             (.repository // "no repository listed")]
+             (.repository // "no repository listed"), (.links // "")]
           | join("\u001f")' "$1"
 }
 
@@ -308,39 +310,91 @@ standard_license_for() {
     return 1
 }
 
+# A crate bundles foreign code when it sets links, is named *-sys or *_sys, or ships source in
+# another language; scripts/licenses/foreign-code.tsv records the review of each one.
+bundles_foreign_code() {
+    local name=$1 links=$2 dir=$3 source
+    [[ -z "$links" && "$name" != *-sys && "$name" != *_sys ]] || return 0
+    source=$(find "$dir" -type f \( -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.cxx' \
+        -o -name '*.h' -o -name '*.hh' -o -name '*.hpp' -o -name '*.S' -o -name '*.s' -o -name '*.asm' \
+        -o -name '*.m' -o -name '*.mm' -o -name '*.cu' -o -name '*.metal' \) -print -quit) ||
+        die "could not search $dir for foreign source"
+    [[ -n "$source" ]]
+}
+
+check_foreign_code_list() {
+    [[ -f "$foreign_code_list" ]] || die "missing $foreign_code_list"
+    awk -F '\t' '!/^#/ && NF && (NF != 4 || $3 !~ /^(file|text|none)$/ || $4 == "") {
+        printf "%s:%d: expected crate, version, file|text|none and a value\n", FILENAME, NR; bad = 1
+    } END { exit bad }' "$foreign_code_list" >&2 || die "$foreign_code_list is malformed"
+}
+
+foreign_code_entries() {
+    awk -F '\t' -v name="$1" -v version="$2" '!/^#/ && $1 == name && $2 == version { print $3 "\t" $4 }' \
+        "$foreign_code_list"
+}
+
+print_foreign_notices() {
+    local name=$1 crate_version=$2 dir=$3 links=$4 entries kind value
+    entries=$(foreign_code_entries "$name" "$crate_version") || die "could not read $foreign_code_list"
+    if [[ -z "$entries" ]]; then
+        ! bundles_foreign_code "$name" "$links" "$dir" ||
+            die "$name $crate_version bundles foreign code and has no reviewed row in $foreign_code_list"
+        return 0
+    fi
+    while IFS=$'\t' read -r kind value; do
+        case "$kind" in
+        file)
+            [[ -f "$dir/$value" ]] || die "$name $crate_version has no $value, which $foreign_code_list names"
+            printf '\n--- bundled code: %s ---\n\n' "$value"
+            cat "$dir/$value"
+            ;;
+        text)
+            [[ -f "$foreign_notices_dir/$value" ]] || die "missing $foreign_notices_dir/$value"
+            printf '\n--- bundled code ---\n\n'
+            cat "$foreign_notices_dir/$value"
+            ;;
+        none) ;;
+        esac
+    done <<<"$entries"
+}
+
 print_crate_license() {
-    local name=$1 crate_version=$2 license=$3 dir=$4 authors=$5 repository=$6 file files found=false id
+    local name=$1 crate_version=$2 license=$3 dir=$4 authors=$5 repository=$6 links=$7 file files id
     [[ -d "$dir" ]] || die "$name $crate_version has no source directory at $dir"
     files=$(license_files "$dir") || die "could not list the license files of $name $crate_version"
     printf '\n%s\n%s %s\nLicense: %s\n' "$NOTICE_SEPARATOR" "$name" "$crate_version" "$license"
-    while read -r file; do
-        [[ -n "$file" ]] || continue
-        found=true
-        printf '\n--- %s ---\n\n' "$(basename "$file")"
-        cat "$file"
-    done <<<"$files"
-    $found && return 0
-    id=$(standard_license_for "$license") ||
-        die "$name $crate_version ships no license file and declares '$license', which has no text in scripts/licenses"
-    printf '\nThe crate ships no license file. Copyright %s (%s). Used under %s; its standard text is at the end of this file.\n' \
-        "$authors" "$repository" "$id"
-    printf '%s\n' "$id" >>"$scratch/standard-licenses"
+    if [[ -n "$files" ]]; then
+        while read -r file; do
+            printf '\n--- %s ---\n\n' "$(basename "$file")"
+            cat "$file"
+        done <<<"$files"
+    else
+        id=$(standard_license_for "$license") ||
+            die "$name $crate_version ships no license file and declares '$license', which has no text in scripts/licenses"
+        printf '\nThe crate ships no license file. Copyright %s (%s). Used under %s; its standard text is at the end of this file.\n' \
+            "$authors" "$repository" "$id"
+        printf '%s\n' "$id" >>"$scratch/standard-licenses"
+    fi
+    print_foreign_notices "$name" "$crate_version" "$dir" "$links"
 }
 
 write_third_party_notices() {
-    local variant=$1 output=$2 metadata table name crate_version license dir authors repository id
+    local variant=$1 output=$2 metadata table name crate_version license dir authors repository links id
+    check_foreign_code_list
     metadata="$scratch/metadata-$variant.json"
     write_variant_metadata "$variant" "$metadata"
     table=$(crate_notices_table "$metadata") || die "could not read the crate graph from cargo metadata"
     : >"$scratch/standard-licenses"
     {
         printf 'Third-party licenses for cidx %s (%s)\n\n' "$version" "$(variant_target "$variant")"
-        printf 'The cidx binary statically links the Rust crates below, with the license text each crate ships.\n'
+        printf 'The cidx binary statically links the Rust crates below, with the license text each crate ships\n'
+        printf 'and the notices for the C, C++, assembly and Metal code that some of them bundle.\n'
         if [[ "$variant" == mlx ]]; then
             printf 'The MLX build loads the MLX runtime from Ollama at run time; no MLX library is included.\n'
         fi
-        while IFS=$'\x1f' read -r name crate_version license dir authors repository; do
-            print_crate_license "$name" "$crate_version" "$license" "$dir" "$authors" "$repository"
+        while IFS=$'\x1f' read -r name crate_version license dir authors repository links; do
+            print_crate_license "$name" "$crate_version" "$license" "$dir" "$authors" "$repository" "$links"
         done <<<"$table"
         while read -r id; do
             [[ -n "$id" ]] || continue
