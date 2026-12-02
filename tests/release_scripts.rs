@@ -446,6 +446,80 @@ fn release_refuses_a_failing_otool_and_cargo_metadata() {
 }
 
 #[test]
+fn release_builds_with_only_the_allowed_caller_variables() {
+    let scratch = TempDir::new().unwrap();
+    let capture = scratch.path().join("capture");
+    write_executable(
+        &scratch.path().join("cargo"),
+        &format!(
+            "#!/bin/sh\n/usr/bin/env >'{0}.env'\nprintf '%s\\n' \"$@\" >'{0}.args'\n",
+            capture.display()
+        ),
+    );
+    let output = release(
+        "commit=0123456789abcdef source_date_epoch=1700000000\nbuild_variant cpu",
+        Some(scratch.path()),
+        &[
+            ("RUSTFLAGS", Path::new("--cfg evil")),
+            ("CARGO_ENCODED_RUSTFLAGS", Path::new("--cfg\u{1f}evil")),
+            ("CFLAGS", Path::new("-DEVIL")),
+            ("CC", Path::new("/evil/cc")),
+            ("MLX_LIB_DIR", Path::new("/evil/mlx")),
+            ("CARGO_BUILD_TARGET", Path::new("x86_64-apple-darwin")),
+            ("RUSTC_WRAPPER", Path::new("/evil/wrapper")),
+            ("SSH_AUTH_SOCK", Path::new("/agent.sock")),
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let environment = fs::read_to_string(capture.with_extension("env")).unwrap();
+    let variables = environment
+        .lines()
+        .map(|line| line.split_once('=').unwrap())
+        .collect::<std::collections::BTreeMap<_, _>>();
+    for (name, value) in [
+        ("CARGO_ENCODED_RUSTFLAGS", ""),
+        ("RUSTC_WRAPPER", ""),
+        ("RUSTC_WORKSPACE_WRAPPER", ""),
+        ("CIDX_BUILD_COMMIT", "0123456789abcdef"),
+        ("SOURCE_DATE_EPOCH", "1700000000"),
+        ("SSH_AUTH_SOCK", "/agent.sock"),
+    ] {
+        assert_eq!(
+            variables.get(name),
+            Some(&value),
+            "{name} in\n{environment}"
+        );
+    }
+    // The stub shell adds PWD, SHLVL and _ itself.
+    let allowed = [
+        "HOME",
+        "PATH",
+        "TMPDIR",
+        "USER",
+        "LOGNAME",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "SSH_AUTH_SOCK",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "CIDX_BUILD_COMMIT",
+        "SOURCE_DATE_EPOCH",
+        "PWD",
+        "SHLVL",
+        "_",
+    ];
+    for name in variables.keys() {
+        assert!(allowed.contains(name), "{name} reached the build");
+    }
+    let args = fs::read_to_string(capture.with_extension("args")).unwrap();
+    assert!(
+        args.contains("build\n") && args.contains("--locked\n--target\naarch64-apple-darwin\n"),
+        "{args}"
+    );
+}
+
+#[test]
 fn release_refuses_wrangler_configs_and_variables() {
     let scratch = TempDir::new().unwrap();
     let nested = scratch.path().join("a/b");

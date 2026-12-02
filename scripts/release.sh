@@ -16,6 +16,9 @@ readonly VERSION_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0
 readonly NOTICE_SEPARATOR="================================================================"
 readonly REQUIRED_NOTICE_CRATES=(clap gemlet rusqlite serde tree-sitter)
 readonly PACKAGE_ENTRIES="LICENSE README.md THIRD-PARTY-LICENSES.txt bin/ bin/cidx "
+# The only caller variables the build keeps: what cargo, rustup and an SSH git fetch need. Any
+# other, such as RUSTFLAGS, CFLAGS, CC or MLX_LIB_DIR, could change what the binary contains.
+readonly BUILD_ENVIRONMENT=(HOME PATH TMPDIR USER LOGNAME CARGO_HOME RUSTUP_HOME SSH_AUTH_SOCK)
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 readonly repo
@@ -336,13 +339,16 @@ variant_requirements() {
     fi
 }
 
-# Ambient flags, a target override or a wrapper would change what the release binary contains.
+# An empty CARGO_ENCODED_RUSTFLAGS takes precedence over every rustflags setting in cargo config,
+# including target.<triple>.rustflags, which build.rustflags=[] would not override. Empty
+# wrapper variables disable a wrapper set in cargo config.
 build_variant() {
-    local variant=$1
+    local variant=$1 name kept=()
+    for name in "${BUILD_ENVIRONMENT[@]}"; do
+        [[ -z "${!name+set}" ]] || kept+=("$name=${!name}")
+    done
     log "building $(variant_target "$variant") with --features $(variant_features "$variant")"
-    env -u MLX_LIB_DIR -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS \
-        -u CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS -u CARGO_BUILD_TARGET -u CARGO_TARGET_DIR \
-        -u RUSTC_WRAPPER -u CARGO_BUILD_RUSTC_WRAPPER \
+    env -i ${kept[@]+"${kept[@]}"} CARGO_ENCODED_RUSTFLAGS= RUSTC_WRAPPER= RUSTC_WORKSPACE_WRAPPER= \
         CIDX_BUILD_COMMIT="$commit" SOURCE_DATE_EPOCH="$source_date_epoch" \
         cargo build --manifest-path "$repo/Cargo.toml" --release --locked \
         --target "$RUST_TARGET" --features "$(variant_features "$variant")" \
