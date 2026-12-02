@@ -41,8 +41,9 @@ Usage: scripts/release.sh [--dry-run] [--skip-build] [--allow-untagged] [--lates
 Builds the aarch64-apple-darwin-mlx and aarch64-apple-darwin-cpu packages for
 the version in Cargo.toml, uploads them to fugl-cdn/cidx/releases/<version>/,
 verifies the uploaded files through https://cdn.fugl.dev, then publishes
-cidx/install.sh and cidx/releases/latest.json. latest.json moves only forward,
-and only to a version without a prerelease part unless --latest is given.
+cidx/install.sh and cidx/releases/latest.json together. latest.json moves only
+forward, and only to a version without a prerelease part unless --latest is
+given; when it stays, install.sh stays too.
 
   --dry-run         Build, package and write the CDN tree under --out, and print
                     the uploads without making them.
@@ -53,7 +54,8 @@ and only to a version without a prerelease part unless --latest is given.
   --resume          Finish a release whose upload stopped part way, from the
                     CDN tree under --out that the failed run wrote: upload the
                     release files the CDN lacks, never replacing one it has,
-                    then verify and publish install.sh and latest.json.
+                    then verify, and publish install.sh and latest.json
+                    when latest.json moves.
   --out DIR         Local CDN tree. Defaults to target/release-dist.
 
 CIDX_RELEASE_SCRATCH names the directory that holds this run's scratch
@@ -678,10 +680,12 @@ release_uploads() {
         "$IMMUTABLE_CACHE" application/json
 }
 
+# The installer goes up only with latest.json, so the published one has been checked against the
+# version latest.json names.
 pointer_uploads() {
+    $update_latest || return 0
     printf '%s\t%s\t%s\t%s\n' "$KEY_PREFIX/install.sh" "$out_dir/$KEY_PREFIX/install.sh" \
         "$SHORT_CACHE" "text/plain; charset=utf-8"
-    $update_latest || return 0
     printf '%s\t%s\t%s\t%s\n' "$KEY_PREFIX/releases/latest.json" \
         "$out_dir/$KEY_PREFIX/releases/latest.json" "$SHORT_CACHE" application/json
 }

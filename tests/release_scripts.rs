@@ -110,6 +110,23 @@ fn release_moves_latest_only_forward_and_to_prereleases_on_request() {
     );
 }
 
+#[test]
+fn release_uploads_the_installer_only_with_latest_json() {
+    let output = release(
+        r#"out_dir=/out version=1.0.0
+           for update_latest in false true; do
+               echo "update_latest=$update_latest"
+               pointer_uploads | cut -f 1
+           done"#,
+        None,
+        &[],
+    );
+    assert_eq!(
+        stdout(&output),
+        "update_latest=false\nupdate_latest=true\ncidx/install.sh\ncidx/releases/latest.json\n"
+    );
+}
+
 /// A crate package for the notice fixtures: its files and the metadata cargo would report.
 struct Crate<'a> {
     name: &'a str,
