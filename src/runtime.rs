@@ -685,6 +685,8 @@ mod resolution {
     }
 
     /// Hashes a pinned candidate before opening it. A `CIDX_MLX_DIR` runtime opens as it is.
+    /// MLX opens `mlx.metallib` at its first GPU work, not here, so the time between the hash
+    /// and the kernels' use lasts until then.
     pub(super) fn load(
         candidate: &Candidate,
         pins: &[PinnedFile<'_>],
