@@ -1568,39 +1568,63 @@ mkdir -p "$(dirname "$FAKE_CDN/$key")"
 cp "$file" "$FAKE_CDN/$key"
 "#;
 
-/// A synthetic runtime package in the layout cidx runtime package writes.
-fn runtime_package(root: &Path) -> PathBuf {
-    let dir = root.join("out/runtimes/mlx/mlx-c-0.8.0-1");
-    fs::create_dir_all(&dir).unwrap();
-    let files: Vec<Value> = [
-        "libmlxc.dylib",
-        "libmlx.dylib",
-        "mlx.metallib",
-        "LICENSE-mlx",
-        "NOTICE.md",
-    ]
-    .into_iter()
-    .map(|name| {
-        let body = format!("synthetic {name}\n");
-        fs::write(dir.join(name), &body).unwrap();
-        json!({
-            "path": name,
-            "size": body.len(),
-            "sha256": format!("{:x}", Sha256::digest(body.as_bytes())),
+const RUNTIME_FILES: [&str; 3] = ["libmlxc.dylib", "libmlx.dylib", "mlx.metallib"];
+
+/// The files the stub cidx requires a runtime package to hold, besides its manifest.
+const STUB_PACKAGE_FILES: [&str; 5] = [
+    "libmlxc.dylib",
+    "libmlx.dylib",
+    "mlx.metallib",
+    "LICENSE-mlx",
+    "NOTICE.md",
+];
+
+/// Lists `names` in `dir`'s manifest with the size and SHA-256 cidx runtime package records.
+fn write_runtime_manifest(dir: &Path, names: &[&str]) {
+    let files: Vec<Value> = names
+        .iter()
+        .map(|name| {
+            let body = fs::read(dir.join(name)).unwrap();
+            json!({
+                "path": name,
+                "size": body.len(),
+                "sha256": format!("{:x}", Sha256::digest(&body)),
+            })
         })
-    })
-    .collect();
+        .collect();
     fs::write(
         dir.join("manifest.json"),
         serde_json::to_vec_pretty(&json!({ "files": files })).unwrap(),
     )
     .unwrap();
+}
+
+/// A synthetic runtime package in the layout cidx runtime package writes.
+fn runtime_package(root: &Path) -> PathBuf {
+    let dir = root.join("out/runtimes/mlx/mlx-c-0.8.0-1");
+    fs::create_dir_all(&dir).unwrap();
+    for name in STUB_PACKAGE_FILES {
+        fs::write(dir.join(name), format!("synthetic {name}\n")).unwrap();
+    }
+    write_runtime_manifest(&dir, &STUB_PACKAGE_FILES);
     dir
 }
 
-/// A stand-in for an mlx cidx that logs each runtime fetch and verify, with the configuration it
-/// received, to `log`.
-fn stub_cidx(dir: &Path, log: &Path) -> PathBuf {
+/// A stand-in for an mlx cidx whose pinned digests are those of `package`'s runtime files now.
+/// Like cidx, its runtime status selects the package in its data dir only when the files there
+/// match those digests, and lists the files a package must hold. It logs each runtime fetch and
+/// verify, with the configuration it received, to `log`.
+fn stub_cidx(dir: &Path, log: &Path, package: &Path) -> PathBuf {
+    let pins = dir.join("pins");
+    let digests: String = RUNTIME_FILES
+        .iter()
+        .map(|file| {
+            let digest = Sha256::digest(fs::read(package.join(file)).unwrap());
+            format!("{digest:x}  {file}\n")
+        })
+        .collect();
+    fs::write(&pins, digests).unwrap();
+    let package_files = serde_json::to_string(&STUB_PACKAGE_FILES).unwrap();
     let path = dir.join("cidx");
     write_executable(
         &path,
@@ -1608,12 +1632,20 @@ fn stub_cidx(dir: &Path, log: &Path) -> PathBuf {
             r#"#!/bin/bash
 case "$*" in
 --version) echo "cidx 0.1.0 (commit 000000000000, features mlx)" ;;
-"runtime status") echo '{{"runtime":{{"package":"mlx/mlx-c-0.8.0-1"}},"cached":[]}}' ;;
+"runtime status")
+    dir=$CIDX_DATA_DIR/runtimes/mlx/mlx-c-0.8.0-1
+    runtime='"error":"no MLX runtime"'
+    if [[ "$(cd "$dir" 2>/dev/null && shasum -a 256 {runtime_files})" == "$(cat {pins:?})" ]]; then
+        runtime="\"value\":\"$dir\",\"source\":\"cidx data dir\",\"verification\":\"sha256\""
+    fi
+    printf '{{"runtime":{{%s,"package":"mlx/mlx-c-0.8.0-1"}},"package_files":%s,"cached":[]}}\n' \
+        "$runtime" '{package_files}' ;;
 "runtime fetch "* | "runtime verify")
     echo "$* model_base=${{CIDX_MODEL_BASE_URL-unset}} mlx_dir=${{CIDX_MLX_DIR-unset}}" >>{log:?} ;;
 *) exit 2 ;;
 esac
-"#
+"#,
+            runtime_files = RUNTIME_FILES.join(" "),
         ),
     );
     path
@@ -1636,7 +1668,7 @@ fn publish_runtime_uploads_immutably_with_the_manifest_last_and_fetches_it_back(
     write_executable(&stubs.join("curl"), LOOPBACK_CURL);
     write_executable(&stubs.join("wrangler"), STUB_RUNTIME_WRANGLER);
     let log = root.join("cidx.log");
-    let cidx = stub_cidx(&stubs, &log);
+    let cidx = stub_cidx(&stubs, &log, &package);
     let runs = root.join("runs");
     fs::create_dir(&runs).unwrap();
     let publish = |args: &[&str], wrangler: &str, path: Option<String>| {
@@ -1731,6 +1763,29 @@ fn publish_runtime_uploads_immutably_with_the_manifest_last_and_fetches_it_back(
     fs::write(&license, "tampered\n").unwrap();
     assert_fails_with(&publish(&args, "4.118.0", None), "does not have the size");
     fs::write(&license, "synthetic LICENSE-mlx\n").unwrap();
+
+    let rebuilt = package.join("libmlx.dylib");
+    fs::write(&rebuilt, "another libmlx\n").unwrap();
+    write_runtime_manifest(&package, &STUB_PACKAGE_FILES);
+    assert_fails_with(
+        &publish(&args, "4.118.0", None),
+        "against its pinned digests",
+    );
+    fs::write(&rebuilt, "synthetic libmlx.dylib\n").unwrap();
+    fs::remove_file(&license).unwrap();
+    let extra = package.join("LICENSE-extra");
+    fs::write(&extra, "unexpected\n").unwrap();
+    let mut unlisted = STUB_PACKAGE_FILES.to_vec();
+    unlisted.retain(|name| *name != "LICENSE-mlx");
+    unlisted.push("LICENSE-extra");
+    write_runtime_manifest(&package, &unlisted);
+    assert_fails_with(
+        &publish(&args, "4.118.0", None),
+        "requires: unexpected LICENSE-extra missing LICENSE-mlx",
+    );
+    fs::remove_file(&extra).unwrap();
+    fs::write(&license, "synthetic LICENSE-mlx\n").unwrap();
+    write_runtime_manifest(&package, &STUB_PACKAGE_FILES);
     assert_eq!(puts(), "");
 
     let published = publish(&args, "4.118.0", None);

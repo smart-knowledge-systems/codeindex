@@ -675,6 +675,9 @@ enum RuntimeCommand {
 #[derive(Serialize)]
 struct RuntimeStatus {
     runtime: runtime::RuntimeReport,
+    /// Every file besides `manifest.json` that the package this build fetches must hold.
+    #[cfg(feature = "mlx")]
+    package_files: Vec<&'static str>,
     cached: Vec<models::ModelStatus>,
 }
 
@@ -1691,6 +1694,8 @@ fn run_runtime(command: RuntimeCommand) -> Result<(), Box<dyn Error>> {
         .into()),
         RuntimeCommand::Status => write_report(&RuntimeStatus {
             runtime: runtime::RuntimeReport::current(),
+            #[cfg(feature = "mlx")]
+            package_files: runtime::package_contents(),
             cached: cache()?.status()?,
         }),
         RuntimeCommand::Verify => verify_cache(&cache()?, "runtime", "cidx runtime fetch"),

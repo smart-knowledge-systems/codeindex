@@ -411,6 +411,17 @@ const NOTICES: [Notice; 19] = [
 #[cfg(feature = "mlx")]
 const NOTICE: &str = "NOTICE.md";
 
+/// Every file a package of the pinned runtime holds besides its manifest: the runtime, every
+/// license in [`NOTICES`] and the provenance notice.
+#[cfg(feature = "mlx")]
+pub(crate) fn package_contents() -> Vec<&'static str> {
+    gemlet::mlx_runtime::FILES
+        .into_iter()
+        .chain(NOTICES.iter().map(|notice| notice.packaged))
+        .chain([NOTICE])
+        .collect()
+}
+
 /// Packages the runtime in `from`, or Ollama's when absent, as `<out>/mlx/<version>/` with every
 /// license in [`NOTICES`], a generated provenance notice and `files`. It refuses a runtime that
 /// differs from [`PINNED`] without loading it, so a published package always holds the tested
@@ -1087,18 +1098,11 @@ mod tests {
             .iter()
             .map(|file| file["path"].as_str().unwrap())
             .collect();
-        let expected = gemlet::mlx_runtime::FILES
-            .into_iter()
-            .chain(NOTICES.iter().map(|notice| notice.packaged))
-            .chain([NOTICE]);
-        for file in expected {
-            assert_eq!(
-                listed.iter().filter(|listed| **listed == file).count(),
-                1,
-                "{file} in {listed:?}"
-            );
-        }
-        assert_eq!(listed.len(), 3 + NOTICES.len() + 1, "{listed:?}");
+        let mut expected = package_contents();
+        expected.sort_unstable();
+        let mut listed = listed;
+        listed.sort_unstable();
+        assert_eq!(listed, expected);
     }
 
     /// The search runs in a child process, because a process loads one runtime for life and

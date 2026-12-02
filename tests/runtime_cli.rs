@@ -461,6 +461,46 @@ mod resolution {
         assert_eq!(cached["cached"], Value::Array(Vec::new()));
     }
 
+    /// `scripts/publish-runtime.sh` refuses a package whose manifest differs from this list.
+    #[test]
+    fn status_lists_every_file_the_package_holds() {
+        let data = TempDir::new().unwrap();
+        let report = json(
+            &cidx(data.path())
+                .args(["runtime", "status"])
+                .output()
+                .unwrap(),
+        );
+        let mut listed: Vec<&str> = report["package_files"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{report}"))
+            .iter()
+            .map(|file| file.as_str().unwrap())
+            .collect();
+        listed.sort_unstable();
+        let packaging = Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/mlx-runtime");
+        let from_packaging: Vec<String> = fs::read_dir(packaging)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("LICENSE-"))
+            .collect();
+        let from_ollama = [
+            "LICENSE-mlx",
+            "LICENSE-mlx-c",
+            "LICENSE-metal-cpp.txt",
+            "LICENSE-fmt",
+            "LICENSE-json.txt",
+        ];
+        let mut expected: Vec<&str> =
+            ["libmlxc.dylib", "libmlx.dylib", "mlx.metallib", "NOTICE.md"]
+                .into_iter()
+                .chain(from_ollama)
+                .chain(from_packaging.iter().map(String::as_str))
+                .collect();
+        expected.sort_unstable();
+        assert_eq!(listed, expected);
+    }
+
     #[test]
     fn auto_falls_back_to_the_cpu_and_a_forced_device_fails_with_the_fetch_hint() {
         let data = TempDir::new().unwrap();

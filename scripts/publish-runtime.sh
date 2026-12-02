@@ -36,8 +36,12 @@ directory and verifies it.
   --resume     Finish an interrupted upload: upload only the objects the CDN
                lacks and require every object it serves to match byte for byte.
 
-It refuses unless every object is absent from the CDN, or with --resume
-matches, and unless the installed wrangler is the pinned version.
+Before any upload it installs a copy of PACKAGE_DIR in a scratch data
+directory and refuses unless BIN's runtime status selects that copy as
+verified against its pinned digests and its manifest lists exactly the
+package_files that status names. It also refuses unless every object is
+absent from the CDN, or with --resume matches, and unless the installed
+wrangler is the pinned version.
 CIDX_RELEASE_SCRATCH names the directory that holds this run's scratch
 directory. It defaults to target, and the scratch directory is removed on exit.
 EOF
@@ -77,10 +81,16 @@ parse_args() {
 }
 
 # cidx with none of the caller's configuration, so neither CIDX_MODEL_BASE_URL nor a runtime
-# override can change what it fetches or loads, and its data dir is this run's.
-scratch_cidx() {
+# override can change what it fetches or loads, and with the data dir DATA.
+cidx_with_data() {
+    local data=$1
+    shift
     env -i HOME="$scratch/home" PATH=/usr/bin:/bin TMPDIR="$scratch/tmp" \
-        CIDX_DATA_DIR="$scratch/data" GEMLET_MLX_DIR="$scratch/no-ollama" "$cidx" "$@"
+        CIDX_DATA_DIR="$data" GEMLET_MLX_DIR="$scratch/no-ollama" "$cidx" "$@"
+}
+
+scratch_cidx() {
+    cidx_with_data "$scratch/data" "$@"
 }
 
 check_wrangler() {
@@ -93,14 +103,36 @@ check_wrangler() {
     log "wrangler $actual"
 }
 
+# Names each file that only one of the sorted lists REQUIRED and LISTED holds.
+differences() {
+    LC_ALL=C comm -3 <(printf '%s\n' "$1") <(printf '%s\n' "$2") |
+        awk -F '\t' '{ print ($1 == "" ? "unexpected " $2 : "missing " $1) }' | paste -sd ' ' -
+}
+
+# The package must be the one this cidx loads: installed as a copy in a scratch data dir, it is
+# the runtime cidx selects, verified by SHA-256 against its pinned digests, and its manifest
+# lists exactly the files cidx requires a package to hold.
 check_cidx() {
-    local version_line status package
+    local version_line data="$scratch/check" installed status package required listed
     version_line=$("$cidx" --version) || die "$cidx --version failed"
     [[ "$version_line" == *"features mlx)" ]] || die "$cidx is not an mlx build: $version_line"
-    status=$(scratch_cidx runtime status) || die "$cidx runtime status failed"
+    installed="$data/runtimes/$name/$version"
+    mkdir -p "$(dirname "$installed")"
+    cp -R "$package_dir" "$installed"
+    status=$(cidx_with_data "$data" runtime status) || die "$cidx runtime status failed"
     package=$(jq -r '.runtime.package' <<<"$status") || die "$cidx runtime status printed no package"
     [[ "$package" == "$name/$version" ]] || die "$cidx loads $package, not $name/$version"
-    log "verifying with $version_line"
+    jq -e --arg dir "$installed" \
+        '.runtime.value == $dir and .runtime.source == "cidx data dir" and .runtime.verification == "sha256"' \
+        <<<"$status" >/dev/null ||
+        die "$cidx does not verify $package_dir against its pinned digests: $(jq -c .runtime <<<"$status")"
+    required=$(jq -r '.package_files[]?' <<<"$status" | LC_ALL=C sort)
+    [[ -n "$required" ]] || die "$cidx runtime status lists no package_files"
+    listed=$(jq -r '.files[].path' "$package_dir/manifest.json" | LC_ALL=C sort)
+    [[ "$listed" == "$required" ]] ||
+        die "$package_dir/manifest.json does not list exactly the files $cidx requires: $(differences "$required" "$listed")"
+    rm -rf "$data"
+    log "verified against the pins of $version_line"
 }
 
 # The directory must hold exactly the files its manifest lists, plus the manifest, each a regular
