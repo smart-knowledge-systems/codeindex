@@ -1,6 +1,8 @@
 //! Offline tests of scripts/release.sh and scripts/install.sh. The release functions run from a
 //! sourced copy of the script; the installer runs whole against a loopback server, with uname,
-//! sysctl and sw_vers stubbed. Both scripts support only macOS, and release.sh needs jq.
+//! sysctl and sw_vers stubbed. Both scripts support only macOS. They run under the system's
+//! /bin/bash 3.2 and /bin/sh, which release hosts and installing Macs use, and tests that need jq
+//! skip when it is missing.
 #![cfg(target_os = "macos")]
 
 mod common;
@@ -9,11 +11,15 @@ use common::HermeticEnv;
 
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -40,10 +46,42 @@ fn write_executable(path: &Path, text: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+const PROXY_VARIABLES: [&str; 6] = [
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+];
+
+/// A command for `shell` without configuration variables, and with curl reaching loopback servers
+/// directly rather than through a proxy from the caller's environment.
+fn script_command(shell: &str) -> Command {
+    let mut command = Command::new(shell);
+    command.hermetic().env("NO_PROXY", "*").env("no_proxy", "*");
+    for name in PROXY_VARIABLES {
+        command.env_remove(name);
+    }
+    command
+}
+
+/// Whether jq is missing, in which case the calling test skips.
+fn jq_missing() -> bool {
+    let missing = !Command::new("jq")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if missing {
+        eprintln!("skipping: release.sh needs jq, which is not installed");
+    }
+    missing
+}
+
 /// Runs `script` in bash after sourcing release.sh, with `stubs` first on PATH.
 fn release(script: &str, stubs: Option<&Path>, envs: &[(&str, &Path)]) -> Output {
-    let mut command = Command::new("bash");
-    command.hermetic().current_dir(REPOSITORY);
+    let mut command = script_command("/bin/bash");
+    command.current_dir(REPOSITORY);
     if let Some(stubs) = stubs {
         let path = std::env::var("PATH").unwrap();
         command.env("PATH", format!("{}:{path}", stubs.display()));
@@ -246,6 +284,9 @@ impl NoticeFixture {
 
 #[test]
 fn release_notices_use_shipped_files_then_standard_texts_and_gate_foreign_code() {
+    if jq_missing() {
+        return;
+    }
     let fixture = NoticeFixture::new(&[
         Crate {
             name: "shipped",
@@ -379,6 +420,9 @@ fn release_notices_use_shipped_files_then_standard_texts_and_gate_foreign_code()
 
 #[test]
 fn release_notices_refuse_an_unknown_license_and_a_graph_missing_core_crates() {
+    if jq_missing() {
+        return;
+    }
     let fixture = NoticeFixture::new(&[Crate {
         name: "copyleft",
         source: None,
@@ -525,8 +569,7 @@ fn release_refuses_wrangler_configs_and_variables() {
     let nested = scratch.path().join("a/b");
     fs::create_dir_all(&nested).unwrap();
     let check = |envs: &[(&str, &str)]| {
-        let mut command = Command::new("bash");
-        command.hermetic();
+        let mut command = script_command("/bin/bash");
         for (name, _) in std::env::vars_os() {
             let bytes = name.as_encoded_bytes();
             if bytes.starts_with(b"CLOUDFLARE_") || bytes.starts_with(b"WRANGLER_") {
@@ -655,52 +698,36 @@ done | upload_release_objects"#
     );
 }
 
-/// Serves `routes` over loopback HTTP until dropped.
+/// A canned response: request path without its query, status and body.
+type Route = (String, u16, Vec<u8>);
+
+/// Serves `routes` over loopback HTTP until dropped, and 404 for any other path.
 struct Server {
     addr: SocketAddr,
+    stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl Server {
-    fn start(routes: Vec<(String, Vec<u8>)>) -> Self {
+    fn start(routes: Vec<Route>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stop);
         let worker = thread::spawn(move || {
             for stream in listener.incoming() {
-                let mut stream = stream.unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                let mut request = BufReader::new(&mut stream);
-                let mut line = String::new();
-                if request.read_line(&mut line).unwrap() == 0 {
+                if stopping.load(Ordering::SeqCst) {
                     return;
                 }
-                let target = line.split_whitespace().nth(1).unwrap_or("").to_owned();
-                loop {
-                    line.clear();
-                    if request.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
-                        break;
-                    }
-                }
-                match routes.iter().find(|(path, _)| *path == target) {
-                    Some((_, body)) => {
-                        write!(
-                            stream,
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        )
-                        .unwrap();
-                        stream.write_all(body).unwrap();
-                    }
-                    None => stream
-                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                        .unwrap(),
+                // A client that hangs up mid-request fails only its own request.
+                if let Ok(stream) = stream {
+                    let _ = respond(&stream, &routes);
                 }
             }
         });
         Self {
             addr,
+            stop,
             worker: Some(worker),
         }
     }
@@ -710,10 +737,45 @@ impl Server {
     }
 }
 
+fn respond(stream: &TcpStream, routes: &[Route]) -> io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut request = BufReader::new(stream);
+    let mut request_line = String::new();
+    request.read_line(&mut request_line)?;
+    let mut header = String::new();
+    while request.read_line(&mut header)? > 0 && header != "\r\n" {
+        header.clear();
+    }
+    let mut words = request_line.split_whitespace();
+    let method = words.next().unwrap_or("");
+    let path = words.next().unwrap_or("").split('?').next().unwrap_or("");
+    let (status, body) = routes
+        .iter()
+        .find(|(route, _, _)| route == path)
+        .map_or((404, &[][..]), |(_, status, body)| {
+            (*status, body.as_slice())
+        });
+    let mut response = stream;
+    write!(
+        response,
+        "HTTP/1.1 {status} Canned\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
+    if method != "HEAD" {
+        response.write_all(body)?;
+    }
+    Ok(())
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect(self.addr);
-        self.worker.take().unwrap().join().unwrap();
+        let finished = self.worker.take().map(JoinHandle::join);
+        // Panicking here while a failed test unwinds would abort the whole test binary.
+        if matches!(finished, Some(Err(_))) && !thread::panicking() {
+            panic!("the loopback server's worker panicked");
+        }
     }
 }
 
@@ -768,13 +830,15 @@ impl Install {
         let server = Server::start(vec![
             (
                 "/cidx/releases/latest.json".into(),
+                200,
                 serde_json::to_vec(&json!({"version": VERSION, "manifest": "ignored"})).unwrap(),
             ),
             (
                 format!("{release}/manifest.json"),
+                200,
                 serde_json::to_vec(&manifest).unwrap(),
             ),
-            (format!("{release}/{file}"), bytes),
+            (format!("{release}/{file}"), 200, bytes),
         ]);
 
         let stubs = scratch.path().join("stubs");
@@ -809,8 +873,7 @@ impl Install {
 
     fn run_script(&self, script: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
         let path = std::env::var("PATH").unwrap();
-        Command::new("sh")
-            .hermetic()
+        script_command("/bin/sh")
             .arg(script)
             .arg("--prefix")
             .arg(self.prefix())
