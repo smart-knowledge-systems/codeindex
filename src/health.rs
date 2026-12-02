@@ -887,7 +887,13 @@ pub(crate) struct DoctorReport {
 
 /// Checks the environment that indexing, updates and search need. `model` describes the model
 /// the caller found or why it found none.
-pub(crate) fn doctor(location: &Location, model: Result<String, String>) -> DoctorReport {
+/// `runtime` is the MLX runtime check and whether the configured models require it, or `None`
+/// when they never use MLX.
+pub(crate) fn doctor(
+    location: &Location,
+    model: Result<String, String>,
+    runtime: Option<(bool, Result<String, String>)>,
+) -> DoctorReport {
     let check = |check, required, outcome: Result<String, String>| {
         let passed = outcome.is_ok();
         DoctorCheck {
@@ -938,15 +944,19 @@ pub(crate) fn doctor(location: &Location, model: Result<String, String>) -> Doct
         _ => Err("not checked without a readable index".to_owned()),
     };
     let hook = crate::hooks::diagnose(&location.root);
-    let checks = vec![
-        check("git", true, git),
-        check("embedding", true, embedding),
-        check("model", true, model),
-        check("database", true, database),
-        check("schema", true, schema),
-        check("snapshot", true, snapshot),
-        check("hook", false, hook),
-    ];
+    let checks = [
+        Some(check("git", true, git)),
+        Some(check("embedding", true, embedding)),
+        Some(check("model", true, model)),
+        runtime.map(|(required, outcome)| check("mlx_runtime", required, outcome)),
+        Some(check("database", true, database)),
+        Some(check("schema", true, schema)),
+        Some(check("snapshot", true, snapshot)),
+        Some(check("hook", false, hook)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
     DoctorReport {
         passed: checks.iter().all(|check| check.passed || !check.required),
         checks,

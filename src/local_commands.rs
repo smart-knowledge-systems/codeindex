@@ -136,6 +136,7 @@ struct ConfigReport {
     query_model: ConfiguredModel,
     embed_threads: EmbedThreads,
     qqi_device: LightDevice,
+    mlx_runtime: crate::runtime::RuntimeReport,
     model_base_url: Setting<String>,
     schema_version: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -232,6 +233,7 @@ impl Config {
             query_model: ConfiguredModel::new(models.query_model, self.local.model_dir.as_deref()),
             embed_threads: EmbedThreads::configured(),
             qqi_device: LightDevice::configured(),
+            mlx_runtime: crate::runtime::RuntimeReport::current(),
             model_base_url,
             schema_version,
             schema_error,
@@ -446,6 +448,8 @@ enum IndexStep {
 
 #[cfg(feature = "inference")]
 struct SetupPlan {
+    /// Whether setup fetches the MLX runtime before loading any model.
+    fetch_runtime: bool,
     /// Configured models that setup fetches before indexing.
     fetch: Vec<ModelRef>,
     /// The chunk budget the snapshot recorded.
@@ -591,8 +595,10 @@ impl Setup {
             .filter(|(missing, _)| *missing)
             .map(|(_, model)| model.clone())
             .collect();
-        // Only an existing snapshot needs the model's identity before any write.
-        let model = match (&snapshot, fetch_index) {
+        let fetch_runtime = self.needs_runtime(&models)?;
+        // Only an existing snapshot needs the model's identity before any write, and a model
+        // loaded before the runtime arrives could pick the wrong device.
+        let model = match (&snapshot, fetch_index || fetch_runtime) {
             (Some(_), false) => Some(self.load_model()?),
             _ => None,
         };
@@ -622,6 +628,7 @@ impl Setup {
             _ => requested.map_or(PlannedBudget::AfterFetch, PlannedBudget::Tokens),
         };
         Ok(SetupPlan {
+            fetch_runtime,
             fetch,
             stored_tokens,
             budget,
@@ -629,6 +636,20 @@ impl Setup {
             step,
             model,
         })
+    }
+
+    /// Setup fetches the MLX runtime when an `mlx` build would use MLX for these models and no
+    /// runtime loads, so indexing never runs on the CPU only for want of a download.
+    #[cfg(feature = "mlx")]
+    fn needs_runtime(&self, models: &crate::model_settings::ModelSettings) -> io::Result<bool> {
+        let device = qqi_device()?.value;
+        let uses = crate::runtime::mlx_use(models, self.local.model_dir.as_deref(), device);
+        Ok(uses != crate::runtime::MlxUse::Unused && crate::runtime::resolve().is_err())
+    }
+
+    #[cfg(all(feature = "inference", not(feature = "mlx")))]
+    fn needs_runtime(&self, _models: &crate::model_settings::ModelSettings) -> io::Result<bool> {
+        Ok(false)
     }
 
     #[cfg(feature = "inference")]
@@ -653,6 +674,14 @@ impl Setup {
             storage::Target::Sqlite(db) => format!("SQLite at {}", db.display()),
         };
         let mut text = format!("Set up {}\n", location.root.path().display());
+        if plan.fetch_runtime {
+            let _ = writeln!(
+                text,
+                "  runtime fetch {}/{}",
+                crate::runtime::NAME,
+                crate::runtime::VERSION
+            );
+        }
         for model in &plan.fetch {
             let _ = writeln!(text, "  model fetch {model}");
         }
@@ -689,8 +718,22 @@ impl Setup {
 
     #[cfg(feature = "inference")]
     fn apply(&self, location: &location::Location, plan: SetupPlan) -> Result<(), Box<dyn Error>> {
+        if plan.fetch_runtime {
+            models::Cache::runtimes_from_env()?.fetch(
+                crate::runtime::NAME,
+                crate::runtime::VERSION,
+                &crate::runtime::base_url(None)?,
+                None,
+            )?;
+            write_text("Fetched the MLX runtime.\n")?;
+        }
         for model in &plan.fetch {
-            models::Cache::from_env()?.fetch(&model.name, &model.version, None, None)?;
+            models::Cache::from_env()?.fetch(
+                &model.name,
+                &model.version,
+                &models::model_base_url(None)?,
+                None,
+            )?;
             if model.is_default() {
                 write_text("Fetched the default model.\n")?;
             } else {

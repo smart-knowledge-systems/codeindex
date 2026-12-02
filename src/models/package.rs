@@ -66,6 +66,20 @@ pub(crate) struct PackageFile {
     source: PathBuf,
 }
 
+#[cfg(feature = "mlx")]
+impl PackageFile {
+    pub(crate) fn new(path: &str, source: PathBuf) -> Self {
+        Self {
+            path: path.to_owned(),
+            source,
+        }
+    }
+
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+}
+
 impl FromStr for PackageFile {
     type Err = String;
 

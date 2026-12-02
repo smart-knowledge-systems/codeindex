@@ -285,6 +285,16 @@ fn load_full(
         ..FullOptions::default()
     };
     let device = device_identity(options.backend)?;
+    #[cfg(feature = "mlx")]
+    if matches!(options.backend, FullBackend::Mlx) {
+        // The Candle path records another device identity, so falling back to it would write
+        // or search an index that MLX vectors do not match.
+        crate::runtime::resolve().map_err(|error| {
+            io::Error::other(format!(
+                "the full model runs on MLX in this build, but {error}"
+            ))
+        })?;
+    }
     let model = FullEmbedder::load(options)?;
     let metadata = model
         .identity()
@@ -300,21 +310,37 @@ fn load_full(
 }
 
 /// Whether this build and machine can run the light model on MLX.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(feature = "mlx"),
+    allow(dead_code, reason = "a build without mlx only reports NotBuilt")
+)]
 enum MlxSupport {
+    #[cfg_attr(
+        feature = "mlx",
+        allow(dead_code, reason = "only a build without mlx reports it")
+    )]
     NotBuilt,
+    /// No MLX runtime loads, for the reason given.
+    NoRuntime(String),
     NoGpu,
     Ready,
 }
 
+#[cfg(feature = "mlx")]
 fn mlx_support() -> MlxSupport {
-    if !cfg!(feature = "mlx") {
-        MlxSupport::NotBuilt
-    } else if gemlet::QqiDevice::preferred() == gemlet::QqiDevice::Mlx {
-        MlxSupport::Ready
-    } else {
-        MlxSupport::NoGpu
+    // gemlet's probe would search for a runtime itself, so it runs only once cidx's own
+    // resolution has loaded one.
+    match crate::runtime::resolve() {
+        Err(error) => MlxSupport::NoRuntime(error.to_string()),
+        Ok(_) if gemlet::QqiDevice::preferred() == gemlet::QqiDevice::Mlx => MlxSupport::Ready,
+        Ok(_) => MlxSupport::NoGpu,
     }
+}
+
+#[cfg(not(feature = "mlx"))]
+fn mlx_support() -> MlxSupport {
+    MlxSupport::NotBuilt
 }
 
 /// The device a light model loads on for `requested` and `workload`, or why it cannot load there.
@@ -337,13 +363,16 @@ fn place_light(
         (QqiDevice::Cpu, _) | (QqiDevice::Auto, Workload::OneShot) => Ok(gemlet::QqiDevice::Cpu),
         (QqiDevice::Auto, Workload::Sustained) => Ok(match mlx() {
             MlxSupport::Ready => gemlet::QqiDevice::Mlx,
-            MlxSupport::NotBuilt | MlxSupport::NoGpu => gemlet::QqiDevice::Cpu,
+            MlxSupport::NotBuilt | MlxSupport::NoRuntime(_) | MlxSupport::NoGpu => {
+                gemlet::QqiDevice::Cpu
+            }
         }),
         (QqiDevice::Mlx, _) => match mlx() {
             MlxSupport::Ready => Ok(gemlet::QqiDevice::Mlx),
             MlxSupport::NotBuilt => Err(format!(
                 "{QQI_DEVICE_ENV}=mlx needs a cidx built with --features mlx"
             )),
+            MlxSupport::NoRuntime(reason) => Err(format!("{QQI_DEVICE_ENV}=mlx, but {reason}")),
             MlxSupport::NoGpu => Err(format!(
                 "{QQI_DEVICE_ENV}=mlx, but MLX cannot reach a Metal GPU on this machine"
             )),
@@ -403,6 +432,13 @@ fn load_qqi(
 ) -> Result<(Engine, IndexIdentity), Box<dyn Error>> {
     let requested = qqi_device()?.value;
     let chosen = light_device(requested, workload).map_err(io::Error::other)?;
+    #[cfg(feature = "mlx")]
+    if (requested, workload, chosen)
+        == (QqiDevice::Auto, Workload::Sustained, gemlet::QqiDevice::Cpu)
+        && let Err(error) = crate::runtime::resolve()
+    {
+        eprintln!("cidx: the light model runs on the CPU engine because there is {error}");
+    }
     let (qqi, device, mlx_error) =
         load_with_fallback(chosen, mlx_fallback(requested, chosen), |device| {
             gemlet::Qqi::load(Some(path), device, true)
@@ -502,11 +538,20 @@ mod tests {
             assert_eq!(place_light(QqiDevice::Cpu, workload, unasked), Ok(Cpu));
         }
         assert_eq!(place_light(Auto, OneShot, unasked), Ok(Cpu));
-        for (support, sustained) in [(Ready, Mlx), (NoGpu, Cpu), (NotBuilt, Cpu)] {
+        let absent = || {
+            NoRuntime(
+                "no usable MLX runtime: none found. Run cidx runtime fetch to install one".into(),
+            )
+        };
+        for (support, sustained) in [(Ready, Mlx), (NoGpu, Cpu), (NotBuilt, Cpu), (absent(), Cpu)] {
             assert_eq!(place_light(Auto, Sustained, || support), Ok(sustained));
         }
         for workload in [OneShot, Sustained] {
             let forced = |support| place_light(QqiDevice::Mlx, workload, move || support);
+            assert_eq!(
+                forced(absent()).unwrap_err(),
+                "CIDX_QQI_DEVICE=mlx, but no usable MLX runtime: none found. Run cidx runtime fetch to install one"
+            );
             assert_eq!(forced(Ready), Ok(Mlx));
             assert_eq!(
                 forced(NotBuilt).unwrap_err(),
