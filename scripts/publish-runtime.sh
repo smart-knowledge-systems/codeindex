@@ -173,9 +173,10 @@ runtime_uploads() {
 }
 
 check_absent() {
-    local key
+    local key status
     while IFS=$'\t' read -r key _; do
-        [[ "$(published_status "$key")" == 404 ]] ||
+        status=$(published_status "$key") || exit
+        [[ "$status" == 404 ]] ||
             die "$PUBLIC_URL/$key already exists; finish that upload with --resume or publish a new version"
     done
 }

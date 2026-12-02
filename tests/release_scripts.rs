@@ -1094,6 +1094,38 @@ fn release_against_cdn(routes: Vec<Route>, script: &str) -> Output {
     )
 }
 
+/// Runs `script` after sourcing publish-runtime.sh, with real curl sending its CDN requests to a
+/// loopback server for `routes`.
+fn publish_runtime_against_cdn(routes: Vec<Route>, script: &str) -> Output {
+    let server = Server::start(routes);
+    let stubs = TempDir::new().unwrap();
+    write_executable(&stubs.path().join("curl"), LOOPBACK_CURL);
+    let path = std::env::var("PATH").unwrap();
+    script_command("/bin/bash")
+        .current_dir(REPOSITORY)
+        .env("PATH", format!("{}:{path}", stubs.path().display()))
+        .env("CDN_ORIGIN", server.addr.to_string())
+        .arg("-c")
+        .arg(format!("source scripts/publish-runtime.sh\n{script}"))
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn publish_runtime_reports_a_failed_cdn_probe_as_the_failure() {
+    let key = "runtimes/mlx/mlx-c-0.8.0-1/libmlxc.dylib";
+    let output = publish_runtime_against_cdn(
+        vec![(format!("/{key}"), 500, Vec::new())],
+        &format!("printf '%s\\tfile\\tcache\\ttype\\n' {key} | check_absent"),
+    );
+    assert_fails_with(&output, "unexpected HTTP 500");
+    assert!(
+        !stderr(&output).contains("already exists"),
+        "{}",
+        stderr(&output)
+    );
+}
+
 fn assert_fails_with(output: &Output, error: &str) {
     assert!(!output.status.success(), "passed: {}", stderr(output));
     assert!(stderr(output).contains(error), "{}", stderr(output));
