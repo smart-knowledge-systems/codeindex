@@ -25,16 +25,19 @@ dry_run=false
 skip_build=false
 allow_untagged=false
 force_latest=false
+resume=false
 update_latest=false
 out_dir="$repo/target/release-dist"
 scratch_root="${CIDX_RELEASE_SCRATCH:-$repo/target}"
 scratch=""
+release_dir=""
 foreign_code_list="$repo/scripts/licenses/foreign-code.tsv"
 foreign_notices_dir="$repo/scripts/licenses/notices"
 
 usage() {
     cat <<'EOF'
 Usage: scripts/release.sh [--dry-run] [--skip-build] [--allow-untagged] [--latest] [--out DIR]
+       scripts/release.sh --resume [--latest] [--out DIR]
 
 Builds the aarch64-apple-darwin-mlx and aarch64-apple-darwin-cpu packages for
 the version in Cargo.toml, uploads them to fugl-cdn/cidx/releases/<version>/,
@@ -48,6 +51,10 @@ and only to a version without a prerelease part unless --latest is given.
   --allow-untagged  With --dry-run only: skip the v<version> tag and rust/main
                     checks so an unreleased commit can be packaged.
   --latest          Point latest.json at this prerelease version.
+  --resume          Finish a release whose upload stopped part way, from the
+                    CDN tree under --out that the failed run wrote: upload the
+                    release files the CDN lacks, never replacing one it has,
+                    then verify and publish install.sh and latest.json.
   --out DIR         Local CDN tree. Defaults to target/release-dist.
 
 CIDX_RELEASE_SCRATCH names the directory that holds this run's scratch
@@ -72,6 +79,7 @@ parse_args() {
         --skip-build) skip_build=true ;;
         --allow-untagged) allow_untagged=true ;;
         --latest) force_latest=true ;;
+        --resume) resume=true ;;
         --out)
             (($# >= 2)) || die "--out needs a directory"
             out_dir=$2
@@ -90,6 +98,9 @@ parse_args() {
     done
     if $allow_untagged && ! $dry_run; then
         die "--allow-untagged is only valid with --dry-run"
+    fi
+    if $resume && ($dry_run || $skip_build); then
+        die "--resume publishes the existing CDN tree and takes neither --dry-run nor --skip-build"
     fi
     out_dir=$(absolute_dir "$out_dir")
     scratch_root=$(absolute_dir "$scratch_root")
@@ -149,17 +160,40 @@ check_release_commit() {
         die "HEAD is not reachable from origin/$RELEASE_REF"
 }
 
-check_unpublished() {
-    local url="$PUBLIC_URL/$KEY_PREFIX/releases/$version/manifest.json"
-    local status
-    # The query string keeps a cached 404 off the manifest's own cache key.
-    status=$(curl --silent --output /dev/null --write-out '%{http_code}' "$url?unpublished-check=$$-$(date +%s)") ||
-        die "could not reach $PUBLIC_URL to check whether $version is published"
+# Prints 200 when the CDN serves key $1 and 404 when it does not. The query string keeps a cached
+# 404 off the object's own cache key.
+published_status() {
+    local url="$PUBLIC_URL/$1" status
+    status=$(curl --silent --head --proto '=https' --output /dev/null --write-out '%{http_code}' \
+        "$url?probe=$$-$(date +%s)-$RANDOM") || die "could not reach $url"
     case "$status" in
-    404) ;;
-    200) die "version $version is already published at $url; bump the version" ;;
+    200 | 404) printf '%s\n' "$status" ;;
     *) die "unexpected HTTP $status from $url; refusing to continue" ;;
     esac
+}
+
+check_unpublished() {
+    local uploads key file cache type status
+    uploads=$(release_uploads) || exit
+    while IFS=$'\t' read -r key file cache type; do
+        status=$(published_status "$key") || exit
+        [[ "$status" == 404 ]] ||
+            die "$PUBLIC_URL/$key already exists; finish that release with --resume or bump the version"
+    done <<<"$uploads"
+}
+
+# The CDN tree a failed run left must describe this commit and hold the files it lists.
+check_resumable() {
+    local manifest="$release_dir/manifest.json" variant tarball expected
+    [[ -f "$manifest" ]] || die "no $manifest to resume; rerun the release that wrote it with the same --out"
+    [[ "$(jq -r '.version' "$manifest")" == "$version" && "$(jq -r '.git_sha' "$manifest")" == "$commit" ]] ||
+        die "$manifest describes another version or commit"
+    for variant in "${VARIANTS[@]}"; do
+        tarball="$release_dir/$(tarball_name "$variant")"
+        [[ -f "$tarball" ]] || die "missing $tarball"
+        expected=$(jq -r --arg target "$(variant_target "$variant")" '.targets[$target].sha256' "$manifest")
+        [[ "$(sha256_of "$tarball")" == "$expected" ]] || die "$tarball does not match $manifest"
+    done
 }
 
 # Prints -1, 0 or 1 as semantic-version precedence orders version $1 against version $2.
@@ -591,6 +625,7 @@ write_latest() {
 # Each line: key, local file, cache control, content type. Order is upload order.
 release_uploads() {
     local variant release_key="$KEY_PREFIX/releases/$version"
+    [[ -n "$release_dir" ]] || die "release_dir is unset"
     for variant in "${VARIANTS[@]}"; do
         printf '%s\t%s\t%s\t%s\n' "$release_key/$(tarball_name "$variant")" \
             "$release_dir/$(tarball_name "$variant")" "$IMMUTABLE_CACHE" application/gzip
@@ -638,6 +673,24 @@ check_wrangler_context() {
     done < <(compgen -e | grep -E '^(CLOUDFLARE|WRANGLER)_' || true)
 }
 
+# Release objects are immutable once uploaded: an object the CDN already serves is never put again,
+# and on --resume it must match the local file byte for byte.
+upload_release_objects() {
+    local key file cache type status published
+    while IFS=$'\t' read -r key file cache type; do
+        status=$(published_status "$key") || exit
+        if [[ "$status" == 404 ]]; then
+            printf '%s\t%s\t%s\t%s\n' "$key" "$file" "$cache" "$type" | upload_all
+            continue
+        fi
+        $resume || die "$PUBLIC_URL/$key appeared during this run; refusing to replace it"
+        published="$scratch/published-$(basename "$key")"
+        download "$PUBLIC_URL/$key" "$published"
+        cmp -s "$published" "$file" || die "$PUBLIC_URL/$key differs from $file; this version cannot be finished"
+        log "keeping $key, which is already uploaded and matches"
+    done
+}
+
 upload_all() {
     local key file cache type
     while IFS=$'\t' read -r key file cache type; do
@@ -683,8 +736,7 @@ check_installer() {
 }
 
 prepare_dirs() {
-    release_dir="$out_dir/$KEY_PREFIX/releases/$version"
-    rm -rf "$release_dir"
+    $resume || rm -rf "$release_dir"
     mkdir -p "$release_dir" "$scratch_root"
     scratch=$(mktemp -d "$scratch_root/cidx-release.XXXXXX")
     trap 'rm -rf "$scratch"' EXIT
@@ -709,20 +761,27 @@ main() {
     else
         check_release_commit
     fi
-    check_unpublished
+    release_dir="$out_dir/$KEY_PREFIX/releases/$version"
+    if $resume; then
+        check_resumable
+    else
+        check_unpublished
+    fi
     local current_latest
     current_latest=$(published_latest_version)
     decide_latest "$current_latest"
     prepare_dirs
 
     local variant
-    for variant in "${VARIANTS[@]}"; do
-        $skip_build || build_variant "$variant"
-        check_binary "$variant"
-        package_variant "$variant"
-        check_unpacked_tarball "$variant" "$release_dir/$(tarball_name "$variant")"
-    done
-    write_release_manifest
+    if ! $resume; then
+        for variant in "${VARIANTS[@]}"; do
+            $skip_build || build_variant "$variant"
+            check_binary "$variant"
+            package_variant "$variant"
+            check_unpacked_tarball "$variant" "$release_dir/$(tarball_name "$variant")"
+        done
+        write_release_manifest
+    fi
     write_latest
 
     if $dry_run; then
@@ -730,7 +789,7 @@ main() {
         { release_uploads; pointer_uploads; } | print_uploads
         return
     fi
-    release_uploads | upload_all
+    release_uploads | upload_release_objects
     verify_published
     check_installer
     pointer_uploads | upload_all
