@@ -17,7 +17,7 @@ use crate::model_settings::{
     ConfiguredModel, ModelFlags, ModelSettings, Origin, QQI_DEVICE_ENV, QqiDevice, THREADS_ENV,
     Workload, WriteLoad, embed_threads, qqi_device,
 };
-use crate::{StoreArgs, location, models, storage, walker, write_report};
+use crate::{StoreArgs, location, models, storage, write_report};
 #[cfg(feature = "inference")]
 use crate::{index_input, model::Embedder, model_settings::ModelRef, write_text};
 use gemlet::FullTokenizer;
@@ -45,7 +45,7 @@ impl LocalArgs {
 
     #[cfg(feature = "inference")]
     fn launch_args(&self) -> io::Result<Vec<String>> {
-        let root = walker::ScanRoot::open(&self.path)?;
+        let root = location::select_root(&self.path, self.store.db.is_some())?;
         let mut args = vec![
             "mcp".to_owned(),
             "--path".to_owned(),
@@ -123,6 +123,7 @@ impl<T> Setting<T> {
 
 #[derive(Serialize)]
 struct ConfigReport {
+    checkout_root: String,
     database_backend: Setting<&'static str>,
     database_path: Option<Setting<String>>,
     database_url_present: Setting<bool>,
@@ -146,12 +147,18 @@ struct ConfigReport {
 impl Config {
     pub(crate) fn run(self) -> Result<(), Box<dyn Error>> {
         let models = self.local.models()?;
-        let root = walker::ScanRoot::open(&self.local.path)?;
+        let root = location::select_root(&self.local.path, self.local.store.db.is_some())?;
         let key = root
             .path()
             .to_str()
             .ok_or_else(|| io::Error::other("the repository root must be valid UTF-8"))?;
-        let default_sqlite_path = root.path().join(location::DEFAULT_SQLITE_NAME);
+        let default_sqlite_path = match location::default_sqlite_path(&root) {
+            Ok(path) => path,
+            Err(_) if self.local.store.postgres || self.local.store.db.is_some() => {
+                root.path().join(location::DEFAULT_SQLITE_NAME)
+            }
+            Err(error) => return Err(error),
+        };
 
         // The connection can contain credentials in URI or keyword syntax, so report presence only.
         let connection = env::var_os("CIDX_DATABASE_URL");
@@ -219,6 +226,7 @@ impl Config {
             Err(error) => (None, Some(error)),
         };
         let report = ConfigReport {
+            checkout_root: key.to_owned(),
             database_backend,
             database_path,
             database_url_present,
@@ -375,7 +383,7 @@ impl ConfigReport {
             .expect("ConfigReport serializes as an object")
         {
             let Some(source) = field.get("source").and_then(serde_json::Value::as_str) else {
-                writeln!(output, "{name} = {field}")?;
+                writeln!(output, "{name} = {}", text_value(field))?;
                 continue;
             };
             writeln!(
@@ -840,6 +848,7 @@ impl Setup {
         identity: &storage::IndexIdentity,
     ) -> Result<(), Box<dyn Error>> {
         location.root.ensure_current()?;
+        location.claim_primary()?;
         crate::initialize(location.target())?;
         write_text(&write_index(
             location, step, generation, max_tokens, model, identity,

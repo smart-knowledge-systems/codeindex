@@ -32,6 +32,10 @@ pub(crate) fn git_dir(root: &ScanRoot) -> Result<PathBuf, Box<dyn Error>> {
     rev_parse_path(root, &["--git-dir"])
 }
 
+pub(crate) fn git_common_dir(root: &ScanRoot) -> Result<PathBuf, Box<dyn Error>> {
+    rev_parse_path(root, &["--git-common-dir"])
+}
+
 fn rev_parse_path(root: &ScanRoot, query: &[&str]) -> Result<PathBuf, Box<dyn Error>> {
     let mut args = vec!["rev-parse", "--path-format=absolute"];
     args.extend_from_slice(query);
@@ -49,7 +53,7 @@ fn rev_parse_path(root: &ScanRoot, query: &[&str]) -> Result<PathBuf, Box<dyn Er
 /// log.
 pub(crate) fn locate(root: &ScanRoot) -> Result<HookPaths, Box<dyn Error>> {
     Ok(HookPaths {
-        hook: rev_parse_path(root, &["--git-common-dir"])?.join("hooks/post-commit"),
+        hook: git_common_dir(root)?.join("hooks/post-commit"),
         log: git_path(root, LOG_NAME)?,
     })
 }

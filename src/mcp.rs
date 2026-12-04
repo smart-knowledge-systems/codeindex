@@ -828,7 +828,7 @@ fn run(
         })(),
         Work::ListRepositories => (|| {
             scope.ensure_current()?;
-            let repositories: Vec<_> = storage::registry::repositories(location.target())?
+            let repositories: Vec<_> = storage::registry::checkout_repositories(location, false)?
                 .into_iter()
                 .map(|repo| {
                     let coverage = match (repo.indexed, repo.indexed_files, repo.eligible_files) {
@@ -839,7 +839,7 @@ fn run(
                     };
                     serde_json::json!({
                         "name": repo.repository.name,
-                        "in_project": repo.repository.root == location.key,
+                        "in_project": repo.snapshot_root == location.key,
                         "coverage": coverage,
                     })
                 })

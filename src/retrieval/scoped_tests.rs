@@ -32,15 +32,23 @@ pub(super) fn model_identity() -> IndexIdentity {
     }
 }
 
-fn git_root(base: &Path, name: &str) -> PathBuf {
-    let path = base.join(name);
-    std::fs::create_dir(&path).unwrap();
-    let status = Command::new("git")
-        .current_dir(&path)
+fn git_command(path: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
+        .current_dir(path)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_COMMON_DIR")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    command
+}
+
+fn git_root(base: &Path, name: &str) -> PathBuf {
+    let path = base.join(name);
+    std::fs::create_dir(&path).unwrap();
+    let status = git_command(&path)
         .args(["init", "--quiet", "--template="])
         .status()
         .unwrap();
@@ -48,7 +56,7 @@ fn git_root(base: &Path, name: &str) -> PathBuf {
     path.canonicalize().unwrap()
 }
 
-fn seed(target: Target<'_>, root: &Path, rows: &[(&str, &str, [f32; 2])]) {
+fn write_fixture(target: Target<'_>, root: &Path, rows: &[(&str, &str, [f32; 2])]) {
     let chunks = rows
         .iter()
         .map(|(path, text, vector)| {
@@ -69,12 +77,17 @@ fn seed(target: Target<'_>, root: &Path, rows: &[(&str, &str, [f32; 2])]) {
         &full_write(chunks),
     )
     .unwrap();
+}
+
+fn seed(target: Target<'_>, root: &Path, rows: &[(&str, &str, [f32; 2])]) {
+    write_fixture(target, root, rows);
     registry::register(
         target,
         &Repository {
             name: root.file_name().unwrap().to_str().unwrap().into(),
-            root: key.into(),
+            root: root.to_str().unwrap().into(),
             host: "fixture-host".into(),
+            identity: None,
             added_at: 1,
         },
         false,
@@ -360,4 +373,67 @@ fn scoped_search() {
         stderr.contains("repository 'second'") && stderr.contains("different embedding model"),
         "{stderr}"
     );
+}
+
+#[test]
+fn scopes_prefer_the_current_checkout_of_a_registered_repository() {
+    let scratch = tempfile::tempdir().unwrap();
+    let main = git_root(scratch.path(), "main");
+    let checkout = git_root(scratch.path(), "checkout");
+    for root in [&main, &checkout] {
+        assert!(
+            git_command(root)
+                .args([
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://example.invalid/team/repo"
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let db = scratch.path().join("shared.db");
+    let target = Target::Sqlite(&db);
+    write_fixture(target, &main, &[("main.rs", "fn needle() {}", [1.0, 0.0])]);
+    registry::register(
+        target,
+        &Repository {
+            name: "cidx-test".into(),
+            root: main.to_str().unwrap().into(),
+            host: registry::host().unwrap(),
+            identity: crate::location::checkout_identity(&main),
+            added_at: 1,
+        },
+        false,
+    )
+    .unwrap();
+
+    let search = |scope: &str| {
+        command(
+            &["search", "needle", "--scope", scope, "--json"],
+            &checkout,
+            &db,
+        )
+        .output()
+        .unwrap()
+    };
+    let missing = search("cidx-test");
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("has no snapshot"));
+
+    write_fixture(
+        target,
+        &checkout,
+        &[("checkout.rs", "fn needle() {}", [1.0, 0.0])],
+    );
+    for scope in ["project", "all", "cidx-test"] {
+        let results = report(search(scope));
+        let hits = results["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["path"], "checkout.rs");
+        assert_eq!(hits[0]["repo"], "cidx-test");
+        assert_eq!(hits[0]["in_project"], true);
+    }
 }

@@ -1,5 +1,6 @@
 use std::{error::Error, io};
 
+use crate::location::Location;
 use postgres::{GenericClient, IsolationLevel};
 use rusqlite::TransactionBehavior;
 use serde::Serialize;
@@ -16,12 +17,15 @@ pub(crate) struct Repository {
     pub(crate) root: String,
     #[serde(skip)]
     pub(crate) host: String,
+    #[serde(skip)]
+    pub(crate) identity: Option<String>,
     pub(crate) added_at: i64,
 }
 
 #[derive(Debug)]
 pub(crate) struct RepositoryStatus {
     pub(crate) repository: Repository,
+    pub(crate) snapshot_root: String,
     pub(crate) indexed: bool,
     pub(crate) revision: Option<String>,
     pub(crate) indexed_files: Option<i64>,
@@ -147,19 +151,80 @@ pub(crate) fn pg_version(client: &mut impl GenericClient) -> Result<Option<i32>,
 }
 
 pub(crate) fn repositories(target: Target<'_>) -> Result<Vec<RepositoryStatus>, Box<dyn Error>> {
-    read_repositories(target, false)
+    read_repositories(target, false, None)
 }
 
-pub(crate) fn project_repositories(
-    target: Target<'_>,
+struct CheckoutSelection<'a> {
+    root: &'a str,
+    identity: &'a str,
+    host: &'a str,
+}
+
+pub(crate) fn checkout_repositories(
+    location: &Location,
+    allow_absent: bool,
 ) -> Result<Vec<RepositoryStatus>, Box<dyn Error>> {
-    read_repositories(target, true)
+    let host = location.identity().and_then(|_| host().ok());
+    let checkout = location
+        .identity()
+        .zip(host.as_deref())
+        .map(|(identity, host)| CheckoutSelection {
+            root: &location.key,
+            identity,
+            host,
+        });
+    read_repositories(location.target(), allow_absent, checkout)
+}
+
+fn registry_query(version: i32, schema: &str, parameters: [&str; 3], order: &str) -> String {
+    let identity = if version == 7 {
+        "CAST(NULL AS TEXT) AS identity"
+    } else {
+        "identity"
+    };
+    let [checkout, current_identity, host] = parameters;
+    format!(
+        "WITH registry AS (
+             SELECT name, root, host, added_at, {identity} FROM {schema}repository_registry
+         ), selected AS (
+             SELECT *, CASE
+                 WHEN identity = {current_identity} AND host = {host}
+                      AND NOT EXISTS (SELECT 1 FROM registry WHERE root = {checkout})
+                 THEN {checkout} ELSE root END AS snapshot_root
+             FROM registry
+         )
+         SELECT rr.name, rr.root, rr.host, rr.added_at, rr.identity, rr.snapshot_root,
+                r.root IS NOT NULL, r.revision, r.indexed_files, r.eligible_files
+         FROM selected rr LEFT JOIN {schema}repositories r ON rr.snapshot_root = r.root
+         ORDER BY rr.name {order}"
+    )
+}
+
+fn registry_available(
+    backend: &'static str,
+    version: Option<i32>,
+    allow_absent: bool,
+) -> Result<Option<i32>, Box<dyn Error>> {
+    match version {
+        None if allow_absent => Ok(None),
+        None => Err(io::Error::other(format!("no cidx index in the {backend} database")).into()),
+        Some(version) if (7..=SCHEMA_VERSION).contains(&version) => Ok(Some(version)),
+        Some(version) if allow_absent && version < 7 => Ok(None),
+        Some(version) => {
+            require_current_version(backend, version)?;
+            Ok(Some(version))
+        }
+    }
 }
 
 fn read_repositories(
     target: Target<'_>,
     allow_absent: bool,
+    checkout: Option<CheckoutSelection<'_>>,
 ) -> Result<Vec<RepositoryStatus>, Box<dyn Error>> {
+    let root = checkout.as_ref().map(|checkout| checkout.root);
+    let identity = checkout.as_ref().map(|checkout| checkout.identity);
+    let host = checkout.as_ref().map(|checkout| checkout.host);
     match target {
         Target::Sqlite(path) => {
             if allow_absent && !resolve_sqlite_search_path(path)?.try_exists()? {
@@ -167,37 +232,29 @@ fn read_repositories(
             }
             let mut connection = open_existing_sqlite(path)?;
             let tx = connection.transaction()?;
-            match sqlite_state(&tx)? {
-                SqliteState::Empty if allow_absent => return Ok(Vec::new()),
-                SqliteState::Empty => {
-                    return Err(
-                        std::io::Error::other("no cidx index in the SQLite database").into(),
-                    );
-                }
-                SqliteState::Owned(version) if allow_absent && version < SCHEMA_VERSION => {
-                    return Ok(Vec::new());
-                }
-                SqliteState::Owned(version) => require_current_version("SQLite", version)?,
-            }
-            let mut query = tx.prepare(
-                "SELECT rr.name, rr.root, rr.host, rr.added_at, r.root IS NOT NULL,
-                        r.revision, r.indexed_files, r.eligible_files
-                 FROM repository_registry rr LEFT JOIN repositories r ON rr.root = r.root
-                 ORDER BY rr.name",
-            )?;
+            let version = match sqlite_state(&tx)? {
+                SqliteState::Empty => None,
+                SqliteState::Owned(version) => Some(version),
+            };
+            let Some(version) = registry_available("SQLite", version, allow_absent)? else {
+                return Ok(Vec::new());
+            };
+            let mut query = tx.prepare(&registry_query(version, "", ["?1", "?2", "?3"], ""))?;
             Ok(query
-                .query_map([], |row| {
+                .query_map(rusqlite::params![root, identity, host], |row| {
                     Ok(RepositoryStatus {
                         repository: Repository {
                             name: row.get(0)?,
                             root: row.get(1)?,
                             host: row.get(2)?,
                             added_at: row.get(3)?,
+                            identity: row.get(4)?,
                         },
-                        indexed: row.get(4)?,
-                        revision: row.get(5)?,
-                        indexed_files: row.get(6)?,
-                        eligible_files: row.get(7)?,
+                        snapshot_root: row.get(5)?,
+                        indexed: row.get(6)?,
+                        revision: row.get(7)?,
+                        indexed_files: row.get(8)?,
+                        eligible_files: row.get(9)?,
                     })
                 })?
                 .collect::<Result<_, _>>()?)
@@ -210,31 +267,33 @@ fn read_repositories(
                 .isolation_level(IsolationLevel::RepeatableRead)
                 .start()?;
             tx.batch_execute("SET LOCAL search_path = pg_catalog")?;
-            let version = match pg_version(&mut tx)? {
-                Some(version) => version,
-                None if allow_absent => return Ok(Vec::new()),
-                None => {
-                    return Err(io::Error::other("no cidx index in the PostgreSQL database").into());
-                }
-            };
-            if allow_absent && version < SCHEMA_VERSION {
+            let version = pg_version(&mut tx)?;
+            let Some(version) = registry_available("PostgreSQL", version, allow_absent)? else {
                 return Ok(Vec::new());
-            }
-            require_current_version("PostgreSQL", version)?;
-            Ok(tx.query(
-                "SELECT rr.name, rr.root, rr.host, rr.added_at, r.root IS NOT NULL,
-                        r.revision, r.indexed_files, r.eligible_files
-                 FROM cidx_rust.repository_registry rr LEFT JOIN cidx_rust.repositories r ON rr.root = r.root
-                 ORDER BY rr.name COLLATE \"C\"", &[],
-            )?.iter().map(|row| {
-                Ok(RepositoryStatus {
-                    repository: Repository { name: row.try_get(0)?, root: row.try_get(1)?, host: row.try_get(2)?, added_at: row.try_get(3)? },
-                    indexed: row.try_get(4)?,
-                    revision: row.try_get(5)?,
-                    indexed_files: row.try_get(6)?,
-                    eligible_files: row.try_get(7)?,
+            };
+            Ok(tx
+                .query(
+                    &registry_query(version, "cidx_rust.", ["$1", "$2", "$3"], "COLLATE \"C\""),
+                    &[&root, &identity, &host],
+                )?
+                .iter()
+                .map(|row| {
+                    Ok(RepositoryStatus {
+                        repository: Repository {
+                            name: row.try_get(0)?,
+                            root: row.try_get(1)?,
+                            host: row.try_get(2)?,
+                            added_at: row.try_get(3)?,
+                            identity: row.try_get(4)?,
+                        },
+                        snapshot_root: row.try_get(5)?,
+                        indexed: row.try_get(6)?,
+                        revision: row.try_get(7)?,
+                        indexed_files: row.try_get(8)?,
+                        eligible_files: row.try_get(9)?,
+                    })
                 })
-            }).collect::<Result<_, postgres::Error>>()?)
+                .collect::<Result<_, postgres::Error>>()?)
         }
     }
 }
@@ -258,8 +317,10 @@ pub(super) fn lock_postgres_root(
     Ok(())
 }
 
-fn conflict(root: bool, name: bool) -> Option<io::Error> {
-    if root {
+fn conflict(root: bool, name: bool, identity: bool) -> Option<io::Error> {
+    if identity {
+        Some(io::Error::other("logical repository is already registered"))
+    } else if root {
         Some(io::Error::other("canonical root is already registered"))
     } else if name {
         Some(io::Error::other("repository name is already registered"))
@@ -270,15 +331,17 @@ fn conflict(root: bool, name: bool) -> Option<io::Error> {
 
 fn postgres_conflict(
     tx: &mut postgres::Transaction<'_>,
-    repository: &Repository,
+    repo: &Repository,
 ) -> Result<Option<io::Error>, postgres::Error> {
     let row = tx.query_one(
         "SELECT EXISTS (SELECT 1 FROM cidx_rust.repository_registry WHERE root = $1),
                 EXISTS (SELECT 1 FROM cidx_rust.repository_registry
-                        WHERE lower(name COLLATE \"C\") = lower($2 COLLATE \"C\"))",
-        &[&repository.root, &repository.name],
+                        WHERE lower(name COLLATE \"C\") = lower($2 COLLATE \"C\")),
+                EXISTS (SELECT 1 FROM cidx_rust.repository_registry
+                        WHERE host = $3 AND identity = $4 AND root <> $1)",
+        &[&repo.root, &repo.name, &repo.host, &repo.identity],
     )?;
-    Ok(conflict(row.try_get(0)?, row.try_get(1)?))
+    Ok(conflict(row.try_get(0)?, row.try_get(1)?, row.try_get(2)?))
 }
 
 pub(crate) fn register(
@@ -292,19 +355,36 @@ pub(crate) fn register(
             let mut connection = open_sqlite(path)?;
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             migrate_sqlite(&tx)?;
-            let inserted = tx.execute(
-                "INSERT INTO repository_registry (name, root, host, added_at) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT DO NOTHING",
-                rusqlite::params![repo.name, repo.root, repo.host, repo.added_at],
+            let adopted = tx.execute(
+                "UPDATE repository_registry SET identity = ?4
+                 WHERE root = ?1 AND lower(name) = lower(?2) AND host = ?3
+                   AND identity IS NULL AND ?4 IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM repository_registry
+                                   WHERE host = ?3 AND identity = ?4)",
+                rusqlite::params![repo.root, repo.name, repo.host, repo.identity],
             )? != 0;
+            let inserted = adopted
+                || tx.execute(
+                    "INSERT INTO repository_registry (name, root, host, added_at, identity)
+                     VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING",
+                    rusqlite::params![
+                        repo.name,
+                        repo.root,
+                        repo.host,
+                        repo.added_at,
+                        repo.identity
+                    ],
+                )? != 0;
             if !inserted {
-                let exists = tx.query_row(
+                let (root, name, identity) = tx.query_row(
                     "SELECT EXISTS (SELECT 1 FROM repository_registry WHERE root = ?1),
-                            EXISTS (SELECT 1 FROM repository_registry WHERE lower(name) = lower(?2))",
-                    rusqlite::params![repo.root, repo.name],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                            EXISTS (SELECT 1 FROM repository_registry WHERE lower(name) = lower(?2)),
+                            EXISTS (SELECT 1 FROM repository_registry
+                                    WHERE host = ?3 AND identity = ?4 AND root <> ?1)",
+                    rusqlite::params![repo.root, repo.name, repo.host, repo.identity],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )?;
-                if let Some(error) = conflict(exists.0, exists.1) {
+                if let Some(error) = conflict(root, name, identity) {
                     return Err(error.into());
                 }
             }
@@ -317,6 +397,24 @@ pub(crate) fn register(
             let mut tx = client.transaction()?;
             tx.batch_execute("SET LOCAL search_path = pg_catalog")?;
             lock_postgres_root(&mut tx, &repo.root)?;
+            if let Some(identity) = &repo.identity {
+                lock_postgres_root(
+                    &mut tx,
+                    &format!("repository identity:{}:{identity}", repo.host),
+                )?;
+                let adopted = tx.execute(
+                    "UPDATE cidx_rust.repository_registry SET identity = $4
+                     WHERE root = $1 AND lower(name COLLATE \"C\") = lower($2 COLLATE \"C\") AND host = $3
+                       AND identity IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM cidx_rust.repository_registry
+                                       WHERE host = $3 AND identity = $4)",
+                    &[&repo.root, &repo.name, &repo.host, &identity],
+                )? != 0;
+                if adopted {
+                    tx.commit()?;
+                    return Ok(());
+                }
+            }
             if let Some(error) = postgres_conflict(&mut tx, repo)? {
                 return Err(error.into());
             }
@@ -333,9 +431,15 @@ pub(crate) fn register(
                 ).into());
             }
             let inserted = tx.execute(
-                "INSERT INTO cidx_rust.repository_registry (name, root, host, added_at) VALUES ($1, $2, $3, $4)
-                 ON CONFLICT DO NOTHING",
-                &[&repo.name, &repo.root, &repo.host, &repo.added_at],
+                "INSERT INTO cidx_rust.repository_registry (name, root, host, added_at, identity)
+                 VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+                &[
+                    &repo.name,
+                    &repo.root,
+                    &repo.host,
+                    &repo.added_at,
+                    &repo.identity,
+                ],
             )? != 0;
             if !inserted && let Some(error) = postgres_conflict(&mut tx, repo)? {
                 return Err(error.into());
@@ -560,12 +664,14 @@ pub(super) mod tests {
             name: "registry-local".into(),
             root: root.into(),
             host: host.clone(),
+            identity: None,
             added_at: 1000,
         };
         let remote = Repository {
             name: "registry-remote".into(),
             root: foreign.into(),
             host: "foreign".into(),
+            identity: Some("test:shared-repository".into()),
             added_at: 2000,
         };
         match target {
@@ -588,6 +694,46 @@ pub(super) mod tests {
             }
         }
         register(target, &remote, true).unwrap();
+        let logical = Repository {
+            identity: remote.identity.clone(),
+            ..local.clone()
+        };
+        register(target, &logical, false).unwrap();
+        let registered = named(target, &logical.name).unwrap();
+        assert_eq!(registered.repository.identity, logical.identity);
+        assert_eq!(registered.repository.added_at, local.added_at);
+        assert!(registered.indexed);
+        let clone = Repository {
+            name: "registry-clone".into(),
+            root: unregistered.into(),
+            ..logical
+        };
+        assert!(
+            register(target, &clone, true)
+                .unwrap_err()
+                .to_string()
+                .contains("logical repository is already registered")
+        );
+        for (checkout, indexed) in [(unregistered, true), ("/registry-new-clone", false)] {
+            let entries = read_repositories(
+                target,
+                false,
+                Some(CheckoutSelection {
+                    root: checkout,
+                    identity: clone.identity.as_deref().unwrap(),
+                    host: &host,
+                }),
+            )
+            .unwrap();
+            let selected: Vec<_> = entries
+                .iter()
+                .filter(|entry| entry.snapshot_root == checkout)
+                .collect();
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].repository.root, root);
+            assert_eq!(selected[0].indexed, indexed);
+            assert!(entries.iter().any(|entry| entry.snapshot_root == foreign));
+        }
         for include_status in [false, true] {
             let entry =
                 named(target, &remote.name)

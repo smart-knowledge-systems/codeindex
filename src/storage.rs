@@ -37,7 +37,7 @@ use postgres::{Client, Config, NoTls};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::Serialize;
 
-pub(crate) const SCHEMA_VERSION: i32 = 7;
+pub(crate) const SCHEMA_VERSION: i32 = 8;
 const SQLITE_APPLICATION_ID: i32 = i32::from_be_bytes(*b"CIRS");
 const POSTGRES_FORMAT_ID: &str = "cidx-rust";
 const POSTGRES_MIGRATION_LOCK: i64 = i64::from_be_bytes(*b"CIDXRUST");
@@ -63,6 +63,12 @@ const SQLITE_REGISTRY_MIGRATION: &str =
 
 const POSTGRES_REGISTRY_MIGRATION: &str =
     include_str!("../migrations/0007_repository_registry.pg.sql");
+
+const SQLITE_REPOSITORY_IDENTITY_MIGRATION: &str =
+    include_str!("../migrations/0008_repository_identity.sqlite.sql");
+
+const POSTGRES_REPOSITORY_IDENTITY_MIGRATION: &str =
+    include_str!("../migrations/0008_repository_identity.pg.sql");
 
 #[derive(Serialize)]
 pub(super) struct InitReport {
@@ -600,6 +606,7 @@ fn migrate_sqlite(transaction: &Connection) -> Result<(), Box<dyn Error>> {
             SQLITE_GRAPH_MIGRATION,
             SQLITE_SUMMARIES_MIGRATION,
             SQLITE_REGISTRY_MIGRATION,
+            SQLITE_REPOSITORY_IDENTITY_MIGRATION,
         ],
         SqliteState::Owned(1) => &[
             SQLITE_EMBEDDINGS_MIGRATION,
@@ -608,6 +615,7 @@ fn migrate_sqlite(transaction: &Connection) -> Result<(), Box<dyn Error>> {
             SQLITE_GRAPH_MIGRATION,
             SQLITE_SUMMARIES_MIGRATION,
             SQLITE_REGISTRY_MIGRATION,
+            SQLITE_REPOSITORY_IDENTITY_MIGRATION,
         ],
         SqliteState::Owned(2) => &[
             SQLITE_LEXICAL_MIGRATION,
@@ -615,20 +623,31 @@ fn migrate_sqlite(transaction: &Connection) -> Result<(), Box<dyn Error>> {
             SQLITE_GRAPH_MIGRATION,
             SQLITE_SUMMARIES_MIGRATION,
             SQLITE_REGISTRY_MIGRATION,
+            SQLITE_REPOSITORY_IDENTITY_MIGRATION,
         ],
         SqliteState::Owned(3) => &[
             SQLITE_FILE_STATE_MIGRATION,
             SQLITE_GRAPH_MIGRATION,
             SQLITE_SUMMARIES_MIGRATION,
             SQLITE_REGISTRY_MIGRATION,
+            SQLITE_REPOSITORY_IDENTITY_MIGRATION,
         ],
         SqliteState::Owned(4) => &[
             SQLITE_GRAPH_MIGRATION,
             SQLITE_SUMMARIES_MIGRATION,
             SQLITE_REGISTRY_MIGRATION,
+            SQLITE_REPOSITORY_IDENTITY_MIGRATION,
         ],
-        SqliteState::Owned(5) => &[SQLITE_SUMMARIES_MIGRATION, SQLITE_REGISTRY_MIGRATION],
-        SqliteState::Owned(6) => &[SQLITE_REGISTRY_MIGRATION],
+        SqliteState::Owned(5) => &[
+            SQLITE_SUMMARIES_MIGRATION,
+            SQLITE_REGISTRY_MIGRATION,
+            SQLITE_REPOSITORY_IDENTITY_MIGRATION,
+        ],
+        SqliteState::Owned(6) => &[
+            SQLITE_REGISTRY_MIGRATION,
+            SQLITE_REPOSITORY_IDENTITY_MIGRATION,
+        ],
+        SqliteState::Owned(7) => &[SQLITE_REPOSITORY_IDENTITY_MIGRATION],
         SqliteState::Owned(version) => {
             check_version("SQLite", version)?;
             &[]
@@ -652,7 +671,7 @@ fn migrate_sqlite(transaction: &Connection) -> Result<(), Box<dyn Error>> {
                     e.content, e.committed_at, e.embedding, t.names, t.body, t.scope,
                     f.path, f.sha256, f.chunks, f.indexed_at, f.revision, f.graph_rank,
                     g.from_path, g.ordinal, g.kind, g.from_symbol, g.line, g.target, g.qualifier,
-                    g.to_path, g.resolution, g.candidates, d.path, d.summary
+                    g.to_path, g.resolution, g.candidates, d.path, d.summary, rr.identity
              FROM repositories r JOIN embeddings e ON e.root = r.root
              JOIN embedding_terms t ON (t.root, t.kind, t.key, t.ordinal)
                  = (e.root, e.kind, e.key, e.ordinal)
@@ -747,6 +766,10 @@ fn migrate_postgres(client: &mut Client) -> Result<(), Box<dyn Error>> {
             ("graph", POSTGRES_GRAPH_MIGRATION),
             ("directory summaries", POSTGRES_SUMMARIES_MIGRATION),
             ("repository registry", POSTGRES_REGISTRY_MIGRATION),
+            (
+                "repository identity",
+                POSTGRES_REPOSITORY_IDENTITY_MIGRATION,
+            ),
         ],
         2 => &[
             ("keyword search", POSTGRES_LEXICAL_MIGRATION),
@@ -754,23 +777,49 @@ fn migrate_postgres(client: &mut Client) -> Result<(), Box<dyn Error>> {
             ("graph", POSTGRES_GRAPH_MIGRATION),
             ("directory summaries", POSTGRES_SUMMARIES_MIGRATION),
             ("repository registry", POSTGRES_REGISTRY_MIGRATION),
+            (
+                "repository identity",
+                POSTGRES_REPOSITORY_IDENTITY_MIGRATION,
+            ),
         ],
         3 => &[
             ("file state", POSTGRES_FILE_STATE_MIGRATION),
             ("graph", POSTGRES_GRAPH_MIGRATION),
             ("directory summaries", POSTGRES_SUMMARIES_MIGRATION),
             ("repository registry", POSTGRES_REGISTRY_MIGRATION),
+            (
+                "repository identity",
+                POSTGRES_REPOSITORY_IDENTITY_MIGRATION,
+            ),
         ],
         4 => &[
             ("graph", POSTGRES_GRAPH_MIGRATION),
             ("directory summaries", POSTGRES_SUMMARIES_MIGRATION),
             ("repository registry", POSTGRES_REGISTRY_MIGRATION),
+            (
+                "repository identity",
+                POSTGRES_REPOSITORY_IDENTITY_MIGRATION,
+            ),
         ],
         5 => &[
             ("directory summaries", POSTGRES_SUMMARIES_MIGRATION),
             ("repository registry", POSTGRES_REGISTRY_MIGRATION),
+            (
+                "repository identity",
+                POSTGRES_REPOSITORY_IDENTITY_MIGRATION,
+            ),
         ],
-        6 => &[("repository registry", POSTGRES_REGISTRY_MIGRATION)],
+        6 => &[
+            ("repository registry", POSTGRES_REGISTRY_MIGRATION),
+            (
+                "repository identity",
+                POSTGRES_REPOSITORY_IDENTITY_MIGRATION,
+            ),
+        ],
+        7 => &[(
+            "repository identity",
+            POSTGRES_REPOSITORY_IDENTITY_MIGRATION,
+        )],
         version => {
             check_version("PostgreSQL", version)?;
             &[]
@@ -795,7 +844,7 @@ fn migrate_postgres(client: &mut Client) -> Result<(), Box<dyn Error>> {
                     e.content, e.committed_at, e.terms, e.embedding,
                     f.path, f.sha256, f.chunks, f.indexed_at, f.revision, f.graph_rank,
                     g.from_path, g.ordinal, g.kind, g.from_symbol, g.line, g.target, g.qualifier,
-                    g.to_path, g.resolution, g.candidates, d.path, d.summary
+                    g.to_path, g.resolution, g.candidates, d.path, d.summary, rr.identity
              FROM cidx_rust.repositories r JOIN cidx_rust.embeddings e ON e.root = r.root
              JOIN cidx_rust.files f ON f.root = r.root
              JOIN cidx_rust.edges g ON g.root = r.root
@@ -2342,7 +2391,7 @@ pub(crate) mod shared_checks {
         }
         upgrade();
         let state = stored();
-        assert_eq!(state.schema_version, 7);
+        assert_eq!(state.schema_version, SCHEMA_VERSION);
         let snapshot = state.snapshot.unwrap();
         assert!(snapshot.vectors && snapshot.lexical && snapshot.graph && snapshot.summaries);
         assert_eq!((snapshot.chunks, snapshot.directories), (1, 1));
