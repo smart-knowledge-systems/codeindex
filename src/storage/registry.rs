@@ -617,6 +617,7 @@ pub(super) mod tests {
     }
 
     pub(crate) fn check_registry(target: Target<'_>) {
+        shared_checks::check_generation_after_purge(target);
         let root = "/registry-local";
         let foreign = "/registry-foreign";
         let unregistered = "/registry-unregistered";

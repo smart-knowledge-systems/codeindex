@@ -1300,12 +1300,12 @@ mod tests {
         assert_eq!(coverage.max_tokens, Some(64));
     }
 
-    /// Rewrites a schema 6 SQLite index to the schema 5 shape, as before directory summaries.
     fn downgrade_to_schema_5(db: &Path) {
         rusqlite::Connection::open(db)
             .unwrap()
             .execute_batch(
-                "DROP TABLE repository_registry;
+                "DROP TABLE snapshot_generation;
+                 DROP TABLE repository_registry;
                  ALTER TABLE repositories DROP COLUMN vectors;
                  DROP TABLE directories;
                  ALTER TABLE repositories DROP COLUMN summaries;
@@ -1314,7 +1314,6 @@ mod tests {
             .unwrap();
     }
 
-    /// Rewrites a schema 6 SQLite index to the schema 4 shape, as before the graph migration.
     fn downgrade_to_schema_4(db: &Path) {
         downgrade_to_schema_5(db);
         rusqlite::Connection::open(db)

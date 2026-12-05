@@ -37,7 +37,7 @@ use postgres::{Client, Config, NoTls};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::Serialize;
 
-pub(crate) const SCHEMA_VERSION: i32 = 8;
+pub(crate) const SCHEMA_VERSION: i32 = 9;
 const SQLITE_APPLICATION_ID: i32 = i32::from_be_bytes(*b"CIRS");
 const POSTGRES_FORMAT_ID: &str = "cidx-rust";
 const POSTGRES_MIGRATION_LOCK: i64 = i64::from_be_bytes(*b"CIDXRUST");
@@ -69,6 +69,10 @@ const SQLITE_REPOSITORY_IDENTITY_MIGRATION: &str =
 
 const POSTGRES_REPOSITORY_IDENTITY_MIGRATION: &str =
     include_str!("../migrations/0008_repository_identity.pg.sql");
+const SQLITE_SNAPSHOT_GENERATION_MIGRATION: &str =
+    include_str!("../migrations/0009_snapshot_generation.sqlite.sql");
+const POSTGRES_SNAPSHOT_GENERATION_MIGRATION: &str =
+    include_str!("../migrations/0009_snapshot_generation.pg.sql");
 
 #[derive(Serialize)]
 pub(super) struct InitReport {
@@ -597,7 +601,8 @@ fn checkpoint(connection: &Connection) -> rusqlite::Result<()> {
 }
 
 fn migrate_sqlite(transaction: &Connection) -> Result<(), Box<dyn Error>> {
-    let pending: &[&str] = match sqlite_state(transaction)? {
+    let state = sqlite_state(transaction)?;
+    let pending: &[&str] = match state {
         SqliteState::Empty => &[
             SQLITE_METADATA_MIGRATION,
             SQLITE_EMBEDDINGS_MIGRATION,
@@ -648,13 +653,19 @@ fn migrate_sqlite(transaction: &Connection) -> Result<(), Box<dyn Error>> {
             SQLITE_REPOSITORY_IDENTITY_MIGRATION,
         ],
         SqliteState::Owned(7) => &[SQLITE_REPOSITORY_IDENTITY_MIGRATION],
+        SqliteState::Owned(8) => &[],
         SqliteState::Owned(version) => {
             check_version("SQLite", version)?;
             &[]
         }
     };
-    if !pending.is_empty() {
-        transaction.execute_batch(&pending.concat())?;
+    let add_generation = matches!(state, SqliteState::Empty | SqliteState::Owned(..=8));
+    for migration in pending
+        .iter()
+        .copied()
+        .chain(add_generation.then_some(SQLITE_SNAPSHOT_GENERATION_MIGRATION))
+    {
+        transaction.execute_batch(migration)?;
     }
     match sqlite_state(transaction)? {
         SqliteState::Empty => {
@@ -678,7 +689,8 @@ fn migrate_sqlite(transaction: &Connection) -> Result<(), Box<dyn Error>> {
              JOIN files f ON f.root = r.root JOIN edges g ON g.root = r.root
              JOIN directories d ON d.root = r.root
              JOIN repository_registry rr ON rr.root = r.root
-             WHERE rr.name IS NOT NULL AND rr.host IS NOT NULL AND rr.added_at IS NOT NULL LIMIT 0",
+             WHERE rr.name IS NOT NULL AND rr.host IS NOT NULL AND rr.added_at IS NOT NULL
+               AND (SELECT value FROM snapshot_generation WHERE singleton = 1) IS NOT NULL LIMIT 0",
         )
         .map_err(|_| io::Error::other("incomplete SQLite snapshot schema"))?;
     Ok(())
@@ -820,12 +832,16 @@ fn migrate_postgres(client: &mut Client) -> Result<(), Box<dyn Error>> {
             "repository identity",
             POSTGRES_REPOSITORY_IDENTITY_MIGRATION,
         )],
+        8 => &[],
         version => {
             check_version("PostgreSQL", version)?;
             &[]
         }
     };
-    for (purpose, migration) in pending {
+    for (purpose, migration) in pending.iter().copied().chain((version <= 8).then_some((
+        "snapshot generation",
+        POSTGRES_SNAPSHOT_GENERATION_MIGRATION,
+    ))) {
         transaction.batch_execute(migration).map_err(|error| {
             let message = error
                 .as_db_error()
@@ -850,7 +866,8 @@ fn migrate_postgres(client: &mut Client) -> Result<(), Box<dyn Error>> {
              JOIN cidx_rust.edges g ON g.root = r.root
              JOIN cidx_rust.directories d ON d.root = r.root
              JOIN cidx_rust.repository_registry rr ON rr.root = r.root
-             WHERE rr.name IS NOT NULL AND rr.host IS NOT NULL AND rr.added_at IS NOT NULL LIMIT 0",
+             WHERE rr.name IS NOT NULL AND rr.host IS NOT NULL AND rr.added_at IS NOT NULL
+               AND 'cidx_rust.snapshot_generation'::pg_catalog.regclass IS NOT NULL LIMIT 0",
         )
         .map_err(|_| io::Error::other("incomplete PostgreSQL snapshot schema"))?;
     transaction.commit()?;
@@ -1185,11 +1202,16 @@ pub(super) fn write_sqlite(
         &summaries::plan_sqlite(&transaction, root)?,
     )?;
     let coverage = &write.coverage;
+    let generation: i64 = transaction.query_row(
+        "UPDATE snapshot_generation SET value = value + 1 WHERE singleton = 1 RETURNING value",
+        [],
+        |row| row.get(0),
+    )?;
     transaction.execute(
         "UPDATE repositories SET lexical = 1, revision = ?2, rules = ?3, rules_sha256 = ?4,
              eligible_files = ?5, indexed_files = (SELECT count(*) FROM files WHERE root = ?1),
              updated_at = ?6, indexed_at = CASE WHEN ?7 THEN ?6 ELSE indexed_at END,
-             generation = generation + 1, max_tokens = ?8, chunker_version = ?9, graph = ?10,
+             generation = ?11, max_tokens = ?8, chunker_version = ?9, graph = ?10,
              summaries = 1
          WHERE root = ?1",
         rusqlite::params![
@@ -1203,6 +1225,7 @@ pub(super) fn write_sqlite(
             i64::try_from(coverage.max_tokens)?,
             crate::chunks::CHUNKER_VERSION,
             plan.complete,
+            generation,
         ],
     )?;
     validate_root()?;
@@ -1347,7 +1370,8 @@ pub(super) fn write_postgres(
              rules_sha256 = $4, eligible_files = $5,
              indexed_files = (SELECT count(*) FROM cidx_rust.files WHERE root = $1),
              updated_at = $6, indexed_at = CASE WHEN $7 THEN $6 ELSE indexed_at END,
-             generation = generation + 1, max_tokens = $8, chunker_version = $9, graph = $10,
+             generation = pg_catalog.nextval('cidx_rust.snapshot_generation'),
+             max_tokens = $8, chunker_version = $9, graph = $10,
              summaries = true
          WHERE root = $1",
         &[
@@ -1746,6 +1770,61 @@ pub(crate) mod shared_checks {
                 write_postgres(connection, root, identity, policy, write, || Ok(()))
             }
         }
+    }
+
+    pub(crate) fn check_generation_after_purge(target: Target<'_>) {
+        let model = identity("rebuild");
+        let repo = registry::Repository {
+            name: "generation-rebuild".into(),
+            root: "/generation-rebuild".into(),
+            host: registry::host().unwrap(),
+            identity: None,
+            added_at: 1,
+        };
+        registry::register(target, &repo, false).unwrap();
+        let snapshot = || read_state(target, &repo.root).unwrap().unwrap().snapshot;
+        let mut rebuild = full_write(vec![chunk("file.rs", 0, "fn sample() {}")]);
+        write(
+            target,
+            &repo.root,
+            &model,
+            ModelPolicy::RequireMatch,
+            &rebuild,
+        )
+        .unwrap();
+        rebuild.base_generation = Some(snapshot().unwrap().generation);
+
+        registry::remove(
+            target,
+            &repo.name,
+            &repo.host,
+            registry::Removal::Purge,
+            false,
+        )
+        .unwrap();
+        assert!(snapshot().is_none());
+        let mut replacement = full_write(vec![chunk("file.rs", 0, "fn newer() {}")]);
+        replacement.coverage.max_tokens = 160;
+        write(
+            target,
+            &repo.root,
+            &model,
+            ModelPolicy::RequireMatch,
+            &replacement,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            failure(write(
+                target,
+                &repo.root,
+                &model,
+                ModelPolicy::RequireMatch,
+                &rebuild
+            )),
+            SearchFailure::SnapshotChanged
+        ));
+        assert_eq!(snapshot().unwrap().coverage.unwrap().max_tokens, Some(160));
     }
 
     fn failure(result: Result<(), Box<dyn Error>>) -> SearchFailure {
