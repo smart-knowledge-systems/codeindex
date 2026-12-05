@@ -388,6 +388,88 @@ fn cross_repository_references_use_registered_declarations_and_preserve_provenan
 }
 
 #[test]
+fn cross_repository_reports_select_the_current_checkout() {
+    let fixture = Fixture::new(true);
+    let (_library, library) = repository(&[("lib.rs", "pub fn save() {}\n")]);
+    let checkout = fixture.root.with_file_name("linked");
+    git(
+        &fixture.root,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            checkout.to_str().unwrap(),
+        ],
+    );
+    let db = fixture.db.to_str().unwrap();
+    for (root, name) in [(&fixture.root, "client"), (&library, "library")] {
+        json(&cidx(&[
+            "repo",
+            "add",
+            root.to_str().unwrap(),
+            "--db",
+            db,
+            "--name",
+            name,
+        ]));
+    }
+    let connection = rusqlite::Connection::open(&fixture.db).unwrap();
+    connection
+        .execute(
+            "INSERT INTO repositories (root, backend, fingerprint, dimensions, graph)
+             VALUES (?1, 'fixture', 'one', 2, 1)",
+            [checkout.to_str().unwrap()],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE edges SET root = ?1 WHERE root = ?2",
+            [&checkout, &fixture.root].map(|path| path.to_str().unwrap()),
+        )
+        .unwrap();
+    connection
+        .execute(
+            "DELETE FROM repositories WHERE root = ?1",
+            [fixture.root.to_str().unwrap()],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO repositories (root, backend, fingerprint, dimensions)
+             VALUES (?1, 'fixture', 'one', 2)",
+            [library.to_str().unwrap()],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO embeddings (root, kind, key, ordinal, title, symbol, embedding)
+             VALUES (?1, 'chunk', 'lib.rs', 0, 'save', 'save', x'0000803f00000000')",
+            [library.to_str().unwrap()],
+        )
+        .unwrap();
+    let nested = checkout.join("src");
+    std::fs::create_dir(&nested).unwrap();
+    let from_checkout = |args: &[&str]| {
+        json(
+            &command(env!("CARGO_BIN_EXE_cidx"))
+                .current_dir(&nested)
+                .args(args)
+                .args(["--db", db])
+                .output()
+                .unwrap(),
+        )
+    };
+    let report = from_checkout(&["cross-repo"]);
+    assert_eq!(report["total"], 1);
+    assert_eq!(report["edges"][0]["source_repo"], "client");
+    assert_eq!(report["edges"][0]["source_file"], "src/cli.rs");
+    let xref = from_checkout(&["xref", "save", "--format", "json"]);
+    assert_eq!(xref["total"], 2);
+    assert_eq!(xref["matches"][1]["repo"], "client");
+}
+
+#[test]
 fn answers_graph_questions_within_a_budget() {
     let fixture = Fixture::new(true);
 

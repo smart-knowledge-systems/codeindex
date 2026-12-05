@@ -199,11 +199,46 @@ pub(crate) fn checkout_identity(path: &Path) -> Option<String> {
 
 fn normalize_origin(origin: &str, root: &Path) -> Option<Origin> {
     let (scheme, address) = origin.split_once("://").unwrap_or(("", origin));
+    let ssh = match scheme {
+        "" => {
+            let separator = address.find(':').and_then(|first| {
+                if address[..first].rsplit('@').next()?.starts_with('[')
+                    && !address[..first].contains(']')
+                {
+                    let close = first + address[first..].find(']')?;
+                    address[close + 1..].starts_with(':').then_some(close + 1)
+                } else {
+                    Some(first)
+                }
+            });
+            separator.and_then(|i| {
+                let (authority, path) = address.split_at(i);
+                (!authority.contains('/')).then_some((authority, &path[1..]))
+            })
+        }
+        "ssh" => address.find('/').map(|i| address.split_at(i)),
+        _ => None,
+    };
+    if let Some((authority, path)) = ssh {
+        let (user, host) = authority
+            .rsplit_once('@')
+            .map_or(("", authority), |(user, host)| (user, host));
+        let host = if scheme == "ssh" {
+            host.strip_suffix(":22").unwrap_or(host)
+        } else {
+            host
+        };
+        let host = host.to_ascii_lowercase();
+        if host.is_empty() || path.is_empty() {
+            return None;
+        }
+        if host == "github.com" && user == "git" && !path.trim_start_matches('/').starts_with('~') {
+            return web_origin(&host, path);
+        }
+        return Some(Origin::Remote(format!("ssh:{user}\0{host}\0{path}")));
+    }
     let remote = match scheme {
-        "" => address
-            .split_once(':')
-            .filter(|(host, _)| !host.contains('/')),
-        "http" | "https" | "ssh" | "git" => address.split_once('/'),
+        "http" | "https" | "git" => address.split_once('/'),
         _ => None,
     };
     if let Some((authority, path)) = remote {
@@ -211,22 +246,23 @@ fn normalize_origin(origin: &str, root: &Path) -> Option<Origin> {
         let default_port = match scheme {
             "http" => ":80",
             "https" => ":443",
-            "ssh" => ":22",
             "git" => ":9418",
             _ => "",
         };
         let host = host.strip_suffix(default_port).unwrap_or(&host);
-        let path = path.trim_matches('/');
-        let path = path.strip_suffix(".git").unwrap_or(path);
-        if !host.is_empty() && !path.is_empty() && !path.contains(['?', '#', '\r', '\n']) {
-            return Some(Origin::Remote(format!("remote:{host}/{path}")));
-        }
-        return None;
+        return web_origin(host, path);
     }
     if matches!(scheme, "" | "file") {
         return Some(Origin::Local(root.join(address).canonicalize().ok()?));
     }
     None
+}
+
+fn web_origin(host: &str, path: &str) -> Option<Origin> {
+    let path = path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    (!host.is_empty() && !path.is_empty() && !path.contains(['?', '#', '\r', '\n']))
+        .then(|| Origin::Remote(format!("remote:{host}/{path}")))
 }
 
 pub(crate) fn default_sqlite_path(root: &ScanRoot) -> Result<PathBuf, Box<dyn Error>> {

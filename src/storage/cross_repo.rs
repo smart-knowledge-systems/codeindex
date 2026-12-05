@@ -6,6 +6,7 @@ use rusqlite::OptionalExtension;
 use crate::{
     cross_repo::{Declaration, Reference},
     graph::{EdgeKind, query::QueryError},
+    location::Location,
 };
 
 use super::{
@@ -40,16 +41,33 @@ impl SourceRoot<'_> {
     }
 }
 
-fn declaration_sql(schema: &str, symbols: &str) -> String {
+fn graph_registry_sql(version: i32, schema: &str, checkout: [&str; 3], source: &str) -> String {
+    let selected = registry::selected_registry_sql(version, schema, checkout);
     format!(
-        "SELECT DISTINCT e.symbol, rr.name, e.key
-         FROM {schema}repository_registry rr
+        "{selected}, graph_roots AS (
+             SELECT name, CASE WHEN root = {source} THEN root ELSE snapshot_root END AS root
+             FROM selected
+         )"
+    )
+}
+
+fn declaration_sql(registry: &str, schema: &str, symbols: &str) -> String {
+    format!(
+        "{registry}
+         SELECT DISTINCT e.symbol, rr.name, e.key
+         FROM graph_roots rr
          JOIN {schema}embeddings e ON e.root = rr.root
          WHERE e.kind = 'chunk' AND e.symbol IN ({symbols})"
     )
 }
 
-fn reference_sql(schema: &str, symbol: &str, root: &str, backslash: &str) -> String {
+fn reference_sql(
+    registry: &str,
+    schema: &str,
+    symbol: &str,
+    root: &str,
+    backslash: &str,
+) -> String {
     let terminal = format!("rtrim(e.target, '/:.' || {backslash})");
     let declaration_match = |symbol: &str| {
         format!(
@@ -71,9 +89,10 @@ fn reference_sql(schema: &str, symbol: &str, root: &str, backslash: &str) -> Str
     let cross_candidate = "e.resolution IN ('name', 'unresolved')
         AND (e.kind != 'import' OR substr(e.target, 1, 1) NOT IN ('.', '/'))";
     format!(
-        "SELECT DISTINCT rr.name, e.from_path, e.line, e.kind, e.target, e.qualifier,
+        "{registry}
+         SELECT DISTINCT rr.name, e.from_path, e.line, e.kind, e.target, e.qualifier,
                          e.to_path, e.resolution IN ('name', 'unresolved')
-         FROM {schema}repository_registry rr
+         FROM graph_roots rr
          JOIN {schema}repositories r ON r.root = rr.root
          JOIN {schema}edges e ON e.root = rr.root
          WHERE r.graph
@@ -81,7 +100,7 @@ fn reference_sql(schema: &str, symbol: &str, root: &str, backslash: &str) -> Str
            AND (({cross_candidate}) OR ({symbol} IS NOT NULL AND e.to_path IS NOT NULL))
            AND CASE WHEN {symbol} IS NULL THEN EXISTS (
                SELECT 1 FROM {schema}embeddings d
-               JOIN {schema}repository_registry other ON other.root = d.root
+               JOIN graph_roots other ON other.root = d.root
                WHERE d.root != e.root AND d.kind = 'chunk' AND d.symbol IS NOT NULL
                  AND {cross_declaration}
            ) ELSE {symbol_match} OR (e.kind = 'import' AND EXISTS (
@@ -92,9 +111,10 @@ fn reference_sql(schema: &str, symbol: &str, root: &str, backslash: &str) -> Str
     )
 }
 
-fn incomplete_sql(schema: &str, root: &str) -> String {
+fn incomplete_sql(registry: &str, schema: &str, root: &str) -> String {
     format!(
-        "SELECT rr.name FROM {schema}repository_registry rr
+        "{registry}
+         SELECT rr.name FROM graph_roots rr
          JOIN {schema}repositories r ON rr.root = r.root
          WHERE NOT r.graph AND ({root} IS NULL OR rr.root = {root})"
     )
@@ -116,22 +136,31 @@ fn declaration_symbols<'a>(
 
 pub(crate) fn inventory(
     target: Target<'_>,
+    project: Option<&Location>,
     symbol: Option<&str>,
     source: Option<SourceRoot<'_>>,
 ) -> Result<Inventory, Box<dyn Error>> {
     let source_root = source.map(|source| source.root);
+    let checkout = project.and_then(registry::CheckoutSelection::at);
+    let project_root = checkout.as_ref().map(|checkout| checkout.root);
+    let identity = checkout.as_ref().map(|checkout| checkout.identity);
+    let host = checkout.as_ref().map(|checkout| checkout.host.as_str());
     let (mut declarations, mut references, mut incomplete_graph_repos) = match target {
         Target::Sqlite(path) => {
             let mut connection = open_existing_sqlite(path)?;
             let tx = connection.transaction()?;
-            match sqlite_state(&tx)? {
+            let version = match sqlite_state(&tx)? {
                 SqliteState::Empty => {
                     return Err(
                         std::io::Error::other("no cidx index in the SQLite database").into(),
                     );
                 }
-                SqliteState::Owned(version) => require_current_version("SQLite", version)?,
-            }
+                SqliteState::Owned(version) => {
+                    require_current_version("SQLite", version)?;
+                    version
+                }
+            };
+            let selected = graph_registry_sql(version, "", ["?1", "?2", "?3"], "?4");
             if let Some(source) = source {
                 let owner: Option<String> = tx
                     .query_row(
@@ -142,9 +171,10 @@ pub(crate) fn inventory(
                     .optional()?;
                 source.require_access(owner.as_deref())?;
             }
-            let mut references = tx.prepare(&reference_sql("", "?1", "?2", "char(92)"))?;
+            let mut references =
+                tx.prepare(&reference_sql(&selected, "", "?5", "?4", "char(92)"))?;
             let references = references
-                .query_map([symbol, source_root], |row| {
+                .query_map([project_root, identity, host, source_root, symbol], |row| {
                     let kind: String = row.get(3)?;
                     Ok(Reference {
                         repo: row.get(0)?,
@@ -160,19 +190,28 @@ pub(crate) fn inventory(
                 .collect::<Result<Vec<_>, _>>()?;
             let symbols = declaration_symbols(&references, symbol);
             let symbols = serde_json::to_string(&symbols)?;
-            let mut query = tx.prepare(&declaration_sql("", "SELECT value FROM json_each(?1)"))?;
+            let mut query = tx.prepare(&declaration_sql(
+                &selected,
+                "",
+                "SELECT value FROM json_each(?5)",
+            ))?;
             let declarations = query
-                .query_map([symbols], |row| {
-                    Ok(Declaration {
-                        symbol: row.get(0)?,
-                        repo: row.get(1)?,
-                        path: row.get(2)?,
-                    })
-                })?
+                .query_map(
+                    [project_root, identity, host, source_root, Some(&symbols)],
+                    |row| {
+                        Ok(Declaration {
+                            symbol: row.get(0)?,
+                            repo: row.get(1)?,
+                            path: row.get(2)?,
+                        })
+                    },
+                )?
                 .collect::<Result<Vec<_>, _>>()?;
             let incomplete = tx
-                .prepare(&incomplete_sql("", "?1"))?
-                .query_map([source_root], |row| row.get(0))?
+                .prepare(&incomplete_sql(&selected, "", "?4"))?
+                .query_map([project_root, identity, host, source_root], |row| {
+                    row.get(0)
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
             (declarations, references, incomplete)
         }
@@ -187,6 +226,12 @@ pub(crate) fn inventory(
             let version = registry::pg_version(&mut tx)?
                 .ok_or_else(|| std::io::Error::other("no cidx index in the PostgreSQL database"))?;
             require_current_version("PostgreSQL", version)?;
+            let selected = graph_registry_sql(
+                version,
+                "cidx_rust.",
+                ["$1::text", "$2::text", "$3::text"],
+                "$4::text",
+            );
             if let Some(source) = source {
                 let owner = tx.query_opt(
                     "SELECT host FROM cidx_rust.repository_registry WHERE root = $1",
@@ -196,8 +241,8 @@ pub(crate) fn inventory(
             }
             let references = tx
                 .query(
-                    &reference_sql("cidx_rust.", "$1::text", "$2::text", "chr(92)"),
-                    &[&symbol, &source_root],
+                    &reference_sql(&selected, "cidx_rust.", "$5::text", "$4::text", "chr(92)"),
+                    &[&project_root, &identity, &host, &source_root, &symbol],
                 )?
                 .iter()
                 .map(|row| {
@@ -220,8 +265,8 @@ pub(crate) fn inventory(
                 .collect();
             let declarations = tx
                 .query(
-                    &declaration_sql("cidx_rust.", "SELECT unnest($1::text[])"),
-                    &[&symbols],
+                    &declaration_sql(&selected, "cidx_rust.", "SELECT unnest($5::text[])"),
+                    &[&project_root, &identity, &host, &source_root, &symbols],
                 )?
                 .iter()
                 .map(|row| {
@@ -233,7 +278,10 @@ pub(crate) fn inventory(
                 })
                 .collect::<Result<Vec<_>, postgres::Error>>()?;
             let incomplete = tx
-                .query(&incomplete_sql("cidx_rust.", "$1::text"), &[&source_root])?
+                .query(
+                    &incomplete_sql(&selected, "cidx_rust.", "$4::text"),
+                    &[&project_root, &identity, &host, &source_root],
+                )?
                 .iter()
                 .map(|row| row.try_get(0))
                 .collect::<Result<Vec<_>, postgres::Error>>()?;

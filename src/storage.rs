@@ -2373,12 +2373,12 @@ pub(crate) mod shared_checks {
                 .is::<UpgradeRequired>()
         );
         assert!(
-            crate::cross_repo::report(target, 10, None)
+            crate::cross_repo::report(target, None, 10, None)
                 .unwrap_err()
                 .is::<UpgradeRequired>()
         );
         assert!(
-            crate::cross_repo::xref(target, "app", 10, true)
+            crate::cross_repo::xref(target, None, "app", 10, true)
                 .unwrap_err()
                 .is::<UpgradeRequired>()
         );

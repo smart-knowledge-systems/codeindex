@@ -109,18 +109,13 @@ fn worktrees_and_clones_share_the_primary_database_but_keep_checkout_snapshots()
             "remote",
             "add",
             "origin",
-            "https://example.invalid/team/repo.git",
+            "https://github.com/team/repo.git",
         ],
     );
     let clone = fixture.clone_repo();
     git(
         &clone,
-        &[
-            "remote",
-            "set-url",
-            "origin",
-            "git@example.invalid:team/repo",
-        ],
+        &["remote", "set-url", "origin", "git@github.com:team/repo"],
     );
     let database = fixture.main.join(DB);
     fixture.cidx(&fixture.main, &["init"]);
@@ -151,6 +146,25 @@ fn worktrees_and_clones_share_the_primary_database_but_keep_checkout_snapshots()
     assert!(!fixture.linked.join(DB).exists());
     assert!(!clone.join(DB).exists());
 
+    let db = database.to_str().unwrap();
+    fixture.cidx(
+        &fixture.main,
+        &[
+            "repo",
+            "--db",
+            db,
+            "add",
+            fixture.main.to_str().unwrap(),
+            "--name",
+            "example",
+        ],
+    );
+    let status = fixture.cidx(
+        &clone.join("src"),
+        &["status", "--json", "--db", db, "--repo", "example"],
+    );
+    assert_eq!(status["root"], clone.to_str().unwrap());
+
     let override_path = fixture
         .scratch
         .path()
@@ -170,6 +184,37 @@ fn worktrees_and_clones_share_the_primary_database_but_keep_checkout_snapshots()
     assert_eq!(
         fixture.config(&fixture.linked, &[])["database_path"]["value"],
         clone.join(DB).to_str().unwrap()
+    );
+}
+
+#[test]
+fn generic_ssh_origins_preserve_account_and_path() {
+    let fixture = Fixture::new();
+    let configure_origin = |root: &Path, origin: &str| {
+        git(root, &["config", "remote.origin.url", origin]);
+    };
+    let relative = "alice@example.invalid:team/repo.git";
+    configure_origin(&fixture.main, relative);
+    fixture.cidx(&fixture.main, &["init"]);
+
+    let clone = fixture.clone_repo();
+    for origin in [
+        "bob@example.invalid:team/repo.git",
+        "alice@example.invalid:/team/repo.git",
+        "ssh://alice@example.invalid/team/repo.git",
+        "https://example.invalid/team/repo.git",
+    ] {
+        configure_origin(&clone, origin);
+        assert_eq!(
+            fixture.config(&clone, &[])["database_path"]["value"],
+            clone.join(DB).to_str().unwrap(),
+            "{origin}"
+        );
+    }
+    configure_origin(&clone, relative);
+    assert_eq!(
+        fixture.config(&clone, &[])["database_path"]["value"],
+        fixture.main.join(DB).to_str().unwrap()
     );
 }
 

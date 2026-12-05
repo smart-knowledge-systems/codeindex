@@ -743,6 +743,18 @@ impl StoreArgs {
     fn locate(&self, path: &Path) -> Result<location::Location, Box<dyn Error>> {
         location::Location::open(path, self.db.as_deref(), self.postgres)
     }
+
+    fn locate_cross_repo(&self, path: Option<&Path>) -> Result<location::Location, Box<dyn Error>> {
+        let selected = location::select_root(path.unwrap_or_else(|| Path::new(".")), false)?;
+        if self.db.is_none() && !self.postgres {
+            hooks::worktree_top(&selected).map_err(|error| {
+                io::Error::other(format!(
+                    "{error}. Pass --db or --postgres outside a Git repository"
+                ))
+            })?;
+        }
+        self.locate(selected.path())
+    }
 }
 
 fn with_store<T>(
@@ -779,7 +791,8 @@ fn repository_path(
         return Err(io::Error::other("--repo requires --db or --postgres").into());
     }
     storage::registry::validate_name(name)?;
-    let location = location::Location::open(&path, db, postgres)?;
+    let root = location::select_root(&path, false)?;
+    let location = location::Location::open(root.path(), db, postgres)?;
     let entry = storage::registry::checkout_repositories(&location, false)?
         .into_iter()
         .find(|entry| entry.repository.name.eq_ignore_ascii_case(name))
@@ -1417,25 +1430,25 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
             limit,
             path,
             store,
-        } => with_store(
-            path.as_deref(),
-            store.db.as_deref(),
-            store.postgres,
-            |target| {
-                write_text(&cross_repo::xref(
-                    target,
-                    &symbol,
-                    limit,
-                    matches!(format, XrefFormat::Json),
-                )?)
-            },
-        ),
-        Command::CrossRepo { limit, path, store } => with_store(
-            path.as_deref(),
-            store.db.as_deref(),
-            store.postgres,
-            |target| write_report(&cross_repo::report(target, limit, None)?),
-        ),
+        } => {
+            let location = store.locate_cross_repo(path.as_deref())?;
+            write_text(&cross_repo::xref(
+                location.target(),
+                Some(&location),
+                &symbol,
+                limit,
+                matches!(format, XrefFormat::Json),
+            )?)
+        }
+        Command::CrossRepo { limit, path, store } => {
+            let location = store.locate_cross_repo(path.as_deref())?;
+            write_report(&cross_repo::report(
+                location.target(),
+                Some(&location),
+                limit,
+                None,
+            )?)
+        }
         Command::Graph {
             format,
             limit,
