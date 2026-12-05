@@ -97,6 +97,9 @@ enum Command {
         /// Replace the directory's stored model identity and whole snapshot when the model differs.
         #[arg(long, conflicts_with = "dry_run")]
         replace_model: bool,
+        /// Confirm a full rebuild of an existing snapshot without prompting.
+        #[arg(long, conflicts_with = "dry_run")]
+        yes: bool,
         #[command(flatten)]
         tokenizer: TokenizerOptions,
         #[command(flatten)]
@@ -1121,6 +1124,7 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
             db,
             postgres,
             replace_model,
+            yes,
             tokenizer,
             models,
         } => {
@@ -1135,7 +1139,7 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
             let models = ModelSettings::resolve(&models, tokenizer.model_dir.as_deref())?
                 .for_workload(model_settings::Workload::Sustained);
             let path = repository_path(path, repo.as_deref(), db.as_deref(), postgres)?;
-            write_index(path, db, postgres, replace_model, tokenizer, &models)
+            write_index(path, db, postgres, replace_model, yes, tokenizer, &models)
         }
         #[cfg(feature = "inference")]
         Command::Update {
@@ -1751,6 +1755,7 @@ fn write_index(
     db: Option<PathBuf>,
     postgres: bool,
     replace_model: bool,
+    yes: bool,
     tokenizer: TokenizerOptions,
     models: &ModelSettings,
 ) -> Result<(), Box<dyn Error>> {
@@ -1761,34 +1766,32 @@ fn write_index(
         .into());
     }
     let location = location::Location::open(&path, db.as_deref(), postgres)?;
+    let expected_generation = if yes {
+        None
+    } else {
+        let snapshot =
+            storage::read_state(location.target(), &location.key)?.and_then(|state| state.snapshot);
+        if snapshot.is_some() {
+            eprintln!(
+                "An index already exists for {}. A full rebuild re-embeds every eligible file. Use cidx update for an incremental refresh.",
+                location.key
+            );
+            local_commands::confirm_on_terminal("index rebuild")?;
+        }
+        Some(snapshot.map_or(0, |snapshot| snapshot.generation))
+    };
     location.claim_primary()?;
-    index_at(
+    let report = index_input::persist(
         &location,
         models,
         tokenizer.model_dir.as_deref(),
         tokenizer.max_tokens.map(usize::from),
-        replace_model,
-    )
-}
-
-#[cfg(feature = "inference")]
-fn index_at(
-    location: &location::Location,
-    models: &ModelSettings,
-    model_dir: Option<&Path>,
-    max_tokens: Option<usize>,
-    replace_model: bool,
-) -> Result<(), Box<dyn Error>> {
-    let report = index_input::persist(
-        location,
-        models,
-        model_dir,
-        max_tokens,
         if replace_model {
             storage::ModelPolicy::Replace
         } else {
             storage::ModelPolicy::RequireMatch
         },
+        expected_generation,
         timestamp::now_ms(),
     )?;
     write_report(&report)
@@ -2095,6 +2098,7 @@ fn unreachable_text(report: &storage::PruneReport) -> String {
 fn write_index(
     _: PathBuf,
     _: Option<PathBuf>,
+    _: bool,
     _: bool,
     _: bool,
     _: TokenizerOptions,

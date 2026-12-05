@@ -286,6 +286,24 @@ fn an_invalid_thread_count_fails_the_post_commit_update_before_it_writes() {
 }
 
 #[test]
+fn index_requires_confirmation_only_when_rebuilding() {
+    let fixture = Fixture::new();
+    succeeded(&fixture.cidx("index", &["--index-model", FULL]));
+    let before = fixture.snapshot();
+
+    let refusal = failed(&fixture.cidx("index", &["--index-model", FULL]));
+    assert!(refusal.contains("Use cidx update"), "{refusal}");
+    assert!(refusal.contains("Pass --yes"), "{refusal}");
+    assert_eq!(fixture.snapshot(), before);
+
+    succeeded(&fixture.cidx("index", &["--index-model", FULL, "--yes"]));
+    assert_eq!(
+        fixture.snapshot()["generation"].as_i64().unwrap(),
+        before["generation"].as_i64().unwrap() + 1
+    );
+}
+
+#[test]
 fn every_write_refuses_a_different_index_model_before_writing() {
     let fixture = Fixture::new();
     succeeded(&fixture.cidx("index", &["--index-model", FULL]));
@@ -295,7 +313,7 @@ fn every_write_refuses_a_different_index_model_before_writing() {
     git(&fixture.repository, &["commit", "-qam", "change"]);
     let mismatch = "the repository uses a different embedding model";
 
-    let index = failed(&fixture.cidx("index", &["--index-model", OTHER]));
+    let index = failed(&fixture.cidx("index", &["--index-model", OTHER, "--yes"]));
     assert!(index.contains(mismatch), "{index}");
     assert!(index.contains("--replace-model"), "{index}");
     let update = failed(&fixture.cidx("update", &["--index-model", OTHER]));

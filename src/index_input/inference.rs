@@ -307,12 +307,19 @@ pub(crate) fn persist(
     model_dir: Option<&Path>,
     max_tokens: Option<usize>,
     policy: ModelPolicy,
+    expected_generation: Option<i64>,
     written_at: i64,
 ) -> Result<IndexReport, Box<dyn Error>> {
     let (model, identity) = model::load_index(models, model_dir)?;
     let max_tokens = index_budget(max_tokens, model.max_tokens())?;
     persist_with(
-        location, &model, &identity, max_tokens, policy, None, written_at,
+        location,
+        &model,
+        &identity,
+        max_tokens,
+        policy,
+        expected_generation,
+        written_at,
     )
 }
 
@@ -337,7 +344,7 @@ pub(crate) fn persist_with(
         .map_or(0, |snapshot| snapshot.generation);
     if expected_generation.is_some_and(|expected| expected != base_generation) {
         return Err(io::Error::other(
-            "the index snapshot changed after setup planned the rebuild. Run cidx setup again",
+            "the index snapshot changed while the rebuild was being planned. Run the command again",
         )
         .into());
     }
@@ -1216,7 +1223,7 @@ mod tests {
             assert!(
                 error
                     .to_string()
-                    .contains("snapshot changed after setup planned the rebuild"),
+                    .contains("snapshot changed while the rebuild was being planned"),
                 "{error}"
             );
             assert_eq!(generation(&location), planned);
