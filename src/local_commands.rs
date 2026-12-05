@@ -45,7 +45,7 @@ impl LocalArgs {
 
     #[cfg(feature = "inference")]
     fn launch_args(&self) -> io::Result<Vec<String>> {
-        let root = location::select_root(&self.path, self.store.db.is_some())?;
+        let root = location::select_root(&self.path)?;
         let mut args = vec![
             "mcp".to_owned(),
             "--path".to_owned(),
@@ -147,7 +147,7 @@ struct ConfigReport {
 impl Config {
     pub(crate) fn run(self) -> Result<(), Box<dyn Error>> {
         let models = self.local.models()?;
-        let root = location::select_root(&self.local.path, self.local.store.db.is_some())?;
+        let root = location::select_root(&self.local.path)?;
         let key = root
             .path()
             .to_str()
@@ -848,8 +848,8 @@ impl Setup {
         identity: &storage::IndexIdentity,
     ) -> Result<(), Box<dyn Error>> {
         location.root.ensure_current()?;
-        location.claim_primary()?;
         crate::initialize(location.target())?;
+        location.claim_primary()?;
         write_text(&write_index(
             location, step, generation, max_tokens, model, identity,
         )?)?;
