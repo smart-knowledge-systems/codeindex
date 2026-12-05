@@ -68,6 +68,10 @@ impl Embedder {
         self.max_tokens
     }
 
+    pub(crate) fn batches_across_files(&self) -> bool {
+        matches!(&self.engine, Engine::Qqi(model) if model.device() == gemlet::QqiDevice::Mlx)
+    }
+
     pub(crate) fn embed(&self, inputs: &[Input<'_>]) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
         let result = match &self.engine {
             Engine::Full(model) => model.embed(inputs, OPTIONS)?,

@@ -45,6 +45,9 @@ pub(crate) trait DocumentModel {
     /// The longest input the model embeds, prompt and special tokens included.
     fn max_tokens(&self) -> usize;
     fn embed(&self, inputs: &[Input<'_>]) -> Result<Vec<Vec<f32>>, Box<dyn Error>>;
+    fn batches_across_files(&self) -> bool {
+        false
+    }
     /// Embeds each batch as one call and returns every input's vector in input order.
     fn embed_batches(&self, batches: &[Vec<Input<'_>>]) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
         let mut vectors = Vec::new();
@@ -68,6 +71,10 @@ impl DocumentModel for Embedder {
         Embedder::embed(self, inputs)
     }
 
+    fn batches_across_files(&self) -> bool {
+        Embedder::batches_across_files(self)
+    }
+
     fn embed_batches(&self, batches: &[Vec<Input<'_>>]) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
         Embedder::embed_batches(self, batches)
     }
@@ -78,30 +85,32 @@ impl DocumentModel for Embedder {
 struct Unembedded {
     /// Rows whose `embedding` stays empty until [`Unembedded::embed`].
     rows: Vec<IndexedEmbedding>,
-    /// Row ranges embedded in one call each. A batch never spans two files, so the full model,
-    /// whose vectors can depend on what shares their batch, sees the batches it always saw.
-    batches: Vec<Range<usize>>,
+    files: Vec<Range<usize>>,
 }
 
 impl Unembedded {
-    /// Adds one file's chunks, or the commit subjects, as batches of [`BATCH_SIZE`] rows.
     fn push(&mut self, rows: Vec<IndexedEmbedding>) {
         let start = self.rows.len();
         self.rows.extend(rows);
-        let end = self.rows.len();
-        self.batches.extend(
-            (start..end)
-                .step_by(BATCH_SIZE)
-                .map(|first| first..(first + BATCH_SIZE).min(end)),
-        );
+        self.files.push(start..self.rows.len());
     }
 
-    fn embed(self, model: &impl DocumentModel) -> Result<Vec<IndexedEmbedding>, Box<dyn Error>> {
-        let Self { mut rows, batches } = self;
-        let inputs: Vec<Vec<Input<'_>>> = batches
-            .iter()
-            .map(|batch| rows[batch.clone()].iter().map(document_input).collect())
-            .collect();
+    fn embed(
+        self,
+        model: &impl DocumentModel,
+        commits: Vec<IndexedEmbedding>,
+    ) -> Result<Vec<IndexedEmbedding>, Box<dyn Error>> {
+        let Self { mut rows, files } = self;
+        let chunk_count = rows.len();
+        rows.extend(commits);
+        let inputs: Vec<Vec<Input<'_>>> = batch_ranges(
+            &files,
+            chunk_count,
+            rows.len(),
+            model.batches_across_files(),
+        )
+        .map(|batch| rows[batch].iter().map(document_input).collect())
+        .collect();
         let vectors = model.embed_batches(&inputs)?;
         if vectors.len() != rows.len() {
             return Err(io::Error::other(
@@ -114,6 +123,31 @@ impl Unembedded {
         }
         Ok(rows)
     }
+}
+
+fn batch_ranges(
+    files: &[Range<usize>],
+    chunk_count: usize,
+    row_count: usize,
+    across_files: bool,
+) -> impl Iterator<Item = Range<usize>> {
+    // Preserve per-file groups for the full model because they can affect its vectors.
+    let (files, all_chunks) = if across_files {
+        (&[][..], Some(0..chunk_count))
+    } else {
+        (files, None)
+    };
+    let commits = chunk_count..row_count;
+    files
+        .iter()
+        .cloned()
+        .chain(all_chunks)
+        .chain(std::iter::once(commits))
+        .flat_map(|range| {
+            (range.start..range.end)
+                .step_by(BATCH_SIZE)
+                .map(move |start| start..(start + BATCH_SIZE).min(range.end))
+        })
 }
 
 /// The model input a row was made from: a chunk's text under its title, or a commit subject.
@@ -327,8 +361,7 @@ pub(crate) fn persist_with(
     let (commit_rows, skipped_commit_subjects) =
         subject_rows(model, commits::recent_pinned(root, super::RECENT_COMMITS)?)?;
     let commit_subjects_embedded = commit_rows.len();
-    unembedded.push(commit_rows);
-    let rows = unembedded.embed(model)?;
+    let rows = unembedded.embed(model, commit_rows)?;
     let write_set = WriteSet {
         full: true,
         files,
@@ -662,8 +695,7 @@ pub(crate) fn update(
         .collect();
     let (commit_rows, skipped_commit_subjects) = subject_rows(model, new_commits)?;
     let commit_subjects_embedded = commit_rows.len();
-    unembedded.push(commit_rows);
-    let rows = unembedded.embed(model)?;
+    let rows = unembedded.embed(model, commit_rows)?;
 
     let report = UpdateReport {
         files_embedded: files.iter().map(|file| file.path.clone()).collect(),
@@ -789,7 +821,7 @@ mod tests {
     }
 
     #[test]
-    fn pooled_rows_keep_per_file_batches_and_receive_their_own_vectors() {
+    fn pooled_rows_keep_commit_batches_separate_and_receive_their_own_vectors() {
         let mut unembedded = Unembedded::default();
         unembedded.push(
             (0..6)
@@ -798,14 +830,19 @@ mod tests {
         );
         unembedded.push(vec![unembedded_row("chunk", "b.rs", 0)]);
         unembedded.push(Vec::new());
-        unembedded.push(
-            (0..5)
-                .map(|hash| unembedded_row("commit", &format!("commit-{hash}"), 0))
-                .collect(),
+        let commits: Vec<_> = (0..5)
+            .map(|hash| unembedded_row("commit", &format!("commit-{hash}"), 0))
+            .collect();
+        assert_eq!(
+            batch_ranges(&unembedded.files, 7, 12, false).collect::<Vec<_>>(),
+            [0..4, 4..6, 6..7, 7..11, 11..12]
         );
-        assert_eq!(unembedded.batches, [0..4, 4..6, 6..7, 7..11, 11..12]);
+        assert_eq!(
+            batch_ranges(&unembedded.files, 7, 12, true).collect::<Vec<_>>(),
+            [0..4, 4..7, 7..11, 11..12]
+        );
 
-        let rows = unembedded.embed(&TextModel).unwrap();
+        let rows = unembedded.embed(&TextModel, commits).unwrap();
         assert_eq!(rows.len(), 12);
         for row in &rows {
             let expected = match row.kind {
@@ -866,7 +903,7 @@ mod tests {
                 .map(|ordinal| unembedded_row("chunk", "a.rs", ordinal))
                 .collect(),
         );
-        let Err(error) = unembedded.embed(&Broken::DropsAVector) else {
+        let Err(error) = unembedded.embed(&Broken::DropsAVector, Vec::new()) else {
             panic!("a missing vector must fail the pass");
         };
         assert_eq!(error.to_string(), COUNT_MISMATCH);
