@@ -154,29 +154,34 @@ pub(crate) fn repositories(target: Target<'_>) -> Result<Vec<RepositoryStatus>, 
     read_repositories(target, false, None)
 }
 
-struct CheckoutSelection<'a> {
-    root: &'a str,
-    identity: &'a str,
-    host: &'a str,
+pub(super) struct CheckoutSelection<'a> {
+    pub(super) root: &'a str,
+    pub(super) identity: &'a str,
+    pub(super) host: String,
+}
+
+impl<'a> CheckoutSelection<'a> {
+    pub(super) fn at(location: &'a Location) -> Option<Self> {
+        Some(Self {
+            root: &location.key,
+            identity: location.identity()?,
+            host: host().ok()?,
+        })
+    }
 }
 
 pub(crate) fn checkout_repositories(
     location: &Location,
     allow_absent: bool,
 ) -> Result<Vec<RepositoryStatus>, Box<dyn Error>> {
-    let host = location.identity().and_then(|_| host().ok());
-    let checkout = location
-        .identity()
-        .zip(host.as_deref())
-        .map(|(identity, host)| CheckoutSelection {
-            root: &location.key,
-            identity,
-            host,
-        });
-    read_repositories(location.target(), allow_absent, checkout)
+    read_repositories(
+        location.target(),
+        allow_absent,
+        CheckoutSelection::at(location),
+    )
 }
 
-fn registry_query(version: i32, schema: &str, parameters: [&str; 3], order: &str) -> String {
+pub(super) fn selected_registry_sql(version: i32, schema: &str, parameters: [&str; 3]) -> String {
     let identity = if version == 7 {
         "CAST(NULL AS TEXT) AS identity"
     } else {
@@ -192,7 +197,14 @@ fn registry_query(version: i32, schema: &str, parameters: [&str; 3], order: &str
                       AND NOT EXISTS (SELECT 1 FROM registry WHERE root = {checkout})
                  THEN {checkout} ELSE root END AS snapshot_root
              FROM registry
-         )
+         )"
+    )
+}
+
+fn registry_query(version: i32, schema: &str, parameters: [&str; 3], order: &str) -> String {
+    let selected = selected_registry_sql(version, schema, parameters);
+    format!(
+        "{selected}
          SELECT rr.name, rr.root, rr.host, rr.added_at, rr.identity, rr.snapshot_root,
                 r.root IS NOT NULL, r.revision, r.indexed_files, r.eligible_files
          FROM selected rr LEFT JOIN {schema}repositories r ON rr.snapshot_root = r.root
@@ -224,7 +236,7 @@ fn read_repositories(
 ) -> Result<Vec<RepositoryStatus>, Box<dyn Error>> {
     let root = checkout.as_ref().map(|checkout| checkout.root);
     let identity = checkout.as_ref().map(|checkout| checkout.identity);
-    let host = checkout.as_ref().map(|checkout| checkout.host);
+    let host = checkout.as_ref().map(|checkout| checkout.host.as_str());
     match target {
         Target::Sqlite(path) => {
             if allow_absent && !resolve_sqlite_search_path(path)?.try_exists()? {
@@ -721,7 +733,7 @@ pub(super) mod tests {
                 Some(CheckoutSelection {
                     root: checkout,
                     identity: clone.identity.as_deref().unwrap(),
-                    host: &host,
+                    host: host.clone(),
                 }),
             )
             .unwrap();
@@ -750,20 +762,21 @@ pub(super) mod tests {
                     .report(target, Some(&host), include_status);
             assert_eq!(own["root"], local.root);
         }
-        let inventory = storage::cross_repo::inventory(target, None, None).unwrap();
+        let inventory = storage::cross_repo::inventory(target, None, None, None).unwrap();
         let candidates: std::collections::BTreeSet<_> = inventory
             .references
             .iter()
             .map(|reference| reference.target.as_str())
             .collect();
         assert_eq!(candidates, ["helper", "pkg::another", "pkg::helper"].into());
-        let edges = crate::cross_repo::report(target, 1, None).unwrap();
+        let edges = crate::cross_repo::report(target, None, 1, None).unwrap();
         assert_eq!(edges["total"], 3);
         assert_eq!(edges["edges"][0]["target_repo"], "registry-remote");
         assert_eq!(edges["edges"][0]["provenance"], "cross_repo");
         let scoped = |root, in_project| {
             crate::cross_repo::report(
                 target,
+                None,
                 1,
                 Some(storage::cross_repo::SourceRoot {
                     root,
@@ -779,7 +792,7 @@ pub(super) mod tests {
         assert_eq!(scoped(foreign, true).unwrap_err().to_string(), missing);
         let xref = |symbol| {
             serde_json::from_str::<serde_json::Value>(
-                &crate::cross_repo::xref(target, symbol, 10, true).unwrap(),
+                &crate::cross_repo::xref(target, None, symbol, 10, true).unwrap(),
             )
             .unwrap()
         };

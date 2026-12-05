@@ -824,7 +824,7 @@ fn run(
                     host,
                     in_project: root == &location.key,
                 });
-            crate::cross_repo::report(location.target(), limit, source)
+            crate::cross_repo::report(location.target(), Some(location), limit, source)
         })(),
         Work::ListRepositories => (|| {
             scope.ensure_current()?;
