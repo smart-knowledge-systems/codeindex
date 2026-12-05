@@ -26,7 +26,7 @@ fn opens_a_rust_index_twice_and_rejects_an_unrelated_database() {
         );
         let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
         assert_eq!(report["backend"], "sqlite");
-        assert_eq!(report["schema_version"], 8);
+        assert_eq!(report["schema_version"], 9);
     }
 
     let unrelated = scratch.path().join("unrelated.db");
@@ -57,7 +57,7 @@ fn rejects_current_version_metadata_without_snapshot_tables() {
     connection
         .execute_batch(include_str!("../migrations/0001_index_metadata.sqlite.sql"))
         .unwrap();
-    connection.pragma_update(None, "user_version", 8).unwrap();
+    connection.pragma_update(None, "user_version", 9).unwrap();
     let result = initialize(&index);
     assert!(!result.status.success());
     assert!(result.stdout.is_empty());

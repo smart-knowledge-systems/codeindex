@@ -556,7 +556,7 @@ impl Setup {
                 return Ok(());
             }
             if !self.yes {
-                confirm_on_terminal()?;
+                confirm_on_terminal("setup")?;
             }
             self.apply(&location, plan)
         }
@@ -909,25 +909,25 @@ fn write_index(
 }
 
 #[cfg(feature = "inference")]
-fn confirm_on_terminal() -> io::Result<()> {
+pub(crate) fn confirm_on_terminal(action: &str) -> io::Result<()> {
     let stdin = io::stdin();
     if !stdin.is_terminal() {
-        return Err(io::Error::other(
-            "setup requires a terminal for confirmation. Pass --yes to continue",
-        ));
+        return Err(io::Error::other(format!(
+            "{action} requires a terminal for confirmation. Pass --yes to continue"
+        )));
     }
-    confirm(&mut stdin.lock(), &mut io::stderr().lock())
+    confirm(action, &mut stdin.lock(), &mut io::stderr().lock())
 }
 
 #[cfg(feature = "inference")]
-fn confirm(input: &mut impl io::BufRead, prompt: &mut impl Write) -> io::Result<()> {
-    write!(prompt, "Continue with setup? [y/N] ")?;
+fn confirm(action: &str, input: &mut impl io::BufRead, prompt: &mut impl Write) -> io::Result<()> {
+    write!(prompt, "Continue with {action}? [y/N] ")?;
     prompt.flush()?;
     let mut answer = String::new();
     input.read_line(&mut answer)?;
     match answer.trim().to_ascii_lowercase().as_str() {
         "y" | "yes" => Ok(()),
-        _ => Err(io::Error::other("setup cancelled")),
+        _ => Err(io::Error::other(format!("{action} cancelled"))),
     }
 }
 
@@ -1154,12 +1154,12 @@ mod tests {
             ("", false),
         ] {
             let mut prompt = Vec::new();
-            let result = confirm(&mut answer.as_bytes(), &mut prompt);
+            let result = confirm("index rebuild", &mut answer.as_bytes(), &mut prompt);
             assert_eq!(result.is_ok(), accepted, "{answer:?}");
             if let Err(error) = result {
-                assert_eq!(error.to_string(), "setup cancelled");
+                assert_eq!(error.to_string(), "index rebuild cancelled");
             }
-            assert_eq!(prompt, b"Continue with setup? [y/N] ");
+            assert_eq!(prompt, b"Continue with index rebuild? [y/N] ");
         }
     }
 

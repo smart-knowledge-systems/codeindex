@@ -63,7 +63,7 @@ pub(crate) struct SnapshotState {
     pub(crate) chunk_files: u64,
     /// The chunk counts the file state records, which equal `chunks` in a consistent snapshot.
     pub(crate) file_chunks: u64,
-    /// Counts the root's snapshot writes, so a write can tell that another landed after it read.
+    /// The database-wide generation assigned to the last snapshot write.
     #[cfg_attr(
         not(any(feature = "inference", test)),
         expect(dead_code, reason = "only index and update writes compare generations")
