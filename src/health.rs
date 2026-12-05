@@ -176,9 +176,9 @@ pub(crate) fn status(location: &Location) -> Result<StatusReport, Box<dyn Error>
         head,
         &live,
     );
-    report.repo = storage::registry::project_repositories(location.target())?
+    report.repo = storage::registry::checkout_repositories(location, true)?
         .into_iter()
-        .find(|entry| entry.repository.root == location.key)
+        .find(|entry| entry.snapshot_root == location.key)
         .map(|entry| entry.repository.name);
     Ok(report)
 }

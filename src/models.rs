@@ -218,13 +218,8 @@ impl Cache {
     }
 
     fn kind_from_env(kind: &'static str) -> io::Result<Self> {
-        let data_dir = match env::var_os("CIDX_DATA_DIR") {
-            Some(path) if path.is_empty() => return Err(invalid("CIDX_DATA_DIR is empty")),
-            Some(path) => PathBuf::from(path),
-            None => platform_data_dir()?.join("cidx"),
-        };
         Ok(Self {
-            data_dir: std::path::absolute(data_dir)?,
+            data_dir: data_directory()?,
             kind,
         })
     }
@@ -742,6 +737,14 @@ fn sync_dir(path: &Path) -> io::Result<()> {
 #[cfg(not(unix))]
 fn sync_dir(_: &Path) -> io::Result<()> {
     Ok(())
+}
+
+pub(crate) fn data_directory() -> io::Result<PathBuf> {
+    match env::var_os("CIDX_DATA_DIR") {
+        Some(path) if path.is_empty() => Err(invalid("CIDX_DATA_DIR is empty")),
+        Some(path) => std::path::absolute(path),
+        None => Ok(platform_data_dir()?.join("cidx")),
+    }
 }
 
 fn platform_data_dir() -> io::Result<PathBuf> {

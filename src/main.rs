@@ -68,12 +68,15 @@ enum Command {
     },
     /// Initialize a Rust index database.
     Init {
-        /// Local SQLite database path (default: .cidx-rust.db).
-        #[arg(long, conflicts_with = "postgres")]
+        /// Local SQLite database path (default: .cidx-rust.db in the main checkout).
+        #[arg(long, conflicts_with_all = ["postgres", "primary"])]
         db: Option<PathBuf>,
         /// Use the local PostgreSQL socket configured in CIDX_DATABASE_URL.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "primary")]
         postgres: bool,
+        /// Designate this Git checkout as the home of the repo's default SQLite database.
+        #[arg(long)]
+        primary: bool,
     },
     /// Embed eligible repository sources and recent commit subjects.
     Index {
@@ -85,7 +88,7 @@ enum Command {
         /// Analyze index inputs locally with the full model's tokenizer.
         #[arg(long, conflicts_with_all = MODEL_FLAGS)]
         dry_run: bool,
-        /// Local SQLite index path (default: .cidx-rust.db under the selected directory).
+        /// Local SQLite index path (default: .cidx-rust.db in the main checkout).
         #[arg(long, conflicts_with_all = ["postgres", "dry_run"])]
         db: Option<PathBuf>,
         /// Use the local PostgreSQL socket configured in CIDX_DATABASE_URL.
@@ -728,7 +731,7 @@ enum RepoCommand {
 
 #[derive(Args)]
 struct StoreArgs {
-    /// SQLite index path (default: .cidx-rust.db under the selected directory).
+    /// SQLite index path (default: .cidx-rust.db in the main checkout).
     #[arg(long, conflicts_with = "postgres")]
     db: Option<PathBuf>,
     /// Use the local PostgreSQL socket configured in CIDX_DATABASE_URL.
@@ -739,6 +742,18 @@ struct StoreArgs {
 impl StoreArgs {
     fn locate(&self, path: &Path) -> Result<location::Location, Box<dyn Error>> {
         location::Location::open(path, self.db.as_deref(), self.postgres)
+    }
+
+    fn locate_cross_repo(&self, path: Option<&Path>) -> Result<location::Location, Box<dyn Error>> {
+        let selected = location::select_root(path.unwrap_or_else(|| Path::new(".")))?;
+        if self.db.is_none() && !self.postgres {
+            hooks::worktree_top(&selected).map_err(|error| {
+                io::Error::other(format!(
+                    "{error}. Pass --db or --postgres outside a Git repository"
+                ))
+            })?;
+        }
+        self.locate(selected.path())
     }
 }
 
@@ -753,20 +768,15 @@ fn with_store<T>(
     } else if let Some(db) = db {
         run(storage::Target::Sqlite(db))
     } else {
-        let selected = walker::ScanRoot::open(path.unwrap_or_else(|| Path::new(".")))?;
-        let top = hooks::worktree_top(&selected).map_err(|error| {
+        let selected = location::select_root(path.unwrap_or_else(|| Path::new(".")))?;
+        hooks::worktree_top(&selected).map_err(|error| {
             io::Error::other(format!(
                 "{error}. Pass --db or --postgres outside a Git repository"
             ))
         })?;
-        let directory = if path.is_some() {
-            selected.path()
-        } else {
-            &top
-        };
-        run(storage::Target::Sqlite(
-            &directory.join(location::DEFAULT_SQLITE_NAME),
-        ))
+        run(storage::Target::Sqlite(&location::default_sqlite_path(
+            &selected,
+        )?))
     }
 }
 
@@ -780,12 +790,14 @@ fn repository_path(
     if db.is_none() && !postgres {
         return Err(io::Error::other("--repo requires --db or --postgres").into());
     }
-    with_store(None, db, postgres, |target| {
-        Ok(storage::registry::named(target, name)?
-            .repository
-            .root
-            .into())
-    })
+    storage::registry::validate_name(name)?;
+    let root = location::select_root(&path)?;
+    let location = location::Location::open(root.path(), db, postgres)?;
+    let entry = storage::registry::checkout_repositories(&location, false)?
+        .into_iter()
+        .find(|entry| entry.repository.name.eq_ignore_ascii_case(name))
+        .ok_or_else(|| io::Error::other(format!("repository '{name}' is not registered")))?;
+    Ok(entry.snapshot_root.into())
 }
 
 fn run_repo(target: storage::Target<'_>, command: RepoCommand) -> Result<(), Box<dyn Error>> {
@@ -811,10 +823,11 @@ fn run_repo(target: storage::Target<'_>, command: RepoCommand) -> Result<(), Box
                     .to_owned(),
                 host: registry::host()?,
                 added_at: timestamp::now_ms(),
+                identity: location::checkout_identity(root.path()),
             };
             root.ensure_current()?;
             registry::register(target, &repository, force)?;
-            write_report(&repository)
+            write_report(&registry::named(target, &repository.name)?.repository)
         }
         RepoCommand::Status { name: Some(name) } => {
             let local_host = if matches!(target, storage::Target::Postgres(_)) {
@@ -877,7 +890,7 @@ struct SearchArgs {
     /// Scan root used when indexing.
     #[arg(long, default_value = ".")]
     path: PathBuf,
-    /// SQLite database path (default: .cidx-rust.db under the selected directory).
+    /// SQLite database path (default: .cidx-rust.db in the main checkout).
     #[arg(long, conflicts_with = "postgres")]
     db: Option<PathBuf>,
     /// Use the local PostgreSQL socket configured in CIDX_DATABASE_URL.
@@ -1095,16 +1108,24 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
             };
             write_report(&output)
         }
-        Command::Init { db, postgres } => {
+        Command::Init {
+            db,
+            postgres,
+            primary,
+        } => {
             if postgres {
                 write_report(&initialize(storage::Target::Postgres(
                     &location::database_url()?,
                 ))?)
+            } else if let Some(db) = db {
+                write_report(&initialize(storage::Target::Sqlite(&db))?)
+            } else if primary {
+                write_report(&location::initialize_primary(Path::new("."))?)
             } else {
-                let db = db
-                    .as_deref()
-                    .unwrap_or_else(|| Path::new(location::DEFAULT_SQLITE_NAME));
-                write_report(&initialize(storage::Target::Sqlite(db))?)
+                let location = location::Location::open(Path::new("."), None, false)?;
+                let report = initialize(location.target())?;
+                location.claim_primary()?;
+                write_report(&report)
             }
         }
         Command::Index {
@@ -1122,7 +1143,8 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
                     .require_full_index("index --dry-run")?;
                 let max_tokens = tokenizer.full_budget();
                 let tokenizer = tokenizer.load()?;
-                return write_report(&index_input::preview(&path, &tokenizer, max_tokens)?);
+                let root = location::select_root(&path)?;
+                return write_report(&index_input::preview(root.path(), &tokenizer, max_tokens)?);
             }
             let models = ModelSettings::resolve(&models, tokenizer.model_dir.as_deref())?
                 .for_workload(model_settings::Workload::Sustained);
@@ -1282,17 +1304,22 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
                     "prune {flag} requires --force unless --dry-run is set because paths are checked on this machine"
                 )).into());
             }
-            let key = prune_key(&path)?;
+            let location = path.is_dir().then(|| store.locate(&path)).transpose()?;
+            let key = match &location {
+                Some(location) => location.key.clone(),
+                None => prune_key(&path)?,
+            };
             let db = store
                 .db
-                .clone()
-                .unwrap_or_else(|| Path::new(&key).join(location::DEFAULT_SQLITE_NAME));
+                .or_else(|| location.as_ref()?.sqlite_path().map(Path::to_owned));
             let connection;
             let target = if store.postgres {
                 connection = location::database_url()?;
                 storage::Target::Postgres(&connection)
             } else {
-                storage::Target::Sqlite(&db)
+                storage::Target::Sqlite(db.as_deref().ok_or_else(|| {
+                    io::Error::other("the checkout is gone; pass --db for its index")
+                })?)
             };
             let scope = storage::PruneScope {
                 root: (!all_roots).then_some(key.as_str()),
@@ -1404,25 +1431,25 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
             limit,
             path,
             store,
-        } => with_store(
-            path.as_deref(),
-            store.db.as_deref(),
-            store.postgres,
-            |target| {
-                write_text(&cross_repo::xref(
-                    target,
-                    &symbol,
-                    limit,
-                    matches!(format, XrefFormat::Json),
-                )?)
-            },
-        ),
-        Command::CrossRepo { limit, path, store } => with_store(
-            path.as_deref(),
-            store.db.as_deref(),
-            store.postgres,
-            |target| write_report(&cross_repo::report(target, limit, None)?),
-        ),
+        } => {
+            let location = store.locate_cross_repo(path.as_deref())?;
+            write_text(&cross_repo::xref(
+                location.target(),
+                Some(&location),
+                &symbol,
+                limit,
+                matches!(format, XrefFormat::Json),
+            )?)
+        }
+        Command::CrossRepo { limit, path, store } => {
+            let location = store.locate_cross_repo(path.as_deref())?;
+            write_report(&cross_repo::report(
+                location.target(),
+                Some(&location),
+                limit,
+                None,
+            )?)
+        }
         Command::Graph {
             format,
             limit,
@@ -1748,6 +1775,7 @@ fn write_index(
         .into());
     }
     let location = location::Location::open(&path, db.as_deref(), postgres)?;
+    location.claim_primary()?;
     index_at(
         &location,
         models,
@@ -1958,8 +1986,7 @@ fn installed(model: &model_settings::ModelRef) -> Result<String, String> {
     }
 }
 
-/// What a post-commit hook runs for this location. A default SQLite index stays unnamed so each
-/// worktree that commits updates the index under its own directory.
+/// Leave the default SQLite path out of the hook so updates follow a new primary checkout.
 fn hook_spec(
     location: &location::Location,
     store: &StoreArgs,
