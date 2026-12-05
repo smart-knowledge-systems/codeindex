@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::error::Error;
 use std::fs;
 use std::io::{self, Write};
@@ -42,10 +43,9 @@ pub(crate) fn database_url() -> io::Result<String> {
         .map_err(|_| io::Error::other("--postgres requires CIDX_DATABASE_URL"))
 }
 
-pub(crate) fn select_root(path: &Path, exact: bool) -> io::Result<ScanRoot> {
+pub(crate) fn select_root(path: &Path) -> io::Result<ScanRoot> {
     let root = ScanRoot::open(path)?;
-    if !exact
-        && path == Path::new(".")
+    if path == Path::new(".")
         && let Ok(top) = hooks::worktree_top(&root)
     {
         root.ensure_current()?;
@@ -59,21 +59,22 @@ impl Checkout {
         if hooks::worktree_top(root).ok().as_deref() != Some(root.path()) {
             return Ok(None);
         }
-        let main = main_worktree(root)?;
+        let worktrees = Worktrees::at(root)?;
         let (identity, sqlite_home) = match read_origin(root)? {
             Some(Origin::Remote(identity)) => (identity, SqliteHome::Registered { fallback: None }),
-            Some(Origin::Local(path)) => local_origin(&path)?,
+            Some(Origin::Local(path)) => local_origin(path)?,
             None => {
-                let identity = match &main {
-                    Some(main) => format!("local:{}", main.display()),
-                    None => format!("git:{}", hooks::git_common_dir(root)?.display()),
+                let home = if worktrees.separate {
+                    SqliteHome::Registered { fallback: None }
+                } else {
+                    SqliteHome::Main
                 };
-                (identity, SqliteHome::Main)
+                (local_identity(&worktrees.anchor), home)
             }
         };
         Ok(Some(Self {
             identity: sha256_hex(identity.as_bytes()),
-            main,
+            main: worktrees.main,
             sqlite_home,
         }))
     }
@@ -119,7 +120,7 @@ impl Checkout {
 
     fn main_root(&self) -> io::Result<&Path> {
         self.main.as_deref().ok_or_else(|| {
-            io::Error::other("the main Git repository is bare. Use --db or --postgres, or designate a standalone checkout with cidx init --primary")
+            io::Error::other("the main Git checkout could not be located. Run cidx init --primary in the main or standalone checkout, or use --db or --postgres")
         })
     }
 
@@ -142,19 +143,44 @@ impl Checkout {
     }
 }
 
-fn main_worktree(root: &ScanRoot) -> Result<Option<PathBuf>, Box<dyn Error>> {
-    let worktrees = commits::git_pinned(root, &["worktree", "list", "--porcelain", "-z"])?;
-    let output = std::str::from_utf8(&worktrees.stdout)?;
-    let mut fields = output.split('\0');
-    let main = fields
-        .next()
-        .and_then(|entry| entry.strip_prefix("worktree "))
-        .filter(|_| worktrees.status.success())
-        .ok_or_else(|| io::Error::other("could not identify the main Git worktree"))?;
-    let bare = fields
-        .take_while(|field| !field.is_empty())
-        .any(|field| field == "bare");
-    Ok((!bare).then(|| PathBuf::from(main)))
+struct Worktrees {
+    anchor: PathBuf,
+    main: Option<PathBuf>,
+    separate: bool,
+}
+
+impl Worktrees {
+    fn at(root: &ScanRoot) -> Result<Self, Box<dyn Error>> {
+        let worktrees = commits::git_pinned(root, &["worktree", "list", "--porcelain", "-z"])?;
+        let output = std::str::from_utf8(&worktrees.stdout)?;
+        let mut fields = output.split('\0');
+        let first = fields
+            .next()
+            .and_then(|entry| entry.strip_prefix("worktree "))
+            .filter(|_| worktrees.status.success())
+            .ok_or_else(|| io::Error::other("could not identify the main Git worktree"))?;
+        let anchor = PathBuf::from(first);
+        let common = hooks::git_common_dir(root)?;
+        let separate = anchor == common;
+        let bare = fields
+            .take_while(|field| !field.is_empty())
+            .any(|field| field == "bare");
+        let main = if bare {
+            None
+        } else if !separate {
+            Some(anchor.clone())
+        } else if hooks::git_dir(root)? == common {
+            // Git lists the metadata path first for a main checkout with a separate Git directory.
+            Some(root.path().to_owned())
+        } else {
+            None
+        };
+        Ok(Self {
+            anchor,
+            main,
+            separate,
+        })
+    }
 }
 
 fn read_origin(root: &ScanRoot) -> Result<Option<Origin>, Box<dyn Error>> {
@@ -169,26 +195,41 @@ fn read_origin(root: &ScanRoot) -> Result<Option<Origin>, Box<dyn Error>> {
     ))
 }
 
-fn local_origin(path: &Path) -> Result<(String, SqliteHome), Box<dyn Error>> {
-    if let Ok(root) = ScanRoot::open(path)
-        && hooks::worktree_top(&root).ok().as_deref() == Some(root.path())
-        && let Some(main) = main_worktree(&root)?
-    {
-        if let Some(Origin::Remote(identity)) = read_origin(&root)? {
-            return Ok((
-                identity,
-                SqliteHome::Registered {
-                    fallback: Some(main),
-                },
-            ));
+fn local_identity(path: &Path) -> String {
+    format!("local:{}", path.display())
+}
+
+fn local_origin(mut path: PathBuf) -> Result<(String, SqliteHome), Box<dyn Error>> {
+    let mut visited = HashSet::new();
+    while let Ok(root) = ScanRoot::open(&path) {
+        if !visited.insert(path.clone()) {
+            return Err(io::Error::other("local Git origins form a cycle").into());
         }
-        return Ok((
-            format!("local:{}", main.display()),
-            SqliteHome::LocalOrigin(main),
-        ));
+        if hooks::worktree_top(&root).ok().as_deref() != Some(root.path()) {
+            break;
+        }
+        let worktrees = Worktrees::at(&root)?;
+        match read_origin(&root)? {
+            Some(Origin::Remote(identity)) => {
+                return Ok((
+                    identity,
+                    SqliteHome::Registered {
+                        fallback: worktrees.main,
+                    },
+                ));
+            }
+            Some(Origin::Local(next)) => path = next,
+            None => {
+                let home = match (worktrees.separate, worktrees.main) {
+                    (false, Some(main)) => SqliteHome::LocalOrigin(main),
+                    (_, main) => SqliteHome::Registered { fallback: main },
+                };
+                return Ok((local_identity(&worktrees.anchor), home));
+            }
+        }
     }
     Ok((
-        format!("local:{}", path.display()),
+        local_identity(&path),
         SqliteHome::Registered { fallback: None },
     ))
 }
@@ -250,7 +291,10 @@ fn normalize_origin(origin: &str, root: &Path) -> Option<Origin> {
             _ => "",
         };
         let host = host.strip_suffix(default_port).unwrap_or(&host);
-        return web_origin(host, path);
+        if host == "github.com" && matches!(scheme, "http" | "https") {
+            return web_origin(host, path);
+        }
+        return Some(Origin::Remote(format!("{scheme}://{host}/{path}")));
     }
     if matches!(scheme, "" | "file") {
         return Some(Origin::Local(root.join(address).canonicalize().ok()?));
@@ -283,7 +327,7 @@ impl Location {
         db: Option<&Path>,
         postgres: bool,
     ) -> Result<Self, Box<dyn Error>> {
-        let root = select_root(path, db.is_some())?;
+        let root = select_root(path)?;
         let key = root
             .path()
             .to_str()
@@ -336,6 +380,7 @@ impl Location {
             self.root.ensure_current()?;
             let primary = db.parent().expect("resolved database parent");
             if !checkout.mapping()?.try_exists()? {
+                storage::init_sqlite(db)?;
                 checkout.record(primary, false)?;
             }
             if checkout.designated_root(self.root.path())? != primary {
@@ -349,7 +394,7 @@ impl Location {
 }
 
 pub(crate) fn initialize_primary(path: &Path) -> Result<storage::InitReport, Box<dyn Error>> {
-    let root = select_root(path, false)?;
+    let root = select_root(path)?;
     let checkout = Checkout::at(&root)?
         .ok_or_else(|| io::Error::other("--primary requires a Git checkout"))?;
     if checkout.main_root()? != root.path() {

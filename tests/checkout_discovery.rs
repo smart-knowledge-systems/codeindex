@@ -82,14 +82,16 @@ impl Fixture {
         clone
     }
 
+    fn run(&self, directory: &Path, args: &[&str]) -> Output {
+        isolated(env!("CARGO_BIN_EXE_cidx"), directory)
+            .env("CIDX_DATA_DIR", self.scratch.path().join("cidx-data"))
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
     fn cidx(&self, directory: &Path, args: &[&str]) -> Value {
-        let stdout = succeeded(
-            isolated(env!("CARGO_BIN_EXE_cidx"), directory)
-                .env("CIDX_DATA_DIR", self.scratch.path().join("cidx-data"))
-                .args(args)
-                .output()
-                .unwrap(),
-        );
+        let stdout = succeeded(self.run(directory, args));
         serde_json::from_slice(&stdout).unwrap()
     }
 
@@ -165,6 +167,43 @@ fn worktrees_and_clones_share_the_primary_database_but_keep_checkout_snapshots()
     );
     assert_eq!(status["root"], clone.to_str().unwrap());
 
+    #[cfg(feature = "inference")]
+    {
+        connection
+            .execute(
+                "INSERT INTO repositories (root, backend, fingerprint, dimensions)
+                 VALUES (?1, 'fixture', 'test', 2)",
+                [clone.to_str().unwrap()],
+            )
+            .unwrap();
+        connection
+            .execute("UPDATE repositories SET rules_sha256 = 'rules'", [])
+            .unwrap();
+        for (checkout, path) in [(&fixture.main, "main.rs"), (&clone, "clone.rs")] {
+            connection
+                .execute(
+                    "INSERT INTO files (root, path, sha256, chunks, indexed_at)
+                     VALUES (?1, ?2, 'fixture', 1, 1000)",
+                    rusqlite::params![checkout.to_str().unwrap(), path],
+                )
+                .unwrap();
+        }
+        let changed = fixture.cidx(
+            &clone.join("src"),
+            &[
+                "search-changed",
+                "--db",
+                db,
+                "--scope",
+                "example",
+                "--changed-since",
+                "1970-01-01",
+            ],
+        );
+        assert_eq!(changed["files"][0]["path"], "clone.rs");
+        assert_eq!(changed["files"][0]["in_project"], true);
+    }
+
     let override_path = fixture
         .scratch
         .path()
@@ -177,6 +216,9 @@ fn worktrees_and_clones_share_the_primary_database_but_keep_checkout_snapshots()
         override_path.to_str().unwrap()
     );
     assert_eq!(config["database_path"]["source"], "--db");
+
+    let health = fixture.cidx(&fixture.main.join("src"), &["health", "--db", db]);
+    assert_eq!(health["indexed"], true);
 
     fixture.cidx(&clone, &["init", "--primary"]);
     assert!(clone.join(DB).is_file());
@@ -219,6 +261,60 @@ fn generic_ssh_origins_preserve_account_and_path() {
 }
 
 #[test]
+fn generic_web_origins_preserve_transport_and_repository_path() {
+    let fixture = Fixture::new();
+    let source = "https://example.invalid/team/repo.git";
+    git(&fixture.main, &["config", "remote.origin.url", source]);
+    fixture.cidx(&fixture.main, &["init"]);
+
+    let clone = fixture.clone_repo();
+    for origin in [
+        "http://example.invalid/team/repo.git",
+        "git://example.invalid/team/repo.git",
+        "https://example.invalid/team/repo",
+    ] {
+        git(&clone, &["config", "remote.origin.url", origin]);
+        assert_eq!(
+            fixture.config(&clone, &[])["database_path"]["value"],
+            clone.join(DB).to_str().unwrap(),
+            "{origin}"
+        );
+    }
+}
+
+#[test]
+fn failed_init_leaves_other_clones_free_to_initialize_the_primary() {
+    let fixture = Fixture::new();
+    let clone = fixture.clone_repo();
+    for checkout in [&fixture.main, &clone] {
+        git(
+            checkout,
+            &[
+                "config",
+                "remote.origin.url",
+                "https://example.invalid/team/repo.git",
+            ],
+        );
+    }
+
+    let rejected = fixture.main.join(DB);
+    rusqlite::Connection::open(&rejected)
+        .unwrap()
+        .execute_batch("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    let failed = fixture.run(&fixture.main, &["init"]);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("does not belong to cidx"));
+
+    fixture.cidx(&clone, &["init"]);
+    assert!(clone.join(DB).is_file());
+    assert_eq!(
+        fixture.config(&fixture.main, &[])["database_path"]["value"],
+        clone.join(DB).to_str().unwrap()
+    );
+}
+
+#[test]
 fn a_worktree_without_a_remote_and_its_local_clone_find_the_main_database() {
     let fixture = Fixture::new();
     fixture.cidx(&fixture.linked.join("src"), &["init"]);
@@ -229,6 +325,73 @@ fn a_worktree_without_a_remote_and_its_local_clone_find_the_main_database() {
     let clone = fixture.clone_repo();
     fixture.cidx(&clone, &["init"]);
     assert!(!clone.join(DB).exists());
+
+    let chained = fixture.main.with_file_name("chained");
+    git(
+        fixture.main.parent().unwrap(),
+        &["clone", "-q", "clone", "chained"],
+    );
+    fixture.cidx(&chained, &["init"]);
+    assert_eq!(
+        fixture.config(&chained, &[])["database_path"]["value"],
+        fixture.main.join(DB).to_str().unwrap()
+    );
+    assert!(!clone.join(DB).exists());
+}
+
+#[test]
+fn a_bare_repos_worktree_finds_its_designated_standalone_clone() {
+    let fixture = Fixture::new();
+    let root = fixture.main.parent().unwrap();
+    git(root, &["clone", "-q", "--bare", "main", "bare.git"]);
+    git(
+        &root.join("bare.git"),
+        &["config", "--unset", "remote.origin.url"],
+    );
+    git(
+        &root.join("bare.git"),
+        &["worktree", "add", "-q", "--detach", "../bare-linked"],
+    );
+    git(root, &["clone", "-q", "bare.git", "standalone"]);
+    let standalone = root.join("standalone");
+    fixture.cidx(&standalone, &["init", "--primary"]);
+    assert_eq!(
+        fixture.config(&root.join("bare-linked"), &[])["database_path"]["value"],
+        standalone.join(DB).to_str().unwrap()
+    );
+}
+
+#[test]
+fn a_checkout_with_a_separate_git_dir_keeps_the_database_in_the_checkout() {
+    let fixture = Fixture::new();
+    let root = fixture.main.parent().unwrap();
+    let checkout = root.join("separate-checkout");
+    let metadata = root.join("separate-metadata");
+    git(
+        root,
+        &[
+            "clone",
+            "-q",
+            "--separate-git-dir",
+            metadata.to_str().unwrap(),
+            "main",
+            checkout.to_str().unwrap(),
+        ],
+    );
+    git(&checkout, &["remote", "remove", "origin"]);
+    assert_eq!(
+        fixture.config(&checkout, &[])["database_path"]["value"],
+        checkout.join(DB).to_str().unwrap()
+    );
+    fixture.cidx(&checkout, &["init", "--primary"]);
+    assert!(checkout.join(DB).is_file());
+    assert!(!metadata.join(DB).exists());
+
+    git(&checkout, &["worktree", "add", "-q", "../separate-linked"]);
+    assert_eq!(
+        fixture.config(&root.join("separate-linked"), &[])["database_path"]["value"],
+        checkout.join(DB).to_str().unwrap()
+    );
 }
 
 #[cfg(feature = "inference")]

@@ -748,7 +748,7 @@ impl StoreArgs {
     }
 
     fn locate_cross_repo(&self, path: Option<&Path>) -> Result<location::Location, Box<dyn Error>> {
-        let selected = location::select_root(path.unwrap_or_else(|| Path::new(".")), false)?;
+        let selected = location::select_root(path.unwrap_or_else(|| Path::new(".")))?;
         if self.db.is_none() && !self.postgres {
             hooks::worktree_top(&selected).map_err(|error| {
                 io::Error::other(format!(
@@ -771,7 +771,7 @@ fn with_store<T>(
     } else if let Some(db) = db {
         run(storage::Target::Sqlite(db))
     } else {
-        let selected = location::select_root(path.unwrap_or_else(|| Path::new(".")), false)?;
+        let selected = location::select_root(path.unwrap_or_else(|| Path::new(".")))?;
         hooks::worktree_top(&selected).map_err(|error| {
             io::Error::other(format!(
                 "{error}. Pass --db or --postgres outside a Git repository"
@@ -794,7 +794,7 @@ fn repository_path(
         return Err(io::Error::other("--repo requires --db or --postgres").into());
     }
     storage::registry::validate_name(name)?;
-    let root = location::select_root(&path, false)?;
+    let root = location::select_root(&path)?;
     let location = location::Location::open(root.path(), db, postgres)?;
     let entry = storage::registry::checkout_repositories(&location, false)?
         .into_iter()
@@ -1126,8 +1126,9 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
                 write_report(&location::initialize_primary(Path::new("."))?)
             } else {
                 let location = location::Location::open(Path::new("."), None, false)?;
+                let report = initialize(location.target())?;
                 location.claim_primary()?;
-                write_report(&initialize(location.target())?)
+                write_report(&report)
             }
         }
         Command::Index {
@@ -1146,7 +1147,7 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
                     .require_full_index("index --dry-run")?;
                 let max_tokens = tokenizer.full_budget();
                 let tokenizer = tokenizer.load()?;
-                let root = location::select_root(&path, false)?;
+                let root = location::select_root(&path)?;
                 return write_report(&index_input::preview(root.path(), &tokenizer, max_tokens)?);
             }
             let models = ModelSettings::resolve(&models, tokenizer.model_dir.as_deref())?
