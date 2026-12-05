@@ -335,6 +335,11 @@ pub(crate) fn snapshot(
             copy(&mut Source::Postgres(&mut tx), &destination, root, options)?
         }
     };
+    destination.execute(
+        "UPDATE snapshot_generation SET value = (SELECT max(generation) FROM repositories)
+         WHERE singleton = 1",
+        [],
+    )?;
     destination.commit()?;
     drop(db);
     temp.persist_noclobber(&output)
@@ -345,4 +350,58 @@ pub(crate) fn snapshot(
         embeddings_included: options.include_embeddings,
         commits_redacted: options.redact_commits,
     })
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::retrieval::SearchFailure;
+    use crate::storage::{ModelPolicy, full_write, read_state, shared_checks};
+
+    #[test]
+    fn sqlite_export_preserves_snapshot_generation() {
+        let scratch = tempfile::tempdir().unwrap();
+        check_generation(Target::Sqlite(&scratch.path().join("source.db")));
+    }
+
+    pub(in crate::storage) fn check_generation(source: Target<'_>) {
+        let root = "/export-generation";
+        let scratch = tempfile::tempdir().unwrap();
+        let output = scratch.path().join("export.db");
+        let model = shared_checks::identity("export");
+        let policy = ModelPolicy::RequireMatch;
+        let mut rebuild = full_write(vec![shared_checks::chunk("lib.rs", 0, "fn sample() {}")]);
+        let generation = |target| {
+            read_state(target, root)
+                .unwrap()
+                .unwrap()
+                .snapshot
+                .unwrap()
+                .generation
+        };
+        shared_checks::write(source, root, &model, policy, &rebuild).unwrap();
+        snapshot(
+            source,
+            root,
+            &output,
+            &Options {
+                include_embeddings: true,
+                redact_commits: false,
+                exclude: &Gitignore::empty(),
+            },
+        )
+        .unwrap();
+
+        let exported = Target::Sqlite(&output);
+        let original = generation(source);
+        assert_eq!(generation(exported), original);
+        rebuild.base_generation = Some(original);
+        shared_checks::write(exported, root, &model, policy, &rebuild).unwrap();
+        assert!(generation(exported) > original);
+        let stale = shared_checks::write(exported, root, &model, policy, &rebuild).unwrap_err();
+        assert!(matches!(
+            stale.downcast_ref::<SearchFailure>(),
+            Some(SearchFailure::SnapshotChanged)
+        ));
+    }
 }
