@@ -780,6 +780,8 @@ struct Bindings {
     /// `import a.b` and `import a.c`, stay distinct.
     named: HashMap<String, Vec<Binding>>,
     globs: Vec<Resolved>,
+    /// Names TS and JS files import from modules outside the repository.
+    external: BTreeSet<String>,
 }
 
 impl Bindings {
@@ -980,7 +982,7 @@ impl Repository<'_> {
             .as_deref()
             .filter(|qualifier| !SELF_RECEIVERS.contains(qualifier));
         let Some(qualifier) = qualifier else {
-            return self.unqualified(from, reference, bindings);
+            return self.unqualified(language, from, reference, bindings);
         };
         let head = qualifier_head(qualifier);
         // An imported or module-path receiver ties the call to a file only when that file declares
@@ -1002,17 +1004,28 @@ impl Repository<'_> {
             }
             return Targets::new(members, Resolution::Module);
         }
-        if declarations.declares(from, name) {
+        if declarations.declares(from, name) && !bindings.external.contains(head) {
             return Targets::new(vec![from], Resolution::Local);
         }
         by_name(declarations, from, name, Some(head))
     }
 
     /// Resolves a bare name, or a member of the enclosing type.
-    fn unqualified(&self, from: &str, reference: &Reference, bindings: &Bindings) -> Targets {
+    fn unqualified(
+        &self,
+        language: SourceKind,
+        from: &str,
+        reference: &Reference,
+        bindings: &Bindings,
+    ) -> Targets {
         let declarations = self.declarations;
         let name = reference.target.as_str();
-        if declarations.declares(from, name) {
+        // A TS or JS module cannot declare a name it also imports, so a declaration of that name
+        // is a member or a nested one that a bare name does not mean.
+        let imported = is_script(language)
+            && reference.qualifier.is_none()
+            && (bindings.named.contains_key(name) || bindings.external.contains(name));
+        if !imported && declarations.declares(from, name) {
             return Targets::new(vec![from], Resolution::Local);
         }
         if let Some(binding) = bindings.of_name(name) {
@@ -1161,7 +1174,12 @@ pub(crate) fn trace<'a>(
                     bindings.add(reference, resolved);
                     targets
                 }
-                None => Targets::unresolved(),
+                None => {
+                    if is_script(language) {
+                        bindings.external.extend(reference.qualifier.clone());
+                    }
+                    Targets::unresolved()
+                }
             };
             traced.push(Traced::new(from, reference, targets));
         }
@@ -1515,6 +1533,34 @@ mod tests {
                 "",
                 "deep.ts deep",
                 "deep.ts deep",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_import_wins_over_a_member_of_the_same_name() {
+        let edges = resolved(
+            &["main.ts", "store.ts"],
+            &[
+                ("main.ts", "save"),
+                ("main.ts", "format"),
+                ("store.ts", "save"),
+            ],
+            "main.ts",
+            vec![
+                import("./store", Some("save")),
+                import("third-party", Some("format")),
+                call("save", None),
+                call("save", Some("this")),
+                call("format", None),
+            ],
+        );
+        assert_eq!(
+            edges[2..],
+            [
+                ("save".into(), Some("store.ts".into()), Resolution::Imported),
+                ("save".into(), Some("main.ts".into()), Resolution::Local),
+                ("format".into(), None, Resolution::Unresolved),
             ]
         );
     }
