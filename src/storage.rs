@@ -37,7 +37,7 @@ use postgres::{Client, Config, NoTls};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::Serialize;
 
-pub(crate) const SCHEMA_VERSION: i32 = 9;
+pub(crate) const SCHEMA_VERSION: i32 = 10;
 const SQLITE_APPLICATION_ID: i32 = i32::from_be_bytes(*b"CIRS");
 const POSTGRES_FORMAT_ID: &str = "cidx-rust";
 const POSTGRES_MIGRATION_LOCK: i64 = i64::from_be_bytes(*b"CIDXRUST");
@@ -73,6 +73,8 @@ const SQLITE_SNAPSHOT_GENERATION_MIGRATION: &str =
     include_str!("../migrations/0009_snapshot_generation.sqlite.sql");
 const POSTGRES_SNAPSHOT_GENERATION_MIGRATION: &str =
     include_str!("../migrations/0009_snapshot_generation.pg.sql");
+const SQLITE_REEXPORTS_MIGRATION: &str = include_str!("../migrations/0010_reexports.sqlite.sql");
+const POSTGRES_REEXPORTS_MIGRATION: &str = include_str!("../migrations/0010_reexports.pg.sql");
 
 #[derive(Serialize)]
 pub(super) struct InitReport {
@@ -655,17 +657,19 @@ fn migrate_sqlite(transaction: &Connection) -> Result<(), Box<dyn Error>> {
             SQLITE_REPOSITORY_IDENTITY_MIGRATION,
         ],
         SqliteState::Owned(7) => &[SQLITE_REPOSITORY_IDENTITY_MIGRATION],
-        SqliteState::Owned(8) => &[],
+        SqliteState::Owned(8 | 9) => &[],
         SqliteState::Owned(version) => {
             check_version("SQLite", version)?;
             &[]
         }
     };
     let add_generation = matches!(state, SqliteState::Empty | SqliteState::Owned(..=8));
+    let add_reexports = matches!(state, SqliteState::Empty | SqliteState::Owned(..=9));
     for migration in pending
         .iter()
         .copied()
         .chain(add_generation.then_some(SQLITE_SNAPSHOT_GENERATION_MIGRATION))
+        .chain(add_reexports.then_some(SQLITE_REEXPORTS_MIGRATION))
     {
         transaction.execute_batch(migration)?;
     }
@@ -684,7 +688,7 @@ fn migrate_sqlite(transaction: &Connection) -> Result<(), Box<dyn Error>> {
                     e.content, e.committed_at, e.embedding, t.names, t.body, t.scope,
                     f.path, f.sha256, f.chunks, f.indexed_at, f.revision, f.graph_rank,
                     g.from_path, g.ordinal, g.kind, g.from_symbol, g.line, g.target, g.qualifier,
-                    g.to_path, g.resolution, g.candidates, d.path, d.summary, rr.identity
+                    g.imported, g.exported, g.to_path, g.resolution, g.candidates, d.path, d.summary, rr.identity
              FROM repositories r JOIN embeddings e ON e.root = r.root
              JOIN embedding_terms t ON (t.root, t.kind, t.key, t.ordinal)
                  = (e.root, e.kind, e.key, e.ordinal)
@@ -834,16 +838,21 @@ fn migrate_postgres(client: &mut Client) -> Result<(), Box<dyn Error>> {
             "repository identity",
             POSTGRES_REPOSITORY_IDENTITY_MIGRATION,
         )],
-        8 => &[],
+        8 | 9 => &[],
         version => {
             check_version("PostgreSQL", version)?;
             &[]
         }
     };
-    for (purpose, migration) in pending.iter().copied().chain((version <= 8).then_some((
-        "snapshot generation",
-        POSTGRES_SNAPSHOT_GENERATION_MIGRATION,
-    ))) {
+    let pending = pending
+        .iter()
+        .copied()
+        .chain((version <= 8).then_some((
+            "snapshot generation",
+            POSTGRES_SNAPSHOT_GENERATION_MIGRATION,
+        )))
+        .chain((version <= 9).then_some(("re-exports", POSTGRES_REEXPORTS_MIGRATION)));
+    for (purpose, migration) in pending {
         transaction.batch_execute(migration).map_err(|error| {
             let message = error
                 .as_db_error()
@@ -862,7 +871,7 @@ fn migrate_postgres(client: &mut Client) -> Result<(), Box<dyn Error>> {
                     e.content, e.committed_at, e.terms, e.embedding,
                     f.path, f.sha256, f.chunks, f.indexed_at, f.revision, f.graph_rank,
                     g.from_path, g.ordinal, g.kind, g.from_symbol, g.line, g.target, g.qualifier,
-                    g.to_path, g.resolution, g.candidates, d.path, d.summary, rr.identity
+                    g.imported, g.exported, g.to_path, g.resolution, g.candidates, d.path, d.summary, rr.identity
              FROM cidx_rust.repositories r JOIN cidx_rust.embeddings e ON e.root = r.root
              JOIN cidx_rust.files f ON f.root = r.root
              JOIN cidx_rust.edges g ON g.root = r.root
@@ -2041,6 +2050,8 @@ pub(crate) mod shared_checks {
             line: 1,
             target: target.into(),
             qualifier: qualifier.map(str::to_owned),
+            imported: None,
+            exported: None,
         }
     }
 
@@ -2184,6 +2195,76 @@ pub(crate) mod shared_checks {
                 .values()
                 .all(|rank| *rank == 0.0)
         );
+
+        // A barrel keeps its exported names in storage, so an update that moves a declaration and
+        // one that renames a package re-resolve the importers it did not read again.
+        let packages = |name: &str| {
+            let manifest = format!(r#"{{"name": "{name}", "exports": "./index.ts"}}"#);
+            crate::graph::Packages::new([("kit/package.json", manifest.as_str())])
+        };
+        let barrel = "/graph-barrel";
+        let mut full = full_write(vec![
+            declaring("app.ts", 0, "main"),
+            declaring("kit/old.ts", 0, "draw"),
+            declaring("kit/new.ts", 0, "other"),
+            chunk("kit/index.ts", 0, "exports"),
+        ]);
+        full.packages = packages("@fixture/kit");
+        full.references = vec![
+            (
+                "app.ts".into(),
+                vec![
+                    reference(Import, None, "@fixture/kit", Some("paint")),
+                    reference(Call, Some("main"), "paint", None),
+                ],
+            ),
+            (
+                "kit/index.ts".into(),
+                ["./old", "./new"]
+                    .map(|module| Reference {
+                        imported: Some("draw".into()),
+                        exported: Some("paint".into()),
+                        ..reference(Import, None, module, None)
+                    })
+                    .into(),
+            ),
+        ];
+        write(target, barrel, &model, ModelPolicy::RequireMatch, &full).unwrap();
+        let painted = || {
+            edges(target, barrel)
+                .into_iter()
+                .find(|(_, name, _, _)| name == "paint")
+                .map(|(_, _, to, resolution)| (to, resolution))
+                .unwrap()
+        };
+        assert_eq!(painted(), (path("kit/old.ts"), Resolution::Imported));
+        let moved = WriteSet {
+            full: false,
+            files: ["kit/old.ts", "kit/new.ts"]
+                .map(|path| FileState {
+                    path: path.into(),
+                    sha256: "sha-2".into(),
+                    chunks: 1,
+                })
+                .into(),
+            rows: vec![
+                declaring("kit/old.ts", 0, "other"),
+                declaring("kit/new.ts", 0, "draw"),
+            ],
+            references_complete: false,
+            packages: packages("@fixture/kit"),
+            ..full_write(Vec::new())
+        };
+        write(target, barrel, &model, ModelPolicy::RequireMatch, &moved).unwrap();
+        assert_eq!(painted(), (path("kit/new.ts"), Resolution::Imported));
+        let renamed = WriteSet {
+            full: false,
+            references_complete: false,
+            packages: packages("@fixture/renamed"),
+            ..full_write(Vec::new())
+        };
+        write(target, barrel, &model, ModelPolicy::RequireMatch, &renamed).unwrap();
+        assert_eq!(painted(), (None, Resolution::Unresolved));
 
         // An update without every file's references keeps a snapshot without the graph unread.
         let legacy = "/graph-legacy";
@@ -2476,7 +2557,11 @@ pub(crate) mod shared_checks {
         let state = stored();
         assert_eq!(state.schema_version, SCHEMA_VERSION);
         let snapshot = state.snapshot.unwrap();
-        assert!(snapshot.vectors && snapshot.lexical && snapshot.graph && snapshot.summaries);
+        assert!(snapshot.vectors && snapshot.lexical && snapshot.summaries);
+        assert!(
+            !snapshot.graph,
+            "stored references predate re-exports, so the next update reads them again"
+        );
         assert_eq!((snapshot.chunks, snapshot.directories), (1, 1));
         assert_eq!(snapshot.files["app.rs"].sha256, "sha");
         assert_eq!(

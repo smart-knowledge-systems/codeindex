@@ -11,7 +11,7 @@ use serde::Serialize;
 pub use packages::Packages;
 #[cfg(any(feature = "inference", test))]
 pub(crate) use rank::rank_files;
-pub(crate) use resolve::{Declarations, resolve};
+pub(crate) use resolve::{Declarations, resolve, trace};
 
 /// Most references kept per file, so one generated file cannot dominate the edge table.
 pub(crate) const MAX_REFERENCES_PER_FILE: usize = 4096;
@@ -54,6 +54,11 @@ pub(crate) struct Reference {
     /// For calls and inheritance, the receiver or path before the name. For imports, the local
     /// name the import binds, or `*` for a glob.
     pub(crate) qualifier: Option<String>,
+    /// For TS and JS imports, the name inside the imported module when it differs from the name
+    /// bound or exported here, `default`, or `*` for the whole module.
+    pub(crate) imported: Option<String>,
+    /// For TS and JS, the name under which the file exports what it imports, or `*` for all of it.
+    pub(crate) exported: Option<String>,
 }
 
 fn parent(path: &str) -> &str {

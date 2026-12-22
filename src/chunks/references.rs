@@ -222,10 +222,45 @@ fn split_name(node: Node<'_>, source: &str) -> Option<(String, Option<String>)> 
     ))
 }
 
+/// A name a TS or JS file takes from a module, to bind it, to export it or both. The fields
+/// follow [`Reference`].
+struct ModuleName {
+    module: String,
+    qualifier: Option<String>,
+    imported: Option<String>,
+    exported: Option<String>,
+}
+
+impl ModuleName {
+    fn bound(module: &str, local: &str, imported: &str) -> Found {
+        Found::ModuleName(Self {
+            module: module.to_owned(),
+            qualifier: Some(local.to_owned()),
+            imported: (imported != local).then(|| imported.to_owned()),
+            exported: None,
+        })
+    }
+
+    fn reexported(module: &str, exported: &str, imported: &str) -> Found {
+        Found::ModuleName(Self {
+            module: module.to_owned(),
+            qualifier: None,
+            imported: (imported != exported).then(|| imported.to_owned()),
+            exported: Some(exported.to_owned()),
+        })
+    }
+}
+
 /// What one syntax node contributes.
 enum Found {
     /// An import target and the local name it binds, or `*` for a glob.
     Import(String, Option<String>),
+    ModuleName(ModuleName),
+    /// A TS or JS name the file exports, which may be one it imports.
+    Export {
+        local: String,
+        exported: String,
+    },
     Call(String, Option<String>),
     Inherits(String, Option<String>),
 }
@@ -349,37 +384,117 @@ fn imports_binding(target: String, bindings: Vec<String>) -> Vec<Found> {
         .collect()
 }
 
+fn module_of(node: Node<'_>, source: &str) -> Option<String> {
+    string_content(node.child_by_field_name("source")?, source)
+}
+
+/// The names of an import or export specifier: the one before `as`, and the one after it.
+fn specifier_names<'src>(specifier: Node<'_>, source: &'src str) -> Option<(&'src str, &'src str)> {
+    let unquoted = |node| text(node, source).trim_matches(['"', '\'']);
+    let name = unquoted(specifier.child_by_field_name("name")?);
+    let alias = specifier.child_by_field_name("alias").map(unquoted);
+    Some((name, alias.unwrap_or(name)))
+}
+
+fn import_statement(node: Node<'_>, source: &str) -> Vec<Found> {
+    let Some(module) = module_of(node, source) else {
+        return Vec::new();
+    };
+    let clause = child_of_kind(node, &["import_clause"]);
+    let names: Vec<Found> = clause
+        .map(named_children)
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|part| match part.kind() {
+            "identifier" => vec![ModuleName::bound(&module, text(part, source), "default")],
+            "namespace_import" => last_name(part, source)
+                .map(|local| ModuleName::bound(&module, local, "*"))
+                .into_iter()
+                .collect(),
+            "named_imports" => named_children(part)
+                .into_iter()
+                .filter_map(|specifier| specifier_names(specifier, source))
+                .map(|(imported, local)| ModuleName::bound(&module, local, imported))
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+    if names.is_empty() {
+        vec![Found::Import(module, None)]
+    } else {
+        names
+    }
+}
+
+fn export_statement(node: Node<'_>, source: &str) -> Vec<Found> {
+    let specifiers: Vec<(&str, &str)> = child_of_kind(node, &["export_clause"])
+        .map(named_children)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|specifier| specifier_names(specifier, source))
+        .collect();
+    let Some(module) = module_of(node, source) else {
+        let default = node
+            .child_by_field_name("value")
+            .filter(|value| value.kind() == "identifier")
+            .map(|value| (text(value, source), "default"));
+        return specifiers
+            .into_iter()
+            .chain(default)
+            .map(|(local, exported)| Found::Export {
+                local: local.to_owned(),
+                exported: exported.to_owned(),
+            })
+            .collect();
+    };
+    if let Some(namespace) = child_of_kind(node, &["namespace_export"]) {
+        return last_name(namespace, source)
+            .map(|exported| ModuleName::reexported(&module, exported, "*"))
+            .into_iter()
+            .collect();
+    }
+    if child_of_kind(node, &["export_clause"]).is_none() {
+        return vec![ModuleName::reexported(&module, "*", "*")];
+    }
+    if specifiers.is_empty() {
+        return vec![Found::Import(module, None)];
+    }
+    specifiers
+        .into_iter()
+        .map(|(imported, exported)| ModuleName::reexported(&module, exported, imported))
+        .collect()
+}
+
+/// Marks the imports that `exports` passes on. An import exported under several names repeats.
+fn with_exports(references: Vec<Reference>, exports: &[(String, String)]) -> Vec<Reference> {
+    references
+        .into_iter()
+        .flat_map(|reference| {
+            let local = reference
+                .qualifier
+                .as_ref()
+                .filter(|_| reference.kind == EdgeKind::Import);
+            let passed_on: Vec<Reference> = exports
+                .iter()
+                .filter(|(name, _)| Some(name) == local)
+                .map(|(_, exported)| Reference {
+                    exported: Some(exported.clone()),
+                    ..reference.clone()
+                })
+                .collect();
+            if passed_on.is_empty() {
+                vec![reference]
+            } else {
+                passed_on
+            }
+        })
+        .collect()
+}
+
 fn ecmascript(node: Node<'_>, source: &str) -> Vec<Found> {
     match node.kind() {
-        "import_statement" | "export_statement" => {
-            let Some(specifier) = node
-                .child_by_field_name("source")
-                .and_then(|source_node| string_content(source_node, source))
-            else {
-                return Vec::new();
-            };
-            let mut bindings = Vec::new();
-            if let Some(clause) = child_of_kind(node, &["import_clause"]) {
-                for part in named_children(clause) {
-                    match part.kind() {
-                        "identifier" => bindings.push(text(part, source).to_owned()),
-                        "namespace_import" => {
-                            bindings.extend(last_name(part, source).map(str::to_owned))
-                        }
-                        "named_imports" => bindings.extend(
-                            named_children(part).into_iter().filter_map(|specifier| {
-                                specifier
-                                    .child_by_field_name("alias")
-                                    .or_else(|| specifier.child_by_field_name("name"))
-                                    .map(|name| text(name, source).to_owned())
-                            }),
-                        ),
-                        _ => {}
-                    }
-                }
-            }
-            imports_binding(specifier, bindings)
-        }
+        "import_statement" => import_statement(node, source),
+        "export_statement" => export_statement(node, source),
         "call_expression" => {
             let function = node.child_by_field_name("function");
             let dynamic = function
@@ -971,19 +1086,32 @@ fn enclosing(language: SourceKind, node: Node<'_>, source: &str) -> Option<Strin
     })
 }
 
-/// Distinct references in `root`, keyed by kind, enclosing declaration, target and qualifier,
-/// each at the line of its first occurrence.
+/// Distinct references in `root`, each at the line of its first occurrence.
 pub(super) fn extract(language: SourceKind, root: Node<'_>, source: &str) -> Vec<Reference> {
-    let mut found: BTreeMap<(EdgeKind, Option<String>, String, Option<String>), u32> =
-        BTreeMap::new();
+    // Keyed by references without their line.
+    let mut found: BTreeMap<Reference, u32> = BTreeMap::new();
+    let mut exports = Vec::new();
     let mut cursor = root.walk();
     loop {
         let node = cursor.node();
         for item in found_at(language, node, source) {
-            let (kind, target, qualifier) = match item {
-                Found::Import(target, binding) => (EdgeKind::Import, target, binding),
-                Found::Call(name, qualifier) => (EdgeKind::Call, name, qualifier),
-                Found::Inherits(name, qualifier) => (EdgeKind::Inherits, name, qualifier),
+            let (kind, target, qualifier, imported, exported) = match item {
+                Found::Import(target, binding) => (EdgeKind::Import, target, binding, None, None),
+                Found::ModuleName(name) => (
+                    EdgeKind::Import,
+                    name.module,
+                    name.qualifier,
+                    name.imported,
+                    name.exported,
+                ),
+                Found::Export { local, exported } => {
+                    exports.push((local, exported));
+                    continue;
+                }
+                Found::Call(name, qualifier) => (EdgeKind::Call, name, qualifier, None, None),
+                Found::Inherits(name, qualifier) => {
+                    (EdgeKind::Inherits, name, qualifier, None, None)
+                }
             };
             if target.is_empty()
                 || (kind == EdgeKind::Call
@@ -1002,7 +1130,15 @@ pub(super) fn extract(language: SourceKind, root: Node<'_>, source: &str) -> Vec
                 EdgeKind::Inherits => enclosing(language, node, source),
             };
             let line = u32::try_from(node.start_position().row + 1).unwrap_or(u32::MAX);
-            let key = (kind, from_symbol, target, qualifier);
+            let key = Reference {
+                kind,
+                from_symbol,
+                line: 0,
+                target,
+                qualifier,
+                imported,
+                exported,
+            };
             if found.len() < MAX_REFERENCES_PER_FILE || found.contains_key(&key) {
                 found
                     .entry(key)
@@ -1015,16 +1151,11 @@ pub(super) fn extract(language: SourceKind, root: Node<'_>, source: &str) -> Vec
         }
         while !cursor.goto_next_sibling() {
             if !cursor.goto_parent() {
-                let mut references: Vec<Reference> = found
+                let found = found
                     .into_iter()
-                    .map(|((kind, from_symbol, target, qualifier), line)| Reference {
-                        kind,
-                        from_symbol,
-                        line,
-                        target,
-                        qualifier,
-                    })
+                    .map(|(reference, line)| Reference { line, ..reference })
                     .collect();
+                let mut references = with_exports(found, &exports);
                 references.sort_by(|left, right| {
                     (left.line, left.kind, &left.target).cmp(&(
                         right.line,
@@ -1121,6 +1252,40 @@ mod tests {
         assert_eq!(
             of_kind(&tsx, Call),
             [("C", "Item", "Widget"), ("C", "f", "")]
+        );
+    }
+
+    #[test]
+    fn reads_the_names_ecmascript_modules_import_and_export() {
+        let source = "import d, { a as b, c } from './x';\nimport * as ns from './y';\nexport { e, f as g, default as h } from './z';\nexport * from './all';\nexport * as whole from './w';\nexport { b, c as renamed, local };\nexport default ns;\nexport {} from './side';\n";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&super::super::grammar(SourceKind::Typescript).unwrap())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let found: Vec<_> = extract(SourceKind::Typescript, tree.root_node(), source)
+            .into_iter()
+            .map(|reference| {
+                let [bound, imported, exported] =
+                    [reference.qualifier, reference.imported, reference.exported]
+                        .map(Option::unwrap_or_default);
+                [reference.target, bound, imported, exported].join(" ")
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "./x b a b",
+                "./x c  renamed",
+                "./x d default ",
+                "./y ns * default",
+                "./z   e",
+                "./z  default h",
+                "./z  f g",
+                "./all   *",
+                "./w  * whole",
+                "./side   ",
+            ]
         );
     }
 

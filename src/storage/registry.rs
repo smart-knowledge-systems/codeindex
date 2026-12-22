@@ -649,6 +649,8 @@ pub(super) mod tests {
                 line: 1,
                 target: target.into(),
                 qualifier: qualifier.map(str::to_owned),
+                imported: None,
+                exported: None,
             })
             .collect(),
         )];

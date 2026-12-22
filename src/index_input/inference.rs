@@ -1302,7 +1302,19 @@ mod tests {
         assert_eq!(coverage.max_tokens, Some(64));
     }
 
+    fn downgrade_to_schema_9(db: &Path) {
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .execute_batch(
+                "ALTER TABLE edges DROP COLUMN imported;
+                 ALTER TABLE edges DROP COLUMN exported;
+                 PRAGMA user_version = 9;",
+            )
+            .unwrap();
+    }
+
     fn downgrade_to_schema_5(db: &Path) {
+        downgrade_to_schema_9(db);
         rusqlite::Connection::open(db)
             .unwrap()
             .execute_batch(
@@ -1337,6 +1349,72 @@ mod tests {
             .filter(|edge| edge.reference.kind == crate::graph::EdgeKind::Call)
             .map(|edge| (edge.from_path, edge.reference.target))
             .collect()
+    }
+
+    /// A manifest is not an indexed file, so an update that embeds nothing must still apply it. An
+    /// index from before re-exports must read them on its first update.
+    #[test]
+    fn an_update_follows_changed_manifests_and_barrels() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repository = scratch.path().join("repo");
+        std::fs::create_dir_all(repository.join("kit")).unwrap();
+        git(&repository, &["init", "-q"]);
+        let save = |path: &str, text: &str| std::fs::write(repository.join(path), text).unwrap();
+        save(
+            "app.ts",
+            "import { draw } from \"@fixture/kit\";\nfunction run() {\n  draw();\n}\n",
+        );
+        save("kit/index.ts", "export { draw } from \"./old\";\n");
+        save("kit/old.ts", "export function draw() {}\n");
+        save("kit/new.ts", "export function draw() {}\n");
+        save("kit/package.json", "{");
+        git(&repository, &["add", "."]);
+        git(&repository, &["commit", "-qm", "initial"]);
+        let db = scratch.path().join("index.db");
+        let location = Location::open(&repository, Some(&db), false).unwrap();
+        let model = FixtureModel::word_level();
+        let identity = shared_checks::identity("one");
+        let policy = ModelPolicy::RequireMatch;
+        persist_with(&location, &model, &identity, 64, policy, None, 1_000).unwrap();
+        let drawn = || {
+            let graph = storage::read_graph(location.target(), &location.key).unwrap();
+            let mut edges = graph.edges.into_iter();
+            let edge = edges
+                .find(|edge| edge.reference.kind == crate::graph::EdgeKind::Call)
+                .unwrap();
+            (edge.to_path, edge.resolution.as_str())
+        };
+        let updated = |written_at| {
+            let request = UpdateRequest::default();
+            let report = update(&location, &model, &identity, &request, written_at).unwrap();
+            serde_json::to_value(report).unwrap()
+        };
+        assert_eq!(drawn().1, "name", "a malformed manifest names no package");
+
+        save("kit/package.json", "{\"name\": \"@fixture/kit\"}");
+        assert_eq!(updated(2_000)["files_embedded"], serde_json::json!([]));
+        assert_eq!(drawn(), (Some("kit/old.ts".into()), "imported"));
+
+        save("kit/index.ts", "export { draw } from \"./new\";\n");
+        let report = updated(3_000);
+        assert_eq!(
+            report["files_embedded"],
+            serde_json::json!(["kit/index.ts"])
+        );
+        assert_eq!(drawn(), (Some("kit/new.ts".into()), "imported"));
+
+        downgrade_to_schema_9(&db);
+        assert!(matches!(
+            storage::read_graph(location.target(), &location.key)
+                .err()
+                .unwrap()
+                .downcast_ref(),
+            Some(storage::GraphFailure::GraphRequired)
+        ));
+        let report = updated(4_000);
+        assert_eq!(report["files_embedded"], serde_json::json!([]));
+        assert_eq!(report["graph_complete"], true);
+        assert_eq!(drawn(), (Some("kit/new.ts".into()), "imported"));
     }
 
     /// After the schema 5 upgrade, an update limited to `b.py` must not read `c.py`'s new call

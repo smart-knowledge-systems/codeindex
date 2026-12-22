@@ -3,6 +3,7 @@ use std::{collections::BTreeMap, error::Error, io};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 
+use super::graph::GRAPH_SCHEMA_VERSION;
 use super::summaries::SUMMARY_SCHEMA_VERSION;
 use super::{
     POSTGRES_FORMAT_ID, SCHEMA_VERSION, SqliteState, Target, check_sqlite_header, check_version,
@@ -50,7 +51,7 @@ pub(crate) struct SnapshotState {
     pub(crate) identity: StoredIdentity,
     pub(crate) lexical: bool,
     pub(crate) vectors: bool,
-    /// Every file's references are stored as edges.
+    /// Every file's references are stored as edges with everything resolution needs.
     pub(crate) graph: bool,
     pub(crate) edges: super::EdgeCounts,
     /// The last write stored directory summaries.
@@ -221,7 +222,7 @@ fn read_sqlite_state(
         .query_map([root], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
     let (graph, edges) = if version >= 5 {
-        let graph = transaction.query_row(
+        let graph: bool = transaction.query_row(
             "SELECT graph FROM repositories WHERE root = ?1",
             [root],
             |row| row.get(0),
@@ -233,7 +234,10 @@ fn read_sqlite_state(
             )?
             .query_map([root], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
             .collect::<Result<_, _>>()?;
-        (graph, super::EdgeCounts::from_rows(rows)?)
+        (
+            graph && version >= GRAPH_SCHEMA_VERSION,
+            super::EdgeCounts::from_rows(rows)?,
+        )
     } else {
         (false, super::EdgeCounts::default())
     };
@@ -383,7 +387,7 @@ fn read_postgres_state(connection: &str, root: &str) -> Result<Option<IndexState
         .map(|row| row.try_get(0))
         .collect::<Result<_, _>>()?;
     let (graph, edges) = if version >= 5 {
-        let graph = transaction
+        let graph: bool = transaction
             .query_one(
                 "SELECT graph FROM cidx_rust.repositories WHERE root = $1",
                 &[&root],
@@ -398,7 +402,10 @@ fn read_postgres_state(connection: &str, root: &str) -> Result<Option<IndexState
             .iter()
             .map(|row| Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?)))
             .collect::<Result<_, postgres::Error>>()?;
-        (graph, super::EdgeCounts::from_rows(rows)?)
+        (
+            graph && version >= GRAPH_SCHEMA_VERSION,
+            super::EdgeCounts::from_rows(rows)?,
+        )
     } else {
         (false, super::EdgeCounts::default())
     };

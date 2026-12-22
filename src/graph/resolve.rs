@@ -16,6 +16,8 @@ use crate::source::SourceKind;
 /// `candidates`, so callers can see how ambiguous it was.
 const MAX_TARGETS: usize = 8;
 const SCRIPT_EXTENSIONS: &[&str] = &[".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mjs", ".cjs"];
+/// Most re-exports followed from an import to a declaration.
+const MAX_REEXPORTS: usize = 16;
 const JVM_EXTENSIONS: &[&str] = &["java", "kt", "kts", "scala", "sc"];
 /// Receivers that name the enclosing type rather than a module binding.
 const SELF_RECEIVERS: &[&str] = &["self", "this", "Self", "@", "$this", "static", "parent"];
@@ -159,6 +161,8 @@ struct Resolved {
     files: Vec<String>,
     resolution: Resolution,
     imported_name: Option<String>,
+    /// Set for TS and JS imports that take a name from their module.
+    origins: Option<Origins>,
 }
 
 impl Resolved {
@@ -167,6 +171,7 @@ impl Resolved {
             files: vec![file],
             resolution,
             imported_name: None,
+            origins: None,
         }
     }
 
@@ -175,6 +180,7 @@ impl Resolved {
             files: files.into_iter().map(str::to_owned).collect(),
             resolution,
             imported_name: None,
+            origins: None,
         })
     }
 
@@ -641,6 +647,126 @@ fn elixir(layout: &Layout<'_>, declarations: &Declarations, target: &str) -> Opt
         .or_else(|| Resolved::many(declarations.files(target).collect(), Resolution::Module))
 }
 
+fn is_script(language: SourceKind) -> bool {
+    matches!(
+        language,
+        SourceKind::Typescript | SourceKind::Tsx | SourceKind::Javascript
+    )
+}
+
+/// A name a file declares.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct Declared {
+    pub(crate) path: String,
+    pub(crate) name: String,
+}
+
+/// Where the name an import takes from a TS or JS module comes from, past any re-exports.
+#[derive(Default)]
+struct Origins {
+    declared: BTreeSet<Declared>,
+    /// Modules that a namespace import or export stands for as a whole.
+    modules: BTreeSet<String>,
+}
+
+/// A module, when it is a repository file, and the name an export takes from it.
+type ExportSource<'a> = (Option<String>, &'a str);
+
+/// What TS and JS files export from other modules.
+#[derive(Default)]
+struct Reexports<'a> {
+    /// By file, then exported name.
+    named: HashMap<&'a str, HashMap<&'a str, Vec<ExportSource<'a>>>>,
+    /// By file, the modules it exports whole with `export *`.
+    stars: HashMap<&'a str, Vec<String>>,
+}
+
+/// The name an import or re-export takes from its module, and the name it gives it.
+fn imported_names(reference: &Reference) -> Option<(&str, &str)> {
+    let given = reference
+        .qualifier
+        .as_deref()
+        .or(reference.exported.as_deref())?;
+    Some((reference.imported.as_deref().unwrap_or(given), given))
+}
+
+impl<'a> Reexports<'a> {
+    fn new(layout: &Layout<'_>, references: &'a [(String, Vec<Reference>)]) -> Self {
+        let mut reexports = Self::default();
+        for (from, reference) in references.iter().flat_map(|(from, found)| {
+            found
+                .iter()
+                .map(move |reference| (from.as_str(), reference))
+        }) {
+            let Some(exported) = reference.exported.as_deref() else {
+                continue;
+            };
+            let module = ecmascript(layout, from, &reference.target)
+                .and_then(|found| found.files.into_iter().next());
+            if exported == "*" {
+                reexports.stars.entry(from).or_default().extend(module);
+            } else if let Some((imported, _)) = imported_names(reference) {
+                reexports
+                    .named
+                    .entry(from)
+                    .or_default()
+                    .entry(exported)
+                    .or_default()
+                    .push((module, imported));
+            }
+        }
+        reexports
+    }
+
+    /// Follows `imported` from `module` to its declarations. `given` is the importer's own name
+    /// for it, which a default export usually shares with its declaration.
+    fn origins(
+        &self,
+        declarations: &Declarations,
+        module: &str,
+        imported: &str,
+        given: &str,
+    ) -> Origins {
+        let mut origins = Origins::default();
+        let mut seen = BTreeSet::new();
+        let mut frontier = vec![(module.to_owned(), imported, given)];
+        for _ in 0..=MAX_REEXPORTS {
+            let mut next = Vec::new();
+            for (file, name, given) in frontier {
+                if !seen.insert((file.clone(), name)) {
+                    continue;
+                }
+                let named = self
+                    .named
+                    .get(file.as_str())
+                    .and_then(|exports| exports.get(name));
+                let own = if name == "default" { given } else { name };
+                if name == "*" {
+                    origins.modules.insert(file);
+                } else if let Some(sources) = named {
+                    let given = if name == "default" { given } else { name };
+                    next.extend(sources.iter().filter_map(|(module, imported)| {
+                        Some((module.clone()?, *imported, given))
+                    }));
+                } else if declarations.declares(&file, own) {
+                    origins.declared.insert(Declared {
+                        path: file,
+                        name: own.to_owned(),
+                    });
+                } else if name != "default" {
+                    let stars = self.stars.get(file.as_str()).into_iter().flatten();
+                    next.extend(stars.map(|module| (module.clone(), name, given)));
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
+        origins
+    }
+}
+
 /// One import that binds a local name, with the module path as written.
 struct Binding {
     target: String,
@@ -734,15 +860,37 @@ fn narrow<'a>(files: &'a [String], name: &str, declarations: &Declarations) -> V
     }
 }
 
-type Targets = (Vec<String>, Resolution, usize);
+/// The files a reference reaches.
+struct Targets {
+    files: Vec<String>,
+    resolution: Resolution,
+    count: usize,
+    /// The declarations behind an import's name, when the reference follows one. Otherwise the
+    /// files declare the reference's own name.
+    declared: Option<Vec<Declared>>,
+}
 
-fn targets(files: Vec<&str>, resolution: Resolution) -> Targets {
-    let count = files.len();
-    (
-        files.into_iter().map(str::to_owned).collect(),
-        resolution,
-        count,
-    )
+impl Targets {
+    fn new(files: Vec<&str>, resolution: Resolution) -> Self {
+        Self {
+            count: files.len(),
+            files: files.into_iter().map(str::to_owned).collect(),
+            resolution,
+            declared: None,
+        }
+    }
+
+    fn unresolved() -> Self {
+        Self::new(Vec::new(), Resolution::Unresolved)
+    }
+
+    fn at(declared: BTreeSet<Declared>, resolution: Resolution) -> Self {
+        let files: BTreeSet<&str> = declared.iter().map(|found| found.path.as_str()).collect();
+        Self {
+            declared: Some(declared.iter().cloned().collect()),
+            ..Self::new(files.into_iter().collect(), resolution)
+        }
+    }
 }
 
 /// Every other file declaring `name`, narrowed to those that also declare `head` when any do,
@@ -763,32 +911,125 @@ fn by_name(declarations: &Declarations, from: &str, name: &str, head: Option<&st
         }
     }
     if candidates.is_empty() {
-        (Vec::new(), Resolution::Unresolved, 0)
+        Targets::unresolved()
     } else {
-        targets(candidates, Resolution::Name)
+        Targets::new(candidates, Resolution::Name)
     }
 }
 
-fn resolve_name(
-    layout: &Layout<'_>,
-    declarations: &Declarations,
-    language: SourceKind,
-    from: &str,
-    reference: &Reference,
-    bindings: &Bindings,
-) -> Targets {
-    let name = reference.target.as_str();
-    let qualifier = reference
-        .qualifier
-        .as_deref()
-        .filter(|qualifier| !SELF_RECEIVERS.contains(qualifier));
-    let Some(qualifier) = qualifier else {
+/// What the references of one write resolve against.
+struct Repository<'a> {
+    layout: Layout<'a>,
+    declarations: &'a Declarations,
+    reexports: Reexports<'a>,
+}
+
+impl Repository<'_> {
+    fn origins(&self, module: &str, imported: &str, given: &str) -> Origins {
+        self.reexports
+            .origins(self.declarations, module, imported, given)
+    }
+
+    fn import(&self, language: SourceKind, from: &str, reference: &Reference) -> Option<Resolved> {
+        let mut resolved =
+            resolve_import(&self.layout, self.declarations, language, from, reference)?;
+        if is_script(language)
+            && let (Some(module), Some((imported, given))) =
+                (resolved.files.first(), imported_names(reference))
+        {
+            resolved.origins = Some(self.origins(module, imported, given));
+        }
+        Some(resolved)
+    }
+
+    /// The files behind an imported receiver that declare its member `name`.
+    fn members(&self, binding: &Resolved, name: &str) -> BTreeSet<Declared> {
+        let in_files = |files: &mut dyn Iterator<Item = &String>| {
+            files
+                .filter(|path| self.declarations.declares(path, name))
+                .map(|path| Declared {
+                    path: path.clone(),
+                    name: name.to_owned(),
+                })
+                .collect()
+        };
+        match &binding.origins {
+            Some(origins) if !origins.modules.is_empty() => origins
+                .modules
+                .iter()
+                .flat_map(|module| self.origins(module, name, name).declared)
+                .collect(),
+            Some(origins) if !origins.declared.is_empty() => {
+                in_files(&mut origins.declared.iter().map(|found| &found.path))
+            }
+            _ => in_files(&mut binding.files.iter()),
+        }
+    }
+
+    fn name(
+        &self,
+        language: SourceKind,
+        from: &str,
+        reference: &Reference,
+        bindings: &Bindings,
+    ) -> Targets {
+        let declarations = self.declarations;
+        let name = reference.target.as_str();
+        let qualifier = reference
+            .qualifier
+            .as_deref()
+            .filter(|qualifier| !SELF_RECEIVERS.contains(qualifier));
+        let Some(qualifier) = qualifier else {
+            return self.unqualified(from, reference, bindings);
+        };
+        let head = qualifier_head(qualifier);
+        // An imported or module-path receiver ties the call to a file only when that file declares
+        // the member. Otherwise the import edge stands alone and the call is matched by name.
+        if let Some(binding) = bindings.of_receiver(head, qualifier) {
+            let members = self.members(binding, name);
+            if members.is_empty() {
+                return by_name(declarations, from, name, Some(head));
+            }
+            return Targets::at(members, through(binding));
+        }
+        if language == SourceKind::Rust
+            && matches!(head, "crate" | "self" | "super")
+            && let Some(module) = rust(&self.layout, from, qualifier)
+        {
+            let members = declaring(&module.files, name, declarations);
+            if members.is_empty() {
+                return by_name(declarations, from, name, None);
+            }
+            return Targets::new(members, Resolution::Module);
+        }
         if declarations.declares(from, name) {
-            return (vec![from.to_owned()], Resolution::Local, 1);
+            return Targets::new(vec![from], Resolution::Local);
+        }
+        by_name(declarations, from, name, Some(head))
+    }
+
+    /// Resolves a bare name, or a member of the enclosing type.
+    fn unqualified(&self, from: &str, reference: &Reference, bindings: &Bindings) -> Targets {
+        let declarations = self.declarations;
+        let name = reference.target.as_str();
+        if declarations.declares(from, name) {
+            return Targets::new(vec![from], Resolution::Local);
         }
         if let Some(binding) = bindings.of_name(name) {
+            if let Some(origins) = &binding.origins {
+                if !origins.declared.is_empty() {
+                    return Targets::at(origins.declared.clone(), through(binding));
+                }
+                return Targets {
+                    declared: Some(Vec::new()),
+                    ..Targets::new(
+                        binding.files.iter().map(String::as_str).collect(),
+                        through(binding),
+                    )
+                };
+            }
             let imported = binding.imported_name.as_deref().unwrap_or(name);
-            return targets(
+            return Targets::new(
                 narrow(&binding.files, imported, declarations),
                 through(binding),
             );
@@ -805,116 +1046,144 @@ fn resolve_name(
         globbed.sort_unstable();
         globbed.dedup_by_key(|(path, _)| *path);
         if let Some(resolution) = globbed.iter().map(|(_, resolution)| *resolution).min() {
-            return targets(
+            return Targets::new(
                 globbed.into_iter().map(|(path, _)| path).collect(),
                 resolution,
             );
         }
-        return by_name(declarations, from, name, None);
-    };
-    let head = qualifier_head(qualifier);
-    // An imported or module-path receiver ties the call to a file only when that file declares
-    // the member. Otherwise the import edge stands alone and the call is matched by name.
-    if let Some(binding) = bindings.of_receiver(head, qualifier) {
-        let members = declaring(&binding.files, name, declarations);
-        if members.is_empty() {
-            return by_name(declarations, from, name, Some(head));
-        }
-        return targets(members, through(binding));
+        by_name(declarations, from, name, None)
     }
-    if language == SourceKind::Rust
-        && matches!(head, "crate" | "self" | "super")
-        && let Some(module) = rust(layout, from, qualifier)
-    {
-        let members = declaring(&module.files, name, declarations);
-        if members.is_empty() {
-            return by_name(declarations, from, name, None);
-        }
-        return targets(members, Resolution::Module);
-    }
-    if declarations.declares(from, name) {
-        return (vec![from.to_owned()], Resolution::Local, 1);
-    }
-    by_name(declarations, from, name, Some(head))
 }
 
-fn edges_for(
-    from: &str,
-    reference: &Reference,
+/// One reference with everything it reaches.
+pub(crate) struct Traced<'a> {
+    pub(crate) from: &'a str,
+    pub(crate) reference: &'a Reference,
+    /// At most [`MAX_TARGETS`] files.
     files: Vec<String>,
-    resolution: Resolution,
-    count: usize,
-) -> impl Iterator<Item = Edge> {
-    let candidates = u32::try_from(count).unwrap_or(u32::MAX);
-    let targets: Vec<Option<String>> = if files.is_empty() {
-        vec![None]
-    } else {
-        files.into_iter().take(MAX_TARGETS).map(Some).collect()
-    };
-    let resolution = if targets[0].is_none() {
-        Resolution::Unresolved
-    } else {
-        resolution
-    };
-    targets.into_iter().map(move |to_path| Edge {
-        from_path: from.to_owned(),
-        reference: reference.clone(),
-        to_path,
-        resolution,
-        candidates,
-    })
+    pub(crate) resolution: Resolution,
+    candidates: usize,
+    /// The declarations it names. An import through a barrel names the original declaration,
+    /// while its file is the barrel. A path here need not declare the name.
+    pub(crate) declared: Vec<Declared>,
 }
 
-/// Resolves each file's references against the repository's files, packages and declarations. Imports
-/// resolve first so calls and inheritance can follow the names they bind.
+impl<'a> Traced<'a> {
+    fn new(from: &'a str, reference: &'a Reference, targets: Targets) -> Self {
+        let Targets {
+            mut files,
+            resolution,
+            count,
+            declared,
+        } = targets;
+        files.truncate(MAX_TARGETS);
+        let name = match reference.kind {
+            EdgeKind::Import => reference.qualifier.as_deref(),
+            EdgeKind::Call | EdgeKind::Inherits => Some(reference.target.as_str()),
+        };
+        let declared = declared.unwrap_or_else(|| {
+            let named = |name: &str| {
+                let files = files.iter();
+                files
+                    .map(|path| Declared {
+                        path: path.clone(),
+                        name: name.to_owned(),
+                    })
+                    .collect()
+            };
+            name.map(named).unwrap_or_default()
+        });
+        Self {
+            from,
+            reference,
+            resolution: if files.is_empty() {
+                Resolution::Unresolved
+            } else {
+                resolution
+            },
+            files,
+            candidates: count,
+            declared,
+        }
+    }
+
+    fn into_edges(self) -> impl Iterator<Item = Edge> {
+        let candidates = u32::try_from(self.candidates).unwrap_or(u32::MAX);
+        let targets: Vec<Option<String>> = if self.files.is_empty() {
+            vec![None]
+        } else {
+            self.files.into_iter().map(Some).collect()
+        };
+        targets.into_iter().map(move |to_path| Edge {
+            from_path: self.from.to_owned(),
+            reference: self.reference.clone(),
+            to_path,
+            resolution: self.resolution,
+            candidates,
+        })
+    }
+}
+
+/// Resolves each file's references against the repository's files, packages and declarations.
+/// Imports resolve first so calls and inheritance can follow the names they bind.
+pub(crate) fn trace<'a>(
+    files: &BTreeSet<String>,
+    packages: &Packages,
+    declarations: &Declarations,
+    references: &'a [(String, Vec<Reference>)],
+) -> Vec<Traced<'a>> {
+    let layout = Layout::new(files, packages);
+    let repository = Repository {
+        reexports: Reexports::new(&layout, references),
+        layout,
+        declarations,
+    };
+    let mut traced = Vec::new();
+    for (from, file_references) in references {
+        let Some(language) = SourceKind::for_path(Path::new(from)) else {
+            continue;
+        };
+        let (imports, names): (Vec<_>, Vec<_>) = file_references
+            .iter()
+            .partition(|reference| reference.kind == EdgeKind::Import);
+        let mut bindings = Bindings::default();
+        for reference in imports {
+            let targets = match repository.import(language, from, reference) {
+                Some(resolved) => {
+                    let files = resolved.files.iter().map(String::as_str).collect();
+                    let targets = Targets {
+                        declared: resolved
+                            .origins
+                            .as_ref()
+                            .map(|origins| origins.declared.iter().cloned().collect()),
+                        ..Targets::new(files, resolved.resolution)
+                    };
+                    bindings.add(reference, resolved);
+                    targets
+                }
+                None => Targets::unresolved(),
+            };
+            traced.push(Traced::new(from, reference, targets));
+        }
+        traced.extend(names.into_iter().map(|reference| {
+            let targets = repository.name(language, from, reference, &bindings);
+            Traced::new(from, reference, targets)
+        }));
+    }
+    traced
+}
+
+/// The edges to store for `references`, one per file each reaches.
 pub(crate) fn resolve(
     files: &BTreeSet<String>,
     packages: &Packages,
     declarations: &Declarations,
     references: &[(String, Vec<Reference>)],
 ) -> Vec<Edge> {
-    let layout = Layout::new(files, packages);
-    let mut edges = Vec::new();
-    for (from, file_references) in references {
-        let Some(language) = SourceKind::for_path(Path::new(from)) else {
-            continue;
-        };
-        let mut bindings = Bindings::default();
-        for reference in file_references
-            .iter()
-            .filter(|reference| reference.kind == EdgeKind::Import)
-        {
-            match resolve_import(&layout, declarations, language, from, reference) {
-                Some(resolved) => {
-                    let count = resolved.files.len();
-                    edges.extend(edges_for(
-                        from,
-                        reference,
-                        resolved.files.clone(),
-                        resolved.resolution,
-                        count,
-                    ));
-                    bindings.add(reference, resolved);
-                }
-                None => edges.extend(edges_for(
-                    from,
-                    reference,
-                    Vec::new(),
-                    Resolution::Unresolved,
-                    0,
-                )),
-            }
-        }
-        for reference in file_references
-            .iter()
-            .filter(|reference| reference.kind != EdgeKind::Import)
-        {
-            let (targets, resolution, count) =
-                resolve_name(&layout, declarations, language, from, reference, &bindings);
-            edges.extend(edges_for(from, reference, targets, resolution, count));
-        }
-    }
-    edges
+    trace(files, packages, declarations, references)
+        .into_iter()
+        .flat_map(Traced::into_edges)
+        .collect()
 }
 
 #[cfg(test)]
@@ -928,6 +1197,8 @@ mod tests {
             line: 1,
             target: target.into(),
             qualifier: binding.map(str::to_owned),
+            imported: None,
+            exported: None,
         }
     }
 
@@ -938,6 +1209,8 @@ mod tests {
             line: 2,
             target: target.into(),
             qualifier: qualifier.map(str::to_owned),
+            imported: None,
+            exported: None,
         }
     }
 
@@ -1131,6 +1404,118 @@ mod tests {
                 &["@/a", "~/b", "@/root"]
             ),
             paths(&[Some("app/src/a.ts"), Some("app/b.ts"), Some("src/root.ts")])
+        );
+    }
+
+    fn reexport(target: &str, imported: Option<&str>, exported: &str) -> Reference {
+        Reference {
+            imported: imported.map(str::to_owned),
+            exported: Some(exported.into()),
+            ..import(target, None)
+        }
+    }
+
+    fn import_as(target: &str, imported: &str, binding: &str) -> Reference {
+        Reference {
+            imported: Some(imported.into()),
+            ..import(target, Some(binding))
+        }
+    }
+
+    /// The declarations the calls in `main.ts` reach, as `path name`.
+    fn reached(declared: &[(&str, &str)], references: &[(&str, Vec<Reference>)]) -> Vec<String> {
+        let declarations = Declarations::new(
+            declared
+                .iter()
+                .map(|(path, name)| ((*path).to_owned(), (*name).to_owned())),
+        );
+        let references: Vec<_> = references
+            .iter()
+            .map(|(path, found)| ((*path).to_owned(), found.clone()))
+            .collect();
+        let files = references
+            .iter()
+            .map(|(path, _)| path.clone())
+            .chain(declared.iter().map(|(path, _)| (*path).to_owned()))
+            .collect();
+        trace(&files, &Packages::default(), &declarations, &references)
+            .into_iter()
+            .filter(|found| found.from == "main.ts" && found.reference.kind == EdgeKind::Call)
+            .map(|found| {
+                assert_eq!(found.resolution, Resolution::Imported);
+                let declared: Vec<_> = found
+                    .declared
+                    .iter()
+                    .map(|found| format!("{} {}", found.path, found.name))
+                    .collect();
+                declared.join(", ")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn follows_reexports_to_the_declaring_file() {
+        let passed_on = Reference {
+            exported: Some("handed".into()),
+            ..import("./deep", Some("deep"))
+        };
+        let references = [
+            (
+                "main.ts",
+                vec![
+                    import("./barrel", Some("deep")),
+                    import("./barrel", Some("renamed")),
+                    import("./barrel", Some("handed")),
+                    import("./barrel", Some("Panel")),
+                    import("./barrel", Some("whole")),
+                    import("./barrel", Some("absent")),
+                    import_as("./barrel", "*", "all"),
+                    import_as("./deep", "deep", "alias"),
+                    call("deep", None),
+                    call("renamed", None),
+                    call("handed", None),
+                    call("Panel", None),
+                    call("deep", Some("whole")),
+                    call("absent", None),
+                    call("renamed", Some("all")),
+                    call("alias", None),
+                ],
+            ),
+            (
+                "barrel.ts",
+                vec![
+                    reexport("./middle", Some("*"), "*"),
+                    reexport("./deep", Some("deep"), "renamed"),
+                    reexport("./panel", Some("default"), "Panel"),
+                    reexport("./deep", Some("*"), "whole"),
+                    passed_on,
+                ],
+            ),
+            (
+                "middle.ts",
+                vec![
+                    reexport("./deep", Some("*"), "*"),
+                    reexport("./barrel", Some("*"), "*"),
+                ],
+            ),
+        ];
+        let declared = [
+            ("deep.ts", "deep"),
+            ("panel.ts", "Panel"),
+            ("unrelated.ts", "absent"),
+        ];
+        assert_eq!(
+            reached(&declared, &references),
+            [
+                "deep.ts deep",
+                "deep.ts deep",
+                "deep.ts deep",
+                "panel.ts Panel",
+                "deep.ts deep",
+                "",
+                "deep.ts deep",
+                "deep.ts deep",
+            ]
         );
     }
 

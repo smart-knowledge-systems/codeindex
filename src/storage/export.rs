@@ -6,9 +6,9 @@ use rusqlite::{Connection, OpenFlags, params_from_iter, types::Value};
 use serde::Serialize;
 
 use super::{
-    SqliteState, Target, check_sqlite_header, check_version, connect_postgres, keyword_scope,
-    keyword_terms, migrate_sqlite, open_sqlite, registry, resolve_sqlite_search_path, sqlite_state,
-    summaries,
+    SqliteState, Target, check_sqlite_header, check_version, connect_postgres,
+    graph::GRAPH_SCHEMA_VERSION, keyword_scope, keyword_terms, migrate_sqlite, open_sqlite,
+    registry, resolve_sqlite_search_path, sqlite_state, summaries,
 };
 
 pub(crate) struct Options<'a> {
@@ -131,6 +131,7 @@ fn copy(
     source: &mut Source<'_, '_>,
     destination: &Connection,
     root: &str,
+    version: i32,
     options: &Options<'_>,
 ) -> Result<usize, Box<dyn Error>> {
     const REPOSITORY: &str = "root, backend, fingerprint, dimensions, lexical, revision,
@@ -140,6 +141,12 @@ fn copy(
     const EMBEDDINGS: &str =
         "root, kind, key, ordinal, title, start_line, end_line, symbol, content, committed_at";
     const EDGES: &str = "root, from_path, ordinal, kind, from_symbol, line, target, qualifier, to_path, resolution, candidates";
+    let current_graph = version >= GRAPH_SCHEMA_VERSION;
+    let edges = if current_graph {
+        format!("{EDGES}, imported, exported")
+    } else {
+        EDGES.to_owned()
+    };
 
     let filtering = !options.exclude.is_empty();
     let mut found = false;
@@ -148,7 +155,7 @@ fn copy(
         if options.redact_commits {
             row[5] = Value::Null;
         }
-        if filtering {
+        if filtering || !current_graph {
             row[15] = Value::Integer(0);
         }
         destination.execute(
@@ -245,10 +252,10 @@ fn copy(
         summaries::write_sqlite(destination, root, &summaries)?;
     } else {
         let mut insert_edge = destination.prepare(&format!(
-            "INSERT INTO edges ({EDGES}) VALUES ({})",
-            placeholders(EDGES)
+            "INSERT INTO edges ({edges}) VALUES ({})",
+            placeholders(&edges)
         ))?;
-        source.rows("edges", EDGES, root, |row| {
+        source.rows("edges", &edges, root, |row| {
             insert_edge.execute(params_from_iter(row))?;
             Ok(())
         })?;
@@ -319,7 +326,13 @@ pub(crate) fn snapshot(
                     );
                 }
             }
-            copy(&mut Source::Sqlite(&tx), &destination, root, options)?
+            copy(
+                &mut Source::Sqlite(&tx),
+                &destination,
+                root,
+                version,
+                options,
+            )?
         }
         Target::Postgres(connection) => {
             let mut db = connect_postgres(connection)?;
@@ -332,7 +345,13 @@ pub(crate) fn snapshot(
             let version = registry::pg_version(&mut tx)?
                 .ok_or_else(|| io::Error::other("no cidx snapshot to export"))?;
             check_source_version("PostgreSQL", version)?;
-            copy(&mut Source::Postgres(&mut tx), &destination, root, options)?
+            copy(
+                &mut Source::Postgres(&mut tx),
+                &destination,
+                root,
+                version,
+                options,
+            )?
         }
     };
     destination.execute(

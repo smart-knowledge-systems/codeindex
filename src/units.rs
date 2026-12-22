@@ -7,8 +7,8 @@ use std::ops::Range;
 use std::path::Path;
 
 use crate::chunks;
+use crate::graph;
 pub use crate::graph::Packages;
-use crate::graph::{self, EdgeKind};
 use crate::source::{SourceKind, sha256_hex};
 use crate::walker::ScanRoot;
 
@@ -132,21 +132,12 @@ pub fn relations(files: &[(&str, &FileUnits)], packages: &Packages) -> Vec<Relat
         .collect();
 
     let mut relations = BTreeSet::new();
-    for edge in graph::resolve(&paths, packages, &declarations, &references) {
-        let Some(to_file) = edge.to_path.as_deref().and_then(|path| by_path.get(path)) else {
-            continue;
-        };
-        let reference = &edge.reference;
-        let name = match reference.kind {
-            EdgeKind::Import => reference.qualifier.as_deref(),
-            EdgeKind::Call | EdgeKind::Inherits => Some(reference.target.as_str()),
-        };
-        let from_file = by_path[edge.from_path.as_str()];
-        let targets = name.and_then(|name| declaring[*to_file].get(name));
-        let (true, Some(targets), Some(unit)) = (
-            edge.resolution.is_structural(),
-            targets,
-            unit_at(&files[from_file].1.units, reference.line as usize),
+    for traced in graph::trace(&paths, packages, &declarations, &references) {
+        let from_file = by_path[traced.from];
+        let line = traced.reference.line as usize;
+        let (true, Some(unit)) = (
+            traced.resolution.is_structural(),
+            unit_at(&files[from_file].1.units, line),
         ) else {
             continue;
         };
@@ -155,12 +146,14 @@ pub fn relations(files: &[(&str, &FileUnits)], packages: &Packages) -> Vec<Relat
             unit,
         };
         relations.extend(
-            targets
+            traced
+                .declared
                 .iter()
-                .map(|&unit| UnitIndex {
-                    file: *to_file,
-                    unit,
+                .filter_map(|declared| {
+                    let file = *by_path.get(declared.path.as_str())?;
+                    Some((file, declaring[file].get(declared.name.as_str())?))
                 })
+                .flat_map(|(file, units)| units.iter().map(move |&unit| UnitIndex { file, unit }))
                 .filter(|to| *to != from)
                 .map(|to| Relation { from, to }),
         );
@@ -330,6 +323,52 @@ mod tests {
                 "src/app.ts  -> src/store.ts Store",
                 "src/app.ts  -> src/store.ts load",
             ]
+        );
+    }
+
+    #[test]
+    fn relations_follow_packages_and_barrels_of_the_visited_tree() {
+        let scratch = tempfile::tempdir().unwrap();
+        for (path, text) in [
+            (
+                "app/main.ts",
+                "import { paint as draw } from \"@fixture/kit\";\nfunction run() {\n  draw();\n}\n",
+            ),
+            ("kit/package.json", "{\"name\": \"@fixture/kit\"}"),
+            ("kit/src/index.ts", "export * from \"./paint\";\n"),
+            ("kit/src/paint.ts", "export function paint() {}\n"),
+            ("broken/package.json", "{"),
+        ] {
+            let path = scratch.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let mut files = Vec::new();
+        let accept = |path: &str, source: &str| {
+            files.extend(in_source(Path::new(path), source)?.map(|file| (path.to_owned(), file)));
+            Ok(())
+        };
+        visit(scratch.path(), |_| true, accept).unwrap();
+        let given: Vec<_> = files
+            .iter()
+            .map(|(path, file)| (path.as_str(), file))
+            .collect();
+        let links: BTreeSet<_> = relations(&given, &packages(scratch.path()).unwrap())
+            .into_iter()
+            .map(|relation| {
+                let [from, to] = [relation.from, relation.to].map(|index| {
+                    let (path, file) = given[index.file];
+                    format!("{path} {}", file.units[index.unit].name)
+                });
+                format!("{from} -> {to}")
+            })
+            .collect();
+        assert_eq!(
+            links,
+            BTreeSet::from([
+                "app/main.ts  -> kit/src/paint.ts paint".to_owned(),
+                "app/main.ts run -> kit/src/paint.ts paint".to_owned(),
+            ])
         );
     }
 

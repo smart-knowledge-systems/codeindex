@@ -63,6 +63,10 @@ pub(crate) struct EdgeHit {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) qualifier: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) imported: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) exported: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) to_path: Option<String>,
     pub(crate) resolution: Resolution,
     /// Files the reference could mean. Above 1 only for name-only and package matches.
@@ -78,6 +82,8 @@ impl From<&Edge> for EdgeHit {
             kind: edge.reference.kind,
             target: edge.reference.target.clone(),
             qualifier: edge.reference.qualifier.clone(),
+            imported: edge.reference.imported.clone(),
+            exported: edge.reference.exported.clone(),
             to_path: edge.to_path.clone(),
             resolution: edge.resolution,
             candidates: edge.candidates,
@@ -753,6 +759,8 @@ mod tests {
                 line: 1,
                 target: target.into(),
                 qualifier: None,
+                imported: None,
+                exported: None,
             },
             to_path: to.map(str::to_owned),
             resolution,

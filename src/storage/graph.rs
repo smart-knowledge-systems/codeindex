@@ -13,10 +13,11 @@ use super::{
 };
 use crate::graph::{Edge, EdgeKind, Reference, Resolution};
 
-/// The schema that added edges.
-const GRAPH_SCHEMA_VERSION: i32 = 5;
-const EDGE_COLUMNS: &str =
-    "from_path, kind, from_symbol, line, target, qualifier, to_path, resolution, candidates";
+/// The schema whose edges hold everything resolution needs. An older graph counts as incomplete,
+/// so the next update reads every file's references again.
+pub(super) const GRAPH_SCHEMA_VERSION: i32 = 10;
+const EDGE_COLUMNS: &str = "from_path, kind, from_symbol, line, target, qualifier, imported,
+    exported, to_path, resolution, candidates";
 
 /// Edge rows by kind and how they resolved.
 #[derive(Clone, Default, Serialize)]
@@ -92,13 +93,26 @@ type EdgeRow = (
     String,
     Option<String>,
     Option<String>,
+    Option<String>,
+    Option<String>,
     String,
     i64,
 );
 
 fn edge_from_row(row: EdgeRow) -> Result<Edge, Box<dyn Error>> {
-    let (from_path, kind, from_symbol, line, target, qualifier, to_path, resolution, candidates) =
-        row;
+    let (
+        from_path,
+        kind,
+        from_symbol,
+        line,
+        target,
+        qualifier,
+        imported,
+        exported,
+        to_path,
+        resolution,
+        candidates,
+    ) = row;
     Ok(Edge {
         from_path,
         reference: Reference {
@@ -107,6 +121,8 @@ fn edge_from_row(row: EdgeRow) -> Result<Edge, Box<dyn Error>> {
             line: u32::try_from(line)?,
             target,
             qualifier,
+            imported,
+            exported,
         },
         to_path,
         resolution: parse_resolution(&resolution)?,
@@ -125,6 +141,8 @@ fn sqlite_edge_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EdgeRow> {
         row.get(6)?,
         row.get(7)?,
         row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
     ))
 }
 
@@ -139,6 +157,8 @@ fn postgres_edge_row(row: &postgres::Row) -> Result<EdgeRow, postgres::Error> {
         row.try_get(6)?,
         row.try_get(7)?,
         row.try_get(8)?,
+        row.try_get(9)?,
+        row.try_get(10)?,
     ))
 }
 
@@ -260,7 +280,7 @@ pub(super) fn write_sqlite(
     transaction.execute("DELETE FROM edges WHERE root = ?1", [root])?;
     let mut insert = transaction.prepare(&format!(
         "INSERT INTO edges (root, ordinal, {EDGE_COLUMNS})
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
     ))?;
     for (ordinal, edge) in numbered(&plan.edges) {
         let reference = &edge.reference;
@@ -273,6 +293,8 @@ pub(super) fn write_sqlite(
             i64::from(reference.line),
             reference.target,
             reference.qualifier,
+            reference.imported,
+            reference.exported,
             edge.to_path,
             edge.resolution.as_str(),
             i64::from(edge.candidates),
@@ -342,7 +364,8 @@ pub(super) fn write_postgres(
     let insert = transaction.prepare(&format!(
         "INSERT INTO cidx_rust.edges (root, ordinal, {EDGE_COLUMNS})
          SELECT $1, * FROM unnest($2::bigint[], $3::text[], $4::text[], $5::text[],
-             $6::bigint[], $7::text[], $8::text[], $9::text[], $10::text[], $11::bigint[])"
+             $6::bigint[], $7::text[], $8::text[], $9::text[], $10::text[], $11::text[],
+             $12::text[], $13::bigint[])"
     ))?;
     let rows: Vec<(i64, &Edge)> = numbered(&plan.edges).collect();
     for batch in rows.chunks(POSTGRES_BATCH) {
@@ -369,6 +392,8 @@ pub(super) fn write_postgres(
                 &lines,
                 &column(|(_, edge)| Some(edge.reference.target.clone())),
                 &column(|(_, edge)| edge.reference.qualifier.clone()),
+                &column(|(_, edge)| edge.reference.imported.clone()),
+                &column(|(_, edge)| edge.reference.exported.clone()),
                 &column(|(_, edge)| edge.to_path.clone()),
                 &column(|(_, edge)| Some(edge.resolution.as_str().to_owned())),
                 &candidates,
@@ -397,7 +422,7 @@ pub(super) fn write_postgres(
 #[derive(Debug)]
 pub(crate) enum GraphFailure {
     MissingSnapshot,
-    /// The snapshot was written before the graph, or an update since could not read every stored
+    /// The snapshot was written before the graph recorded what it needs now, or an update since could not read every stored
     /// file's references from its stored content.
     GraphRequired,
 }

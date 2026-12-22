@@ -118,6 +118,8 @@ mod tests {
                 line: 1,
                 target: to.into(),
                 qualifier: None,
+                imported: None,
+                exported: None,
             },
             to_path: Some(to.into()),
             resolution,

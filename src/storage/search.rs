@@ -1014,6 +1014,8 @@ mod tests {
                 line: 1,
                 target: "./store".into(),
                 qualifier: Some("store".into()),
+                imported: None,
+                exported: None,
             }],
         )];
         write
