@@ -377,6 +377,7 @@ pub(crate) fn persist_with(
         rows,
         references,
         references_complete: true,
+        packages: sources.packages(),
         coverage: coverage(revision.clone(), &sources, max_tokens),
         revision: revision.clone(),
         written_at,
@@ -732,6 +733,7 @@ pub(crate) fn update(
         rows,
         references,
         references_complete,
+        packages: live.report.packages(),
         coverage: Coverage {
             eligible_files: accounting.eligible_files,
             ..coverage(covered_revision, &live.report, max_tokens)

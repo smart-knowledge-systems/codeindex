@@ -12,10 +12,12 @@ use cap_std::{
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde::Serialize;
 
+use crate::graph::Packages;
 use crate::secrets::{contains_credential_filename, rules_in};
 use crate::source::SourceKind;
 
 const MAX_FILE_BYTES: u64 = 512 * 1024;
+const MANIFEST: &str = "package.json";
 const DEFAULT_IGNORES: &[&str] = &[
     "node_modules/",
     "target/",
@@ -36,6 +38,10 @@ pub(super) struct ScanReport {
     pub(crate) skipped: Vec<SkippedFile>,
     #[serde(skip)]
     rules: Rules,
+    /// Path and text of each eligible `package.json`. They are not sources, so they take no part
+    /// in the counts above.
+    #[serde(skip)]
+    manifests: Vec<(String, String)>,
 }
 
 impl ScanReport {
@@ -45,6 +51,11 @@ impl ScanReport {
 
     pub(super) fn rules(&self) -> &Rules {
         &self.rules
+    }
+
+    pub(super) fn packages(&self) -> Packages {
+        let manifests = self.manifests.iter();
+        Packages::new(manifests.map(|(path, text)| (path.as_str(), text.as_str())))
     }
 }
 
@@ -336,8 +347,8 @@ impl ScanRoot {
         self.visit_matching(|_| true, accept)
     }
 
-    /// Visits only the files whose repository-relative path `wants` returns true for. The others
-    /// are neither read nor reported, so the report's coverage is not the whole root's.
+    /// Visits only the files whose repository-relative path `wants` returns true for. The others,
+    /// apart from package manifests, are neither read nor reported, so the report's coverage is not the whole root's.
     pub(super) fn visit_matching(
         &self,
         wants: impl Fn(&Path) -> bool,
@@ -392,6 +403,7 @@ fn visit(
         files: Vec::new(),
         skipped: Vec::new(),
         rules: Rules::default(),
+        manifests: Vec::new(),
     };
     let mut directories = vec![Directory::open(
         root_dir,
@@ -436,6 +448,13 @@ fn visit(
         }
 
         let relative = path.strip_prefix(root)?;
+        if kind.is_file() && name == MANIFEST {
+            // Resolution only loses this package's imports when its manifest cannot be read.
+            if let Ok(Ok(text)) = read_candidate(&directory.dir, &name) {
+                report.manifests.push((report_path(relative)?, text));
+            }
+            continue;
+        }
         if kind.is_file() && !wants(relative) {
             continue;
         }

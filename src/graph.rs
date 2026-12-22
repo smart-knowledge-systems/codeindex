@@ -1,5 +1,6 @@
 //! Import, call and inheritance edges between repository files.
 
+mod packages;
 pub(crate) mod query;
 #[cfg(any(feature = "inference", test))]
 mod rank;
@@ -7,6 +8,7 @@ mod resolve;
 
 use serde::Serialize;
 
+pub use packages::Packages;
 #[cfg(any(feature = "inference", test))]
 pub(crate) use rank::rank_files;
 pub(crate) use resolve::{Declarations, resolve};
@@ -52,6 +54,17 @@ pub(crate) struct Reference {
     /// For calls and inheritance, the receiver or path before the name. For imports, the local
     /// name the import binds, or `*` for a glob.
     pub(crate) qualifier: Option<String>,
+}
+
+fn parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+/// The directories that hold the file at `path`, nearest first, ending with the root.
+fn ancestors(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(parent(path)), |dir| {
+        (!dir.is_empty()).then(|| parent(dir))
+    })
 }
 
 /// How a reference reached its target file, strongest first.

@@ -5,7 +5,11 @@ use std::{
     path::Path,
 };
 
-use super::{Edge, EdgeKind, Reference, Resolution};
+use super::{
+    Edge, EdgeKind, Packages, Reference, Resolution, ancestors,
+    packages::{PackageTarget, is_build_output, source_stems},
+    parent,
+};
 use crate::source::SourceKind;
 
 /// Most files one reference links to. A reference past the cap keeps its full count in
@@ -49,6 +53,7 @@ impl Declarations {
 /// Indexes of the repository's paths for convention-based lookups.
 struct Layout<'a> {
     files: &'a BTreeSet<String>,
+    packages: &'a Packages,
     /// Every trailing run of path segments, such as `b/c.rs` and `c.rs` for `a/b/c.rs`.
     path_suffixes: HashMap<&'a str, Vec<&'a str>>,
     dir_suffixes: HashMap<&'a str, BTreeSet<&'a str>>,
@@ -56,7 +61,7 @@ struct Layout<'a> {
 }
 
 impl<'a> Layout<'a> {
-    fn new(files: &'a BTreeSet<String>) -> Self {
+    fn new(files: &'a BTreeSet<String>, packages: &'a Packages) -> Self {
         let mut path_suffixes: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut dir_suffixes: HashMap<&str, BTreeSet<&str>> = HashMap::new();
         let mut dir_files: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -82,6 +87,7 @@ impl<'a> Layout<'a> {
         }
         Self {
             files,
+            packages,
             path_suffixes,
             dir_suffixes,
             dir_files,
@@ -128,10 +134,6 @@ impl<'a> Layout<'a> {
 fn has_extension(path: &str, extension: &str) -> bool {
     path.rsplit_once('.')
         .is_some_and(|(_, found)| found.eq_ignore_ascii_case(extension))
-}
-
-fn parent(path: &str) -> &str {
-    path.rsplit_once('/').map_or("", |(dir, _)| dir)
 }
 
 /// Joins a relative path onto a repository directory. Returns `None` when it leaves the root.
@@ -247,14 +249,44 @@ fn ecmascript(layout: &Layout<'_>, from: &str, specifier: &str) -> Option<Resolv
             .map(|path| Resolved::one(path, Resolution::Path));
     }
     // `@/` and `~/` are the common bundler aliases for the source root.
-    let rest = specifier
+    let Some(rest) = specifier
         .strip_prefix("@/")
-        .or_else(|| specifier.strip_prefix("~/"))?;
-    ["src/", ""].iter().find_map(|root| {
-        layout
-            .first(script_candidates(&format!("{root}{rest}")))
-            .map(|path| Resolved::one(path, Resolution::Module))
-    })
+        .or_else(|| specifier.strip_prefix("~/"))
+    else {
+        let path = package_file(layout, &layout.packages.target(specifier)?)?;
+        return Some(Resolved::one(path, Resolution::Module));
+    };
+    [layout.packages.nearest_dir(from), Some("")]
+        .into_iter()
+        .flatten()
+        .flat_map(|root| [join(root, "src"), Some(root.to_owned())])
+        .flatten()
+        .find_map(|root| layout.first(script_candidates(&join(&root, rest)?)))
+        .map(|path| Resolved::one(path, Resolution::Module))
+}
+
+/// The repository file behind a package's entry: a target that is source, then the source of a
+/// build output, then any other target that exists.
+fn package_file(layout: &Layout<'_>, target: &PackageTarget<'_>) -> Option<String> {
+    let find = |path: &str| layout.first(script_candidates(&join(target.dir, path)?));
+    let is_source = |path: &str, file: &str| {
+        !file.ends_with(".d.ts")
+            && (!is_build_output(path) || has_extension(file, "ts") || has_extension(file, "tsx"))
+    };
+    let existing: Vec<(&String, String)> = target
+        .paths
+        .iter()
+        .filter_map(|path| Some((path, find(path)?)))
+        .collect();
+    existing
+        .iter()
+        .find(|(path, file)| is_source(path, file))
+        .map(|(_, file)| file.clone())
+        .or_else(|| {
+            let mut stems = target.paths.iter().flat_map(|path| source_stems(path));
+            stems.find_map(|stem| find(&stem))
+        })
+        .or_else(|| existing.into_iter().next().map(|(_, file)| file))
 }
 
 fn python(layout: &Layout<'_>, from: &str, target: &str) -> Option<Resolved> {
@@ -304,10 +336,7 @@ fn python(layout: &Layout<'_>, from: &str, target: &str) -> Option<Resolved> {
 /// The directory of the crate that holds `from`: the nearest ancestor with `lib.rs` or
 /// `main.rs`.
 fn crate_root<'a>(layout: &Layout<'_>, from: &'a str) -> Option<&'a str> {
-    std::iter::successors(Some(parent(from)), |dir| {
-        (!dir.is_empty()).then(|| parent(dir))
-    })
-    .find(|dir| {
+    ancestors(from).find(|dir| {
         ["lib.rs", "main.rs"]
             .iter()
             .any(|name| layout.exists(&join(dir, name).unwrap_or_default()))
@@ -836,14 +865,15 @@ fn edges_for(
     })
 }
 
-/// Resolves each file's references against the repository's files and declarations. Imports
+/// Resolves each file's references against the repository's files, packages and declarations. Imports
 /// resolve first so calls and inheritance can follow the names they bind.
 pub(crate) fn resolve(
     files: &BTreeSet<String>,
+    packages: &Packages,
     declarations: &Declarations,
     references: &[(String, Vec<Reference>)],
 ) -> Vec<Edge> {
-    let layout = Layout::new(files);
+    let layout = Layout::new(files, packages);
     let mut edges = Vec::new();
     for (from, file_references) in references {
         let Some(language) = SourceKind::for_path(Path::new(from)) else {
@@ -929,6 +959,7 @@ mod tests {
         );
         resolve(
             &files(paths),
+            &Packages::default(),
             &declarations,
             &[(from.to_owned(), references)],
         )
@@ -951,6 +982,35 @@ mod tests {
 
     fn found(path: &str, resolution: Resolution) -> (Option<String>, Resolution) {
         (Some(path.to_owned()), resolution)
+    }
+
+    /// Resolves an import of each specifier from `from` against the given manifests.
+    fn through_packages(
+        paths: &[&str],
+        manifests: &[(&str, &str)],
+        from: &str,
+        specifiers: &[&str],
+    ) -> Vec<Option<String>> {
+        let references = specifiers
+            .iter()
+            .map(|specifier| import(specifier, Some("name")))
+            .collect();
+        resolve(
+            &files(paths),
+            &Packages::new(manifests.iter().copied()),
+            &Declarations::default(),
+            &[(from.to_owned(), references)],
+        )
+        .into_iter()
+        .map(|edge| {
+            assert_eq!(edge.resolution.is_structural(), edge.to_path.is_some());
+            edge.to_path
+        })
+        .collect()
+    }
+
+    fn paths(found: &[Option<&str>]) -> Vec<Option<String>> {
+        found.iter().map(|path| path.map(str::to_owned)).collect()
     }
 
     const MISSING: (Option<String>, Resolution) = (None, Resolution::Unresolved);
@@ -980,6 +1040,98 @@ mod tests {
         );
         assert_eq!(one(&paths, "src/b.ts", "react", None), MISSING);
         assert_eq!(one(&paths, "a.ts", "../../escape", None), MISSING);
+    }
+
+    #[test]
+    fn resolves_workspace_packages_through_their_manifests() {
+        let files = [
+            "app/src/main.ts",
+            "kit/src/index.ts",
+            "kit/src/icons/star.tsx",
+            "kit/src/icons/deep/moon.ts",
+            "kit/src/private.ts",
+            "kit/src/theme.ts",
+            "bare/index.js",
+            "bare/util.js",
+            "nested/src/index.ts",
+            "legacy/lib/main.js",
+            "legacy/src/main.ts",
+            "typed/index.d.ts",
+            "typed/src/index.ts",
+            "bundled/src/other.ts",
+            "twin-a/index.ts",
+            "twin-b/index.ts",
+        ];
+        let manifests = [
+            (
+                "kit/package.json",
+                r#"{"name": "@fixture/kit", "main": "./src/private.ts", "exports": {
+                    ".": {"types": "./dist/index.d.ts", "import": {"default": "./dist/index.mjs"}},
+                    "./theme": {"types": "./src/theme.ts", "default": "./dist/theme.js"},
+                    "./icons/*": "./dist/esm/icons/*.js",
+                    "./icons/deep/*": ["./missing/*.js", "./src/icons/deep/*.ts"],
+                    "./private": null
+                }}"#,
+            ),
+            ("bare/package.json", r#"{"name": "bare"}"#),
+            ("nested/package.json", r#"{"name": "@fixture/nested"}"#),
+            (
+                "legacy/package.json",
+                r#"{"name": "legacy", "main": "lib/main.js"}"#,
+            ),
+            (
+                "typed/package.json",
+                r#"{"name": "typed", "main": "dist/index.js", "types": "index.d.ts"}"#,
+            ),
+            (
+                "bundled/package.json",
+                r#"{"name": "bundled", "main": "dist/bundle.js"}"#,
+            ),
+            ("twin-a/package.json", r#"{"name": "twin"}"#),
+            ("twin-b/package.json", r#"{"name": "twin"}"#),
+            ("broken/package.json", "{\"name\": "),
+        ];
+        for (specifier, expected) in [
+            ("@fixture/kit", Some("kit/src/index.ts")),
+            ("@fixture/kit/theme", Some("kit/src/theme.ts")),
+            ("@fixture/kit/icons/star", Some("kit/src/icons/star.tsx")),
+            (
+                "@fixture/kit/icons/deep/moon",
+                Some("kit/src/icons/deep/moon.ts"),
+            ),
+            ("@fixture/kit/private", None),
+            ("@fixture/kit/src/private", None),
+            ("bare", Some("bare/index.js")),
+            ("bare/util", Some("bare/util.js")),
+            ("@fixture/nested", Some("nested/src/index.ts")),
+            ("legacy", Some("legacy/src/main.ts")),
+            ("typed", Some("typed/src/index.ts")),
+            ("bundled", None),
+            ("twin", None),
+            ("third-party", None),
+            ("@fixture", None),
+        ] {
+            assert_eq!(
+                through_packages(&files, &manifests, "app/src/main.ts", &[specifier]),
+                paths(&[expected]),
+                "{specifier}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolves_source_aliases_from_the_nearest_package() {
+        let files = ["app/src/a.ts", "app/b.ts", "src/a.ts", "src/root.ts"];
+        let manifests = [("app/package.json", "{}"), ("package.json", "{}")];
+        assert_eq!(
+            through_packages(
+                &files,
+                &manifests,
+                "app/src/deep/main.ts",
+                &["@/a", "~/b", "@/root"]
+            ),
+            paths(&[Some("app/src/a.ts"), Some("app/b.ts"), Some("src/root.ts")])
+        );
     }
 
     #[test]
@@ -1348,6 +1500,7 @@ mod tests {
         let declarations = Declarations::new(declared);
         let edges = resolve(
             &paths.iter().cloned().collect(),
+            &Packages::default(),
             &declarations,
             &[("main.py".to_owned(), vec![call("get", None)])],
         );

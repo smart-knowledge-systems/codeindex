@@ -7,6 +7,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use crate::chunks;
+pub use crate::graph::Packages;
 use crate::graph::{self, EdgeKind};
 use crate::source::{SourceKind, sha256_hex};
 use crate::walker::ScanRoot;
@@ -102,7 +103,9 @@ pub struct Relation {
 ///
 /// It resolves names as the index's graph does and leaves out links that rest only on a shared
 /// name. Resolution has no type information, so a missing relation does not prove independence.
-pub fn relations(files: &[(&str, &FileUnits)]) -> Vec<Relation> {
+/// `packages` lets TypeScript and JavaScript imports by package name resolve. An empty one leaves
+/// them out.
+pub fn relations(files: &[(&str, &FileUnits)], packages: &Packages) -> Vec<Relation> {
     let paths = files.iter().map(|(path, _)| (*path).to_owned()).collect();
     let declarations = graph::Declarations::new(files.iter().flat_map(|(path, file)| {
         let names = file.declared.iter();
@@ -129,7 +132,7 @@ pub fn relations(files: &[(&str, &FileUnits)]) -> Vec<Relation> {
         .collect();
 
     let mut relations = BTreeSet::new();
-    for edge in graph::resolve(&paths, &declarations, &references) {
+    for edge in graph::resolve(&paths, packages, &declarations, &references) {
         let Some(to_file) = edge.to_path.as_deref().and_then(|path| by_path.get(path)) else {
             continue;
         };
@@ -195,6 +198,17 @@ fn between(source: &str, gaps: Vec<Range<usize>>) -> Option<Unit> {
         lines,
         sha256: sha256_hex(texts.join("\n").as_bytes()),
     })
+}
+
+/// Reads the packages of the repository at `root` from its eligible `package.json` files.
+///
+/// It applies the index's own eligibility rules and size limit, and leaves out a manifest it
+/// cannot read or parse.
+pub fn packages(root: &Path) -> Result<Packages, Box<dyn Error>> {
+    let root = ScanRoot::open(root)?;
+    let report = root.visit_matching(|_| false, |_, _| Ok(()))?;
+    root.ensure_current()?;
+    Ok(report.packages())
 }
 
 /// A file cidx left out because of its name or content, such as one holding a credential.
@@ -302,7 +316,7 @@ mod tests {
             format!("{path} {}", file.units[index.unit].name)
         };
         let given: Vec<_> = files.iter().map(|(path, file)| (*path, file)).collect();
-        let links: Vec<_> = relations(&given)
+        let links: Vec<_> = relations(&given, &Packages::default())
             .into_iter()
             .map(|relation| format!("{} -> {}", label(relation.from), label(relation.to)))
             .collect();

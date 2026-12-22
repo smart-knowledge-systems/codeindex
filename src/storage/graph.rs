@@ -190,7 +190,7 @@ pub(super) fn plan(inputs: GraphInputs, write: &super::WriteSet) -> GraphPlan {
     );
     references.retain(|(path, _)| inputs.files.contains(path));
     let declarations = crate::graph::Declarations::new(inputs.declarations);
-    let edges = crate::graph::resolve(&inputs.files, &declarations, &references);
+    let edges = crate::graph::resolve(&inputs.files, &write.packages, &declarations, &references);
     let complete = inputs.complete || write.references_complete;
     // Ranks over a partial graph would favor whichever files happen to have edges.
     let ranks = if complete {

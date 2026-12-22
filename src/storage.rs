@@ -187,6 +187,8 @@ pub(crate) struct WriteSet {
     pub(crate) references: Vec<(String, Vec<crate::graph::Reference>)>,
     /// `references` covers every file, so no stored reference is kept. Full writes need it.
     pub(crate) references_complete: bool,
+    /// The packages of the walked tree. Every write resolves all references against them.
+    pub(crate) packages: crate::graph::Packages,
     pub(crate) coverage: Coverage,
     /// HEAD when the write walked the tree, recorded on each file it writes.
     pub(crate) revision: Option<String>,
@@ -1421,6 +1423,7 @@ pub(crate) fn full_write(rows: Vec<IndexedEmbedding>) -> WriteSet {
         rows,
         references: Vec::new(),
         references_complete: true,
+        packages: crate::graph::Packages::default(),
         revision: Some("a".repeat(40)),
         written_at: 1_000,
         base_generation: None,
@@ -1854,6 +1857,7 @@ pub(crate) mod shared_checks {
             rows,
             references: Vec::new(),
             references_complete: false,
+            packages: crate::graph::Packages::default(),
             coverage: Coverage {
                 revision: Some("b".repeat(40)),
                 rules: "{}".into(),

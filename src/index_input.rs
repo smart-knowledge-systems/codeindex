@@ -115,7 +115,12 @@ pub(super) fn preview<'a>(
         Ok(())
     })?;
     let commit_subjects = commits::recent_pinned(&root, RECENT_COMMITS)?.len();
-    let edges = graph::resolve(&files, &graph::Declarations::new(declarations), &references);
+    let edges = graph::resolve(
+        &files,
+        &sources.packages(),
+        &graph::Declarations::new(declarations),
+        &references,
+    );
     Ok(IndexPreview {
         tokenizer_sha256: tokenizer.fingerprint(),
         sources,
