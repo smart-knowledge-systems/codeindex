@@ -72,6 +72,13 @@ impl Chunk {
     pub(super) fn symbol(&self) -> Option<&str> {
         (!matches!(self.kind, Kind::Text | Kind::Heading)).then_some(self.name.as_str())
     }
+
+    pub(super) fn kind_label(&self) -> String {
+        match serde_json::to_value(self.kind) {
+            Ok(serde_json::Value::String(label)) => label,
+            _ => unreachable!("a unit variant serializes to a string"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]

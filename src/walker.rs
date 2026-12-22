@@ -333,7 +333,17 @@ impl ScanRoot {
         &self,
         accept: impl FnMut(&str, &str) -> Result<(), Box<dyn Error>>,
     ) -> Result<ScanReport, Box<dyn Error>> {
-        visit(&self.path, self.dir.try_clone()?, accept)
+        self.visit_matching(|_| true, accept)
+    }
+
+    /// Visits only the files whose repository-relative path `wants` returns true for. The others
+    /// are neither read nor reported, so the report's coverage is not the whole root's.
+    pub(super) fn visit_matching(
+        &self,
+        wants: impl Fn(&Path) -> bool,
+        accept: impl FnMut(&str, &str) -> Result<(), Box<dyn Error>>,
+    ) -> Result<ScanReport, Box<dyn Error>> {
+        visit(&self.path, self.dir.try_clone()?, wants, accept)
     }
 }
 
@@ -362,6 +372,7 @@ fn scan_root_rejects_a_replacement_directory() {
 fn visit(
     root: &Path,
     root_dir: Dir,
+    wants: impl Fn(&Path) -> bool,
     mut accept: impl FnMut(&str, &str) -> Result<(), Box<dyn Error>>,
 ) -> Result<ScanReport, Box<dyn Error>> {
     let mut rule_files = Vec::new();
@@ -425,6 +436,9 @@ fn visit(
         }
 
         let relative = path.strip_prefix(root)?;
+        if kind.is_file() && !wants(relative) {
+            continue;
+        }
         if contains_credential_filename(relative) {
             report.skipped.push(SkippedFile {
                 path: report_path(relative)?,

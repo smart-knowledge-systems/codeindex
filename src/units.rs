@@ -1,0 +1,362 @@
+//! Source code as units that together cover each file once: its outermost declarations, and the
+//! code between them as one unit. A caller that audits code can track each unit by its content.
+
+use std::collections::{BTreeSet, HashMap};
+use std::error::Error;
+use std::ops::Range;
+use std::path::Path;
+
+use crate::chunks;
+use crate::graph::{self, EdgeKind};
+use crate::source::{SourceKind, sha256_hex};
+use crate::walker::ScanRoot;
+
+/// The kind of the unit that holds a file's code outside its declarations.
+pub const FILE_KIND: &str = "file";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Unit {
+    /// Empty for the [`FILE_KIND`] unit.
+    pub name: String,
+    pub kind: String,
+    /// Position among the file's units of the same name and kind, such as overloads.
+    pub ordinal: usize,
+    /// One-based inclusive line ranges. Only the [`FILE_KIND`] unit can have several.
+    pub lines: Vec<(usize, usize)>,
+    /// SHA-256 of the unit's text. It does not change when the unit moves within its file.
+    pub sha256: String,
+}
+
+/// One file's units, with what [`relations`] needs to link them to other files' units.
+#[derive(Clone, Debug)]
+pub struct FileUnits {
+    pub units: Vec<Unit>,
+    /// Every declared name, including nested ones such as methods, and the unit holding it.
+    declared: Vec<(String, usize)>,
+    references: Vec<graph::Reference>,
+}
+
+/// Splits one file into units. Returns `None` for documentation and files without a grammar.
+pub fn in_source(path: &Path, source: &str) -> Result<Option<FileUnits>, Box<dyn Error>> {
+    if !supports(path) {
+        return Ok(None);
+    }
+    // A budget nothing exceeds keeps every declaration whole.
+    let report = chunks::extract_file(path, source, usize::MAX, |_, _| Ok(0))?;
+    let mut declarations: Vec<_> = report
+        .chunks
+        .iter()
+        .filter(|chunk| chunk.symbol().is_some())
+        .collect();
+    declarations.sort_by_key(|chunk| (chunk.start_byte, std::cmp::Reverse(chunk.end_byte)));
+
+    let mut units = Vec::new();
+    let mut declared = Vec::new();
+    let mut ordinals: HashMap<(String, String), usize> = HashMap::new();
+    let mut gaps: Vec<Range<usize>> = Vec::new();
+    let mut covered = 0;
+    for chunk in declarations {
+        let name = chunk.symbol().unwrap_or_default().to_owned();
+        if chunk.start_byte < covered {
+            declared.push((name, units.len() - 1));
+            continue;
+        }
+        declared.push((name.clone(), units.len()));
+        gaps.push(covered..chunk.start_byte);
+        covered = chunk.end_byte;
+        let kind = chunk.kind_label();
+        let next = ordinals.entry((name.clone(), kind.clone())).or_default();
+        units.push(Unit {
+            name,
+            kind,
+            ordinal: *next,
+            lines: vec![(chunk.start_line, chunk.end_line)],
+            sha256: sha256_hex(&source.as_bytes()[chunk.start_byte..chunk.end_byte]),
+        });
+        *next += 1;
+    }
+    gaps.push(covered..source.len());
+    units.extend(between(source, gaps));
+    Ok(Some(FileUnits {
+        units,
+        declared,
+        references: report.references,
+    }))
+}
+
+/// A unit's position among the files given to [`relations`].
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct UnitIndex {
+    pub file: usize,
+    pub unit: usize,
+}
+
+/// `from` calls, inherits from or imports something that `to` declares.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Relation {
+    pub from: UnitIndex,
+    pub to: UnitIndex,
+}
+
+/// Links units of `files`, given with their repository-relative paths, that refer to each other.
+///
+/// It resolves names as the index's graph does and leaves out links that rest only on a shared
+/// name. Resolution has no type information, so a missing relation does not prove independence.
+pub fn relations(files: &[(&str, &FileUnits)]) -> Vec<Relation> {
+    let paths = files.iter().map(|(path, _)| (*path).to_owned()).collect();
+    let declarations = graph::Declarations::new(files.iter().flat_map(|(path, file)| {
+        let names = file.declared.iter();
+        names.map(|(name, _)| ((*path).to_owned(), name.clone()))
+    }));
+    let references: Vec<_> = files
+        .iter()
+        .map(|(path, file)| ((*path).to_owned(), file.references.clone()))
+        .collect();
+    let by_path: HashMap<&str, usize> = files
+        .iter()
+        .enumerate()
+        .map(|(index, (path, _))| (*path, index))
+        .collect();
+    let declaring: Vec<HashMap<&str, Vec<usize>>> = files
+        .iter()
+        .map(|(_, file)| {
+            let mut units: HashMap<&str, Vec<usize>> = HashMap::new();
+            for (name, unit) in &file.declared {
+                units.entry(name).or_default().push(*unit);
+            }
+            units
+        })
+        .collect();
+
+    let mut relations = BTreeSet::new();
+    for edge in graph::resolve(&paths, &declarations, &references) {
+        let Some(to_file) = edge.to_path.as_deref().and_then(|path| by_path.get(path)) else {
+            continue;
+        };
+        let reference = &edge.reference;
+        let name = match reference.kind {
+            EdgeKind::Import => reference.qualifier.as_deref(),
+            EdgeKind::Call | EdgeKind::Inherits => Some(reference.target.as_str()),
+        };
+        let from_file = by_path[edge.from_path.as_str()];
+        let targets = name.and_then(|name| declaring[*to_file].get(name));
+        let (true, Some(targets), Some(unit)) = (
+            edge.resolution.is_structural(),
+            targets,
+            unit_at(&files[from_file].1.units, reference.line as usize),
+        ) else {
+            continue;
+        };
+        let from = UnitIndex {
+            file: from_file,
+            unit,
+        };
+        relations.extend(
+            targets
+                .iter()
+                .map(|&unit| UnitIndex {
+                    file: *to_file,
+                    unit,
+                })
+                .filter(|to| *to != from)
+                .map(|to| Relation { from, to }),
+        );
+    }
+    relations.into_iter().collect()
+}
+
+fn unit_at(units: &[Unit], line: usize) -> Option<usize> {
+    units.iter().position(|unit| {
+        let mut ranges = unit.lines.iter();
+        ranges.any(|&(start, end)| (start..=end).contains(&line))
+    })
+}
+
+fn between(source: &str, gaps: Vec<Range<usize>>) -> Option<Unit> {
+    let newlines: Vec<_> = source.match_indices('\n').map(|(byte, _)| byte).collect();
+    let line_of = |byte: usize| newlines.partition_point(|&newline| newline < byte) + 1;
+    let (lines, texts): (Vec<_>, Vec<_>) = gaps
+        .into_iter()
+        .filter_map(|gap| {
+            let text = &source[gap.clone()];
+            let trimmed = text.trim();
+            // A lone separator, such as the semicolon after a declaration, is not code to track.
+            trimmed.chars().any(char::is_alphanumeric).then(|| {
+                let start = gap.start + (text.len() - text.trim_start().len());
+                let end = start + trimmed.len();
+                ((line_of(start), line_of(end)), trimmed)
+            })
+        })
+        .unzip();
+    (!lines.is_empty()).then(|| Unit {
+        name: String::new(),
+        kind: FILE_KIND.into(),
+        ordinal: 0,
+        lines,
+        sha256: sha256_hex(texts.join("\n").as_bytes()),
+    })
+}
+
+/// A file cidx left out because of its name or content, such as one holding a credential.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Skipped {
+    pub path: String,
+}
+
+/// Whether [`in_source`] can split the file at `path`.
+pub fn supports(path: &Path) -> bool {
+    SourceKind::for_path(path)
+        .is_some_and(|kind| !matches!(kind, SourceKind::Markdown | SourceKind::Text))
+}
+
+/// Visits each eligible source file under `root` that `wants` accepts, with its text.
+///
+/// It applies the index's own eligibility rules, so ignored files and files holding credentials
+/// never reach `accept`. It reads the working tree, not an index. `wants` takes the path relative
+/// to `root` and runs before a file is read, so a narrow one is much faster.
+pub fn visit(
+    root: &Path,
+    wants: impl Fn(&Path) -> bool,
+    accept: impl FnMut(&str, &str) -> Result<(), Box<dyn Error>>,
+) -> Result<Vec<Skipped>, Box<dyn Error>> {
+    let root = ScanRoot::open(root)?;
+    let report = root.visit_matching(|path| supports(path) && wants(path), accept)?;
+    root.ensure_current()?;
+    Ok(report
+        .skipped
+        .into_iter()
+        .map(|file| Skipped { path: file.path })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SOURCE: &str = "import { a } from \"a\";\n\nexport class Store {\n  save() {\n    return a;\n  }\n}\n\nregister(Store);\n\nfunction load() {\n  return 1;\n}\n";
+
+    fn units(source: &str) -> Vec<Unit> {
+        in_source(Path::new("store.ts"), source)
+            .unwrap()
+            .unwrap()
+            .units
+    }
+
+    fn named<'a>(units: &'a [Unit], name: &str) -> &'a Unit {
+        units.iter().find(|unit| unit.name == name).unwrap()
+    }
+
+    #[test]
+    fn units_are_outermost_declarations_and_the_code_between_them() {
+        let units = units(SOURCE);
+        let names: Vec<_> = units.iter().map(|unit| unit.name.as_str()).collect();
+        assert_eq!(names, ["Store", "load", ""]);
+        assert_eq!(named(&units, "Store").lines, [(3, 7)]);
+        assert_eq!(named(&units, "").kind, FILE_KIND);
+    }
+
+    #[test]
+    fn a_change_touches_only_the_unit_that_holds_it() {
+        let before = units(SOURCE);
+        let after = units(
+            &SOURCE
+                .replace("import", "// moved\nimport")
+                .replace("return 1", "return 2"),
+        );
+        assert_eq!(
+            named(&before, "Store").sha256,
+            named(&after, "Store").sha256
+        );
+        assert_ne!(named(&before, "Store").lines, named(&after, "Store").lines);
+        assert_ne!(named(&before, "load").sha256, named(&after, "load").sha256);
+        assert_ne!(named(&before, "").sha256, named(&after, "").sha256);
+    }
+
+    #[test]
+    fn repeated_names_get_distinct_ordinals() {
+        let units = in_source(
+            Path::new("a.rs"),
+            "impl A { fn a() {} }\nimpl A { fn b() {} }\n",
+        )
+        .unwrap()
+        .unwrap()
+        .units;
+        let ordinals: Vec<_> = units.iter().map(|unit| unit.ordinal).collect();
+        assert_eq!(ordinals, [0, 1]);
+    }
+
+    #[test]
+    fn relations_link_a_reference_to_the_unit_that_declares_it() {
+        let sources = [
+            ("src/store.ts", SOURCE),
+            (
+                "src/app.ts",
+                "import { Store, load } from \"./store\";\n\nfunction run() {\n  load();\n  helper();\n  other();\n}\n\nfunction helper() {}\n\nclass Cache extends Store {}\n",
+            ),
+            ("lib/other.ts", "export function other() {}\n"),
+        ];
+        let files = sources
+            .map(|(path, source)| (path, in_source(Path::new(path), source).unwrap().unwrap()));
+        let label = |index: UnitIndex| {
+            let (path, file) = &files[index.file];
+            format!("{path} {}", file.units[index.unit].name)
+        };
+        let given: Vec<_> = files.iter().map(|(path, file)| (*path, file)).collect();
+        let links: Vec<_> = relations(&given)
+            .into_iter()
+            .map(|relation| format!("{} -> {}", label(relation.from), label(relation.to)))
+            .collect();
+        // `run` calls `other` without importing it, so only the name links them.
+        assert_eq!(
+            links,
+            [
+                "src/app.ts run -> src/store.ts load",
+                "src/app.ts run -> src/app.ts helper",
+                "src/app.ts Cache -> src/store.ts Store",
+                "src/app.ts  -> src/store.ts Store",
+                "src/app.ts  -> src/store.ts load",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_method_belongs_to_the_unit_of_its_class() {
+        let file = in_source(Path::new("store.ts"), SOURCE).unwrap().unwrap();
+        assert!(file.declared.contains(&("save".to_owned(), 0)));
+    }
+
+    #[test]
+    fn documentation_has_no_units() {
+        assert!(in_source(Path::new("a.md"), "# A\n").unwrap().is_none());
+    }
+
+    #[test]
+    fn visits_only_the_wanted_source_and_withholds_credentials() {
+        let scratch = tempfile::tempdir().unwrap();
+        for (path, text) in [
+            ("a.ts", "f();"),
+            ("b.ts", "g();"),
+            ("notes.md", "# Notes"),
+            (".env.ts", "h();"),
+        ] {
+            std::fs::write(scratch.path().join(path), text).unwrap();
+        }
+        let mut visited = Vec::new();
+        let skipped = visit(
+            scratch.path(),
+            |path| path != Path::new("b.ts"),
+            |path, _| {
+                visited.push(path.to_owned());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(visited, ["a.ts"]);
+        assert_eq!(
+            skipped,
+            [Skipped {
+                path: ".env.ts".into()
+            }]
+        );
+    }
+}
