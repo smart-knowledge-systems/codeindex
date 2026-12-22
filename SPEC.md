@@ -2,7 +2,7 @@
 
 cidx helps people and agents find where to look in a codebase. It ranks source, directories and commit history, and supports directory intent and drift. The CLI and MCP share the same search and graph operations so callers get the same rankings, limits and error behavior. cidx uses the graph for local navigation and ranking. Gortex remains a separate tool for deeper impact analysis and cross-repo contracts.
 
-The crate is also a library. `cidx::units` gives another Rust tool the outermost declarations of each eligible source file, plus one unit for the code between them, each with a content hash. It also links units that call, inherit from or import each other, using the graph's resolution without its name-only edges, and reads the repository's `package.json` files so those links cross workspace packages. It reads the working tree and applies the index's eligibility rules, so it needs no index or model. The rest of the crate stays private.
+The crate is also a library. `cidx::units` gives another Rust tool the outermost declarations of each eligible source file, its JavaScript and TypeScript test cases, and one unit for the code between them, each with a content hash. It also links units that call, inherit from or import each other, using the graph's resolution without its name-only edges, and reads the repository's `package.json` files so those links cross workspace packages. It reads the working tree and applies the index's eligibility rules, so it needs no index or model. The rest of the crate stays private.
 
 ## Indexing
 

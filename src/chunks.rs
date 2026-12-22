@@ -12,6 +12,7 @@ use crate::source::SourceKind;
 mod managed;
 mod native;
 mod references;
+pub(crate) mod test_cases;
 mod web;
 
 /// Identifies the chunk boundaries and titles this build produces for a source and token budget.

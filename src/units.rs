@@ -1,5 +1,5 @@
-//! Source code as units that together cover each file once: its outermost declarations, and the
-//! code between them as one unit. A caller that audits code can track each unit by its content.
+//! Source code as units that together cover each file once: its outermost declarations, its test
+//! cases, and the code between them as one unit. A caller that audits code can track each unit by its content.
 
 use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
@@ -14,6 +14,10 @@ use crate::walker::ScanRoot;
 
 /// The kind of the unit that holds a file's code outside its declarations.
 pub const FILE_KIND: &str = "file";
+
+/// The kind of a JavaScript or TypeScript test case, named by its title after those of the groups
+/// around it. Tests in other languages are declarations with their own kinds.
+pub const TEST_KIND: &str = "test";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Unit {
@@ -44,35 +48,53 @@ pub fn in_source(path: &Path, source: &str) -> Result<Option<FileUnits>, Box<dyn
     }
     // A budget nothing exceeds keeps every declaration whole.
     let report = chunks::extract_file(path, source, usize::MAX, |_, _| Ok(0))?;
-    let mut declarations: Vec<_> = report
+    let cases = chunks::test_cases::extract(path, source)?;
+    let mut parts: Vec<_> = report
         .chunks
         .iter()
-        .filter(|chunk| chunk.symbol().is_some())
+        .filter_map(|chunk| {
+            Some(Part {
+                name: chunk.symbol()?.to_owned(),
+                kind: chunk.kind_label(),
+                bytes: chunk.start_byte..chunk.end_byte,
+                lines: (chunk.start_line, chunk.end_line),
+                is_declaration: true,
+            })
+        })
+        .chain(cases.iter().map(|case| Part {
+            name: case.name.clone(),
+            kind: TEST_KIND.into(),
+            bytes: case.bytes.clone(),
+            lines: case.lines,
+            is_declaration: false,
+        }))
         .collect();
-    declarations.sort_by_key(|chunk| (chunk.start_byte, std::cmp::Reverse(chunk.end_byte)));
+    parts.sort_by_key(|part| (part.bytes.start, std::cmp::Reverse(part.bytes.end)));
 
     let mut units = Vec::new();
     let mut declared = Vec::new();
     let mut ordinals: HashMap<(String, String), usize> = HashMap::new();
     let mut gaps: Vec<Range<usize>> = Vec::new();
     let mut covered = 0;
-    for chunk in declarations {
-        let name = chunk.symbol().unwrap_or_default().to_owned();
-        if chunk.start_byte < covered {
-            declared.push((name, units.len() - 1));
+    for part in parts {
+        let is_nested = part.bytes.start < covered;
+        if part.is_declaration {
+            declared.push((part.name.clone(), units.len() - usize::from(is_nested)));
+        }
+        if is_nested {
             continue;
         }
-        declared.push((name.clone(), units.len()));
-        gaps.push(covered..chunk.start_byte);
-        covered = chunk.end_byte;
-        let kind = chunk.kind_label();
-        let next = ordinals.entry((name.clone(), kind.clone())).or_default();
+        gaps.push(covered..part.bytes.start);
+        covered = part.bytes.end;
+        let next = ordinals
+            .entry((part.name.clone(), part.kind.clone()))
+            .or_default();
         units.push(Unit {
-            name,
-            kind,
+            name: part.name,
+            kind: part.kind,
             ordinal: *next,
-            lines: vec![(chunk.start_line, chunk.end_line)],
-            sha256: sha256_hex(&source.as_bytes()[chunk.start_byte..chunk.end_byte]),
+            lines: vec![part.lines],
+            sha256: sha256_hex(&source.as_bytes()[part.bytes]),
         });
         *next += 1;
     }
@@ -81,8 +103,21 @@ pub fn in_source(path: &Path, source: &str) -> Result<Option<FileUnits>, Box<dyn
     Ok(Some(FileUnits {
         units,
         declared,
-        references: report.references,
+        references: report
+            .references
+            .into_iter()
+            .chain(cases.into_iter().flat_map(|case| case.references))
+            .collect(),
     }))
+}
+
+/// A declaration or test case, before it is known to be outermost.
+struct Part {
+    name: String,
+    kind: String,
+    bytes: Range<usize>,
+    lines: (usize, usize),
+    is_declaration: bool,
 }
 
 /// A unit's position among the files given to [`relations`].
@@ -277,6 +312,69 @@ mod tests {
         assert_ne!(named(&before, "Store").lines, named(&after, "Store").lines);
         assert_ne!(named(&before, "load").sha256, named(&after, "load").sha256);
         assert_ne!(named(&before, "").sha256, named(&after, "").sha256);
+    }
+
+    #[test]
+    fn each_test_case_is_a_unit_and_its_setup_stays_with_the_file() {
+        let units = units(
+            r#"import { test } from "vitest";
+const pattern = /a/;
+pattern.test("a", 1);
+describe("store", () => {
+  beforeEach(() => { reset(); });
+  function build() {}
+  it.each([1, 2])("adds %s", (n) => { const local = () => n; });
+  describe.skip('nested', () => {
+    test("same", { timeout: 5 }, async () => { await test.step("part", () => {}); });
+    test("same", wrapped(run));
+  });
+});
+it.layer(Live)("live", (it) => { it.effect(`reads
+  it`, () => work()); });
+test.beforeEach("clean", () => {});
+for (const name of names) test(name, () => {});
+"#,
+        );
+        let tests: Vec<_> = units
+            .iter()
+            .filter(|unit| unit.kind == TEST_KIND)
+            .map(|unit| (unit.name.as_str(), unit.ordinal))
+            .collect();
+        assert_eq!(
+            tests,
+            [
+                ("store > adds %s", 0),
+                ("store > nested > same", 0),
+                ("store > nested > same", 1),
+                ("live > reads it", 0),
+                ("name", 0),
+            ]
+        );
+        assert!(units.iter().any(|unit| unit.name == "build"));
+        assert!(!units.iter().any(|unit| unit.name == "local"));
+        assert_eq!(units.last().unwrap().kind, FILE_KIND);
+    }
+
+    #[test]
+    fn every_test_case_links_to_the_code_it_shares_with_others() {
+        let code = in_source(Path::new("a.ts"), "export function save() {}\n")
+            .unwrap()
+            .unwrap();
+        let tests = in_source(
+            Path::new("a.test.ts"),
+            "import { save } from \"./a\";\ntest(\"one\", () => {\n  save();\n});\ntest(\"two\", () => {\n  save();\n});\n",
+        )
+        .unwrap()
+        .unwrap();
+        let links = relations(
+            &[("a.ts", &code), ("a.test.ts", &tests)],
+            &Packages::default(),
+        );
+        let from: Vec<_> = links
+            .iter()
+            .map(|link| tests.units[link.from.unit].name.as_str())
+            .collect();
+        assert_eq!(from, ["one", "two", ""]);
     }
 
     #[test]
