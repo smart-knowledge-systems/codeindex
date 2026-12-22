@@ -41,6 +41,16 @@ pub struct FileUnits {
     references: Vec<graph::Reference>,
 }
 
+impl FileUnits {
+    /// The modules the file imports, as its source names them. A module can come up repeatedly.
+    pub fn imports(&self) -> impl Iterator<Item = &str> {
+        self.references
+            .iter()
+            .filter(|reference| reference.kind == graph::EdgeKind::Import)
+            .map(|reference| reference.target.as_str())
+    }
+}
+
 /// Splits one file into units. Returns `None` for documentation and files without a grammar.
 pub fn in_source(path: &Path, source: &str) -> Result<Option<FileUnits>, Box<dyn Error>> {
     if !supports(path) {
@@ -474,6 +484,14 @@ for (const name of names) test(name, () => {});
     fn a_method_belongs_to_the_unit_of_its_class() {
         let file = in_source(Path::new("store.ts"), SOURCE).unwrap().unwrap();
         assert!(file.declared.contains(&("save".to_owned(), 0)));
+    }
+
+    #[test]
+    fn imports_name_modules_as_the_source_does() {
+        let source = "import type { A } from \"kit/server\";\nimport \"./side\";\nexport { b } from \"../b\";\nkit();\n";
+        let file = in_source(Path::new("a.ts"), source).unwrap().unwrap();
+        let imports: BTreeSet<_> = file.imports().collect();
+        assert_eq!(imports, BTreeSet::from(["../b", "./side", "kit/server"]));
     }
 
     #[test]
