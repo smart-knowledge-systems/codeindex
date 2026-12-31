@@ -273,6 +273,7 @@ fn shares_search_option_validation_between_the_cli_and_both_mcp_tools() {
             "drift",
             "findCallers",
             "findImplementors",
+            "findReferences",
             "getCrossRepoEdges",
             "getDependencies",
             "getImporters",

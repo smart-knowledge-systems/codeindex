@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     error::Error,
+    path::Path,
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -21,6 +22,7 @@ use crate::{
     health, index_input,
     model::Embedder,
     models::{CacheFailure, NotInstalled},
+    references,
     retrieval::{
         DEFAULT_LIMIT, DEFAULT_MIN_SCORE, ResolvedScope, SearchFailure, SearchOptions, SearchScope,
         SearchSession, reject_option, validate_queries, validate_query,
@@ -215,6 +217,20 @@ struct SymbolParameters {
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct ReferenceParameters {
+    /// The declared name, such as save.
+    symbol: String,
+    /// The repository-relative TypeScript or JavaScript file that declares it.
+    #[serde(alias = "filePath")]
+    file_path: String,
+    /// Keep only the declaration on this line of the file.
+    line: Option<usize>,
+    /// Most references to return, from 1 to 500. Defaults to 50.
+    limit: Option<usize>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ImpactParameters {
     /// A repository-relative indexed file, or a symbol name.
     subject: String,
@@ -273,6 +289,7 @@ enum Work {
     Graph(GraphWork),
     CrossRepo(Option<String>, usize),
     ListRepositories,
+    References(ReferenceParameters),
     Intent(usize),
     /// Compares the repository-relative AGENTS.md with the summaries at a threshold.
     Drift(String, f64),
@@ -496,6 +513,18 @@ impl Server {
             }
             Err(error) => tool_error(error.to_string()),
         }
+    }
+
+    #[tool(
+        name = "findReferences",
+        description = "List the type-checked uses of a TypeScript or JavaScript declaration with each use's source line. Runs the repository's TypeScript 7 compiler on the current files and needs no index. Prefer it to findCallers for TypeScript. Same operation as cidx references.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn find_references(
+        &self,
+        Parameters(args): Parameters<ReferenceParameters>,
+    ) -> CallToolResult {
+        self.submit(Work::References(args)).await
     }
 
     #[tool(
@@ -793,6 +822,15 @@ fn run(
             ))
         }),
         Work::Health => json(health::health(location)),
+        Work::References(args) => references::find(&references::Request {
+            root: location.root.path(),
+            file: Path::new(&args.file_path),
+            symbol: &args.symbol,
+            line: args.line,
+            limit: args.limit.unwrap_or(references::DEFAULT_LIMIT),
+            tsc: None,
+        })
+        .and_then(json),
         Work::Graph(work) => scope
             .ensure_current()
             .map_err(Into::into)

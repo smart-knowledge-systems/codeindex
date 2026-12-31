@@ -19,6 +19,7 @@ mod model_settings;
 mod models;
 #[cfg(any(feature = "inference", test))]
 mod ranking;
+mod references;
 #[cfg(any(feature = "inference", test))]
 mod retrieval;
 #[cfg(any(feature = "inference", test))]
@@ -380,6 +381,25 @@ enum Command {
         file: Option<String>,
         #[command(flatten)]
         list: ListArgs,
+    },
+    /// List the type-checked uses of a TypeScript or JavaScript declaration, without an index.
+    References {
+        symbol: String,
+        /// The file that declares the symbol.
+        #[arg(long)]
+        file: PathBuf,
+        /// Keep only the declaration on this line of the file.
+        #[arg(long)]
+        line: Option<usize>,
+        /// The project directory. A relative --file and the reported paths start here.
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        /// Most references to return, from 1 to 500.
+        #[arg(long, default_value_t = references::DEFAULT_LIMIT)]
+        limit: usize,
+        /// The TypeScript 7 compiler to run (default: the file's node_modules, then PATH).
+        #[arg(long)]
+        tsc: Option<PathBuf>,
     },
     /// List types that extend, implement or mix in a name.
     Implementors {
@@ -1477,6 +1497,21 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
                 limit,
             )?)
         }
+        Command::References {
+            symbol,
+            file,
+            line,
+            path,
+            limit,
+            tsc,
+        } => write_report(&references::find(&references::Request {
+            root: &path,
+            file: &file,
+            symbol: &symbol,
+            line,
+            limit,
+            tsc: tsc.as_deref(),
+        })?),
         Command::Implementors { name, file, list } => {
             let limit = graph::query::limit(list.limit)?;
             let graph = list.scope.read()?;

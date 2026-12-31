@@ -309,6 +309,20 @@ The graph rank is each file's HITS authority over cross-file edges, scaled so th
 
 The MCP server exposes the same operations with the same limits: `getImporters` (`dependents`) and `getDependencies` take `file_path` or `filePath`, `kind` and `limit`; `traceImportChain` takes `file_path`, `direction` and `max_depth` or `maxDepth`; `findCallers` and `findImplementors` take `symbol`, an optional `file_path` and `limit`; and `impact` takes `subject`, `depth` and `limit`. They return the CLI's JSON. `getImporters`, `getDependencies`, `traceImportChain`, `findCallers` and `findImplementors` keep the legacy tool names but return these bounded reports, such as `{"subject", "edges", "total", "truncated"}`, rather than the legacy shapes. `getImporters` and `getDependencies` cover every edge kind by default like the CLI; pass `kind: "import"` for the legacy import-only lists. The legacy `repoPath` option is rejected because the server's repository is fixed at startup.
 
+## Type-checked TypeScript references
+
+```sh
+cidx references save --file src/store.ts [--line 12] [--path .] [--limit 50] [--tsc node_modules/.bin/tsc]
+```
+
+`references` lists the uses of a TypeScript or JavaScript declaration as the TypeScript compiler resolves them, so it follows import aliases and leaves out other symbols that share the name. Prefer it to `callers` for these languages. It needs no index or model and reads the current files. It runs `tsc --lsp --stdio`, which requires TypeScript 7 or later, taking `--tsc`, then the nearest `node_modules/.bin/tsc` above the file, then `tsc` on `PATH`. Running it executes that compiler from the repository, so use it only on code whose dependencies you trust.
+
+`--file` names the declaring file, relative to `--path`. When the file declares the name more than once, every declaration is searched and each use reports its `declaration_line`; `--line` keeps one. A use has a `path`, one-based `line` and `column` (in UTF-16 units) and the trimmed source line in `text`, and the report gives `total` and `truncated`.
+
+The compiler searches only the projects it has loaded, so the command first opens every source file under `--path` that mentions the name, skipping ignored files and `node_modules`. It opens at most 1000 of them and reports the rest as `unsearched_files`. Uses can be missing when a barrel renames the symbol and its users never mention the original name, or when a package is consumed through built declaration files that do not map back to source. The compiler may leave out the lines that only pass a name on, namely re-exports such as `export { save } from './store'` and some imports, while still listing the uses made through them.
+
+The MCP tool `findReferences` takes `symbol`, `file_path`, `line` and `limit` and returns the same report.
+
 ## Directory summaries, intent and drift
 
 ```sh
